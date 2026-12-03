@@ -1,0 +1,571 @@
+diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+index 950d69fcbf242226031128533dc4640ee7c9c4fd..90ad932d2309220780418efef5af27f1234b8eca 100644
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -776,3 +776,4 @@ CONFIG_KUNIT=y
+ CONFIG_KUNIT_DEBUGFS=y
+ # CONFIG_KUNIT_DEFAULT_ENABLED is not set
+ # CONFIG_RUNTIME_TESTING_MENU is not set
++CONFIG_ISOLVIEW=y
+diff --git a/fs/Kconfig b/fs/Kconfig
+index 410a8f5538bec245f4adadc55e7642c9c89832db..63a1bcabfa5c1d0a825d185baf071f0a0d5182e6 100644
+--- a/fs/Kconfig
++++ b/fs/Kconfig
+@@ -44,6 +44,8 @@ source "fs/zonefs/Kconfig"
+ 
+ endif # BLOCK
+ 
++source "fs/isolview/Kconfig"
++
+ config FS_DAX
+ 	bool "File system based Direct Access (DAX) support"
+ 	depends on MMU
+diff --git a/fs/Makefile b/fs/Makefile
+index 102e4cd2bf6976c24192ed4eb9de62249f8f2968..92bb2472181c7054c3bb3b83d3fb7b907f8239b7 100644
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -74,6 +74,7 @@ obj-$(CONFIG_EXT4_FS)		+= ext4/
+ obj-$(CONFIG_EXT2_FS)		+= ext2/
+ obj-$(CONFIG_JBD2)		+= jbd2/
+ obj-$(CONFIG_CRAMFS)		+= cramfs/
++obj-$(CONFIG_ISOLVIEW)	+= isolview/
+ obj-$(CONFIG_SQUASHFS)		+= squashfs/
+ obj-y				+= ramfs/
+ obj-$(CONFIG_HUGETLBFS)		+= hugetlbfs/
+diff --git a/fs/erofs/inode.c b/fs/erofs/inode.c
+index 3ccb7ab58f6a5ce1846f354ac2fec1d6d870fcfd..136cadacc420925108f5acbed184e65250882ca6 100644
+--- a/fs/erofs/inode.c
++++ b/fs/erofs/inode.c
+@@ -348,6 +348,7 @@ struct inode *erofs_iget(struct super_block *sb, erofs_nid_t nid)
+ 	}
+ 	return inode;
+ }
++EXPORT_SYMBOL_GPL(erofs_iget);
+ 
+ int erofs_getattr(struct user_namespace *mnt_userns, const struct path *path,
+ 		  struct kstat *stat, u32 request_mask,
+diff --git a/fs/f2fs/dir.c b/fs/f2fs/dir.c
+index bde28918ec5229b122ae86f55750f5299530a13b..43fb859aba84f7c742ea9451a56e24cef2847eb0 100644
+--- a/fs/f2fs/dir.c
++++ b/fs/f2fs/dir.c
+@@ -613,6 +613,40 @@ struct page *f2fs_init_inode_metadata(struct inode *inode, struct inode *dir,
+ 		page = f2fs_get_node_page(F2FS_I_SB(dir), inode->i_ino);
+ 		if (IS_ERR(page))
+ 			return page;
++		/* S15: first link of a tmpfile (nlink==0) never ran the
++		 * metadata init above (FI_NEW_INODE is clear), so its
++		 * fscrypt context and security/ACL xattrs were never
++		 * persisted -- opening the linked file then fails with
++		 * fscrypt 'Inconsistent encryption context' (-EPERM,
++		 * fs/crypto/hooks.c).  Regular hardlinks (nlink>0) keep
++		 * the inode's existing metadata. */
++		if (inode->i_nlink == 0) {
++			err = f2fs_init_acl(inode, dir, page, dpage);
++			if (err)
++				goto put_error;
++
++			err = f2fs_init_security(inode, dir,
++						 fname ? fname->usr_fname : NULL,
++						 page);
++			if (err)
++				goto put_error;
++
++			if (IS_ENCRYPTED(inode)) {
++				/* S15v2: repair-style rewrite.  The context was
++				 * already written at tmpfile creation
++				 * (f2fs_do_tmpfile), but that one was observed
++				 * inconsistent at open.  f2fs_set_context()
++				 * persists with XATTR_CREATE and refuses to
++				 * overwrite, so drop the stale xattr first. */
++				f2fs_setxattr(inode,
++					F2FS_XATTR_INDEX_ENCRYPTION,
++					F2FS_XATTR_NAME_ENCRYPTION_CONTEXT,
++					NULL, 0, page, 0);
++				err = fscrypt_set_context(inode, page);
++				if (err)
++					goto put_error;
++			}
++		}
+ 	}
+ 
+ 	init_dent_inode(dir, inode, fname, page);
+diff --git a/fs/namespace.c b/fs/namespace.c
+index 4d910be7cc9a3bc2e126e8a58fc88c0eda7e825f..d0a7306781e1667dbc406efd7a5bfb4a14acf6e3 100644
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -12,8 +12,12 @@
+ #include <linux/export.h>
+ #include <linux/capability.h>
+ #include <linux/mnt_namespace.h>
++#include <linux/isolation.h>
++#include <uapi/linux/magic.h>
++#include <linux/nsproxy.h>
+ #include <linux/user_namespace.h>
+ #include <linux/namei.h>
++#include <linux/mm.h>
+ #include <linux/security.h>
+ #include <linux/cred.h>
+ #include <linux/idr.h>
+@@ -713,6 +717,7 @@ struct vfsmount *lookup_mnt(const struct path *path)
+ 	rcu_read_unlock();
+ 	return m;
+ }
++EXPORT_SYMBOL(lookup_mnt);
+ 
+ static inline void lock_ns_list(struct mnt_namespace *ns)
+ {
+@@ -1358,6 +1363,87 @@ static struct mount *mnt_list_next(struct mnt_namespace *ns,
+ }
+ 
+ /* iterator; we want it to have access to namespace_sem, thus here... */
++/*
++ * S8a: repoint inherited property-area VMAs onto the container's forged
++ * files.  Zygote pre-maps /dev/__properties__/... MAP_SHARED and fork
++ * pins the real inode; the pforge bind only rebinds the path, so without
++ * this the app reads real values from the inherited VMA while open()
++ * returns the forge -- a self-contradiction.  At container entry the
++ * zygote child is still single-threaded; for later re-triggers the
++ * mmap_write_lock serialises faults and the bionic property serial
++ * protocol already tolerates pages changing under it (live setprop).
++ */
++static void isolation_remap_prop_vmas(void)
++{
++	struct mm_struct *mm = current->mm;
++	struct vm_area_struct *vma;
++	int c_try = 0, c_repoint = 0;
++
++	if (!mm)
++		return;
++
++	mmap_write_lock(mm);
++	VMA_ITERATOR(vmi, mm, 0);
++	for_each_vma(vmi, vma) {
++		struct file *of = vma->vm_file, *nf;
++		struct path np;
++		char full[128];
++		size_t nlen;
++
++		/* VM_MAYSHARE, not VM_SHARED: read-only shared maps (the
++		 * property areas) lose VM_SHARED in do_mmap's file branch */
++		if (!of || !(vma->vm_flags & VM_MAYSHARE))
++			continue;
++		/* property-area candidates: rebuild the canonical path and
++		 * re-resolve; a wrong guess simply fails lookup and is
++		 * skipped, so no fragile dentry-pointer identity check */
++		nlen = of->f_path.dentry->d_name.len;
++		if (!nlen || nlen >= 80)
++			continue;
++		c_try++;
++		snprintf(full, sizeof(full), "/dev/__properties__/%.*s",
++			 (int)nlen, of->f_path.dentry->d_name.name);
++		/* re-resolve in the new ns; only repoint what changed */
++		if (kern_path(full, LOOKUP_FOLLOW, &np))
++			continue;
++		if (np.dentry->d_inode == of->f_path.dentry->d_inode) {
++			path_put(&np);
++			continue;
++		}
++		nf = dentry_open(&np, O_RDONLY, current_cred());
++		path_put(&np);
++		if (IS_ERR(nf))
++			continue;
++		vma_start_write(vma);
++		/* S9-k2: vm_ops must follow the new file.  The property
++		 * areas are shmem-backed; a non-shmem target under the
++		 * stale shmem_vm_ops is a type confusion in the fault
++		 * path (measured panic in shmem_unused_huge_shrink).
++		 * If the new file refuses the vma, skip the repoint. */
++		{
++			const struct vm_operations_struct *ov = vma->vm_ops;
++
++			vma->vm_ops = NULL;
++			/* S12c: the vma takes over nf's reference directly --
++			 * one owner, one put each way (the old get_file left
++			 * the success path one reference up per repoint). */
++			vma->vm_file = nf;
++			if (call_mmap(nf, vma)) {
++				vma->vm_file = of;
++				vma->vm_ops = ov;
++				fput(nf);
++				continue;
++			}
++			fput(of);
++		}
++		zap_page_range_single(vma, vma->vm_start,
++				     vma->vm_end - vma->vm_start, NULL);
++		c_repoint++;
++	}
++	mmap_write_unlock(mm);
++	pr_info("isolation: prop repoint try=%d ok=%d\n", c_try, c_repoint);
++}
++
+ static void *m_start(struct seq_file *m, loff_t *pos)
+ {
+ 	struct proc_mounts *p = m->private;
+@@ -1404,6 +1490,7 @@ static int m_show(struct seq_file *m, void *v)
+ {
+ 	struct proc_mounts *p = m->private;
+ 	struct mount *r = v;
++
+ 	return p->show(m, &r->mnt);
+ }
+ 
+@@ -4730,6 +4817,54 @@ static int mntns_install(struct nsset *nsset, struct ns_common *ns)
+ 	return 0;
+ }
+ 
++/*
++ * isolation_switch_mntns - switch current to a prepared mount namespace
++ *
++ * Same semantics as mntns_install() minus the capability checks: this is
++ * called by the in-tree isolation trigger on the task being specialised,
++ * on behalf of a namespace pre-built by privileged userspace. It swaps the
++ * mnt_ns on the task's nsproxy AND re-roots fs->root/fs->pwd so path
++ * resolution stays consistent with the new namespace (switching nsproxy
++ * alone leaves stale vfsmounts and hangs the task).
++ */
++int isolation_switch_mntns(struct nsproxy *new_ns)
++{
++	struct fs_struct *fs = current->fs;
++	struct mnt_namespace *mnt_ns;
++	struct path root;
++	int err;
++
++	if (!new_ns || !new_ns->mnt_ns)
++		return -EINVAL;
++	mnt_ns = new_ns->mnt_ns;
++
++	if (is_anon_ns(mnt_ns))
++		return -EINVAL;
++
++	/*
++	 * fs must not be shared: re-rooting a shared fs_struct would
++	 * redirect other tasks (e.g. zygote) as well.
++	 */
++	if (fs->users != 1)
++		return -EINVAL;
++
++	err = vfs_path_lookup(mnt_ns->root->mnt.mnt_root, &mnt_ns->root->mnt,
++			      "/", LOOKUP_DOWN, &root);
++	if (err)
++		return err;
++
++	switch_task_namespaces(current, new_ns);
++
++	set_fs_pwd(fs, &root);
++	set_fs_root(fs, &root);
++
++	path_put(&root);
++	isolation_remap_prop_vmas();
++	return 0;
++}
++EXPORT_SYMBOL_GPL(isolation_switch_mntns);
++
++
+ static struct user_namespace *mntns_owner(struct ns_common *ns)
+ {
+ 	return to_mnt_ns(ns)->user_ns;
+diff --git a/fs/proc/fd.c b/fs/proc/fd.c
+index 913bef0d2a36c4ed0d49dfba1b18cac612cdbe5f..d6eb71f18ecf61105c26b1e6a9235d537ae05cb6 100644
+--- a/fs/proc/fd.c
++++ b/fs/proc/fd.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/sched/signal.h>
+ #include <linux/errno.h>
++#include <linux/isolation.h>
+ #include <linux/dcache.h>
+ #include <linux/path.h>
+ #include <linux/fdtable.h>
+@@ -54,10 +55,18 @@ static int seq_show(struct seq_file *m, void *v)
+ 	if (ret)
+ 		return ret;
+ 
+-	seq_printf(m, "pos:\t%lli\nflags:\t0%o\nmnt_id:\t%i\nino:\t%lu\n",
+-		   (long long)file->f_pos, f_flags,
+-		   real_mount(file->f_path.mnt)->mnt_id,
+-		   file_inode(file)->i_ino);
++	/* D-13 ⑤出口对位：mnt_id 取 golden 口（helper 内置 S12 门控；
++	 * 宿主读者维持真值）。ino 维持真值（S7 台账：无第二参照系）。 */
++	{
++		int mnt_id = real_mount(file->f_path.mnt)->mnt_id;
++		int gid = isolation_golden_mnt_id(&file->f_path);
++
++		if (gid >= 0)
++			mnt_id = gid;
++		seq_printf(m, "pos:\t%lli\nflags:\t0%o\nmnt_id:\t%i\nino:\t%lu\n",
++			   (long long)file->f_pos, f_flags,
++			   mnt_id, file_inode(file)->i_ino);
++	}
+ 
+ 	/* show_fd_locks() never deferences files so a stale value is safe */
+ 	show_fd_locks(m, file, files);
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index 37f6cefe07be3a2e39a2f1ed90894e9159bfef70..247433129e5c204f9c63a7bc9e36d8043fb2a998 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -19,6 +19,7 @@
+ #include <linux/page_idle.h>
+ #include <linux/shmem_fs.h>
+ #include <linux/uaccess.h>
++#include <linux/isolation.h>
+ #include <linux/pkeys.h>
+ #include <trace/hooks/mm.h>
+ 
+@@ -288,7 +289,7 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
+ 
+ 	if (file) {
+ 		struct inode *inode = file_inode(vma->vm_file);
+-		dev = inode->i_sb->s_dev;
++		dev = isolview_inode_dev(inode);
+ 		ino = inode->i_ino;
+ 		pgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;
+ 	}
+diff --git a/fs/quota/quota.c b/fs/quota/quota.c
+index 052f143e2e0e11b7dbd85e4644c810d0cf3cf94f..ed6d15d17a55ba80b0e0c4ea3f86efe2bc8dde1b 100644
+--- a/fs/quota/quota.c
++++ b/fs/quota/quota.c
+@@ -976,6 +976,8 @@ SYSCALL_DEFINE4(quotactl_fd, unsigned int, fd, unsigned int, cmd,
+ 	unsigned int cmds = cmd >> SUBCMDSHIFT;
+ 	unsigned int type = cmd & SUBCMDMASK;
+ 	struct fd f;
++	struct path target;
++	bool forwarded = false;
+ 	int ret;
+ 
+ 	f = fdget_raw(fd);
+@@ -986,13 +988,21 @@ SYSCALL_DEFINE4(quotactl_fd, unsigned int, fd, unsigned int, cmd,
+ 	if (type >= MAXQUOTAS)
+ 		goto out;
+ 
++	sb = f.file->f_path.mnt->mnt_sb;
++	/* 叠层归属转发（#12）：配额查询归真 sb，判定树原生执行（零复刻）。
++	 * Q_QUOTAON 语义不变（do_quotactl 仍收哨兵 path） */
++	if (sb->s_qcop && sb->s_qcop->resolve_quota_target &&
++	    !sb->s_qcop->resolve_quota_target(&f.file->f_path, &target)) {
++		sb = target.dentry->d_sb;
++		forwarded = true;
++	}
+ 	if (quotactl_cmd_write(cmds)) {
+-		ret = mnt_want_write(f.file->f_path.mnt);
++		/* 冻保护落在有效 mnt（转发后=真 mnt） */
++		ret = mnt_want_write(forwarded ? target.mnt :
++				     f.file->f_path.mnt);
+ 		if (ret)
+-			goto out;
++			goto out_put;
+ 	}
+-
+-	sb = f.file->f_path.mnt->mnt_sb;
+ 	if (quotactl_cmd_onoff(cmds))
+ 		down_write(&sb->s_umount);
+ 	else
+@@ -1006,7 +1016,10 @@ SYSCALL_DEFINE4(quotactl_fd, unsigned int, fd, unsigned int, cmd,
+ 		up_read(&sb->s_umount);
+ 
+ 	if (quotactl_cmd_write(cmds))
+-		mnt_drop_write(f.file->f_path.mnt);
++		mnt_drop_write(forwarded ? target.mnt : f.file->f_path.mnt);
++out_put:
++	if (forwarded)
++		path_put(&target);
+ out:
+ 	fdput(f);
+ 	return ret;
+diff --git a/fs/stat.c b/fs/stat.c
+index ef50573c72a2692908d5ad8bcd68e9a09e501c78..d51f142edfa1baf57200dee901026ad0e9df562c 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/blkdev.h>
+ #include <linux/export.h>
++#include <linux/isolation.h>
+ #include <linux/mm.h>
+ #include <linux/errno.h>
+ #include <linux/file.h>
+@@ -233,6 +234,14 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
+ 	error = vfs_getattr(&path, stat, request_mask, flags);
+ 
+ 	stat->mnt_id = real_mount(path.mnt)->mnt_id;
++	/* D-13 ⑤出口对位：视图读者取 golden 口（helper 内置 S12 门控；
++	 * 宿主读者 -1 维持真值）。与 fdinfo/回放同源。 */
++	{
++		int gid = isolation_golden_mnt_id(&path);
++
++		if (gid >= 0)
++			stat->mnt_id = gid;
++	}
+ 	stat->result_mask |= STATX_MNT_ID;
+ 
+ 	if (path.mnt->mnt_root == path.dentry)
+diff --git a/include/linux/quota.h b/include/linux/quota.h
+index aed9f4dff843823d94f211ca80f11a4f3737f8e5..240b952dd463313c7eddc81169e4632692e16430 100644
+--- a/include/linux/quota.h
++++ b/include/linux/quota.h
+@@ -447,7 +447,11 @@ struct quotactl_ops {
+ 	int (*get_state)(struct super_block *, struct qc_state *);
+ 	int (*rm_xquota)(struct super_block *, unsigned int);
+ 
+-	ANDROID_KABI_RESERVE(1);
++	/* 叠层 fs 配额归属转发（#12）：0=成功（*target 持引用，调用方 path_put），
++	 * 无转发返负。命中后配额查询换至真 sb，判定树原生执行（零复刻）。
++	 * 走 KABI 预留槽（__GENKSYMS__ 视图=原 u64 槽位且顺序不变 → CRC 稳定） */
++	ANDROID_KABI_USE(1, int (*resolve_quota_target)(const struct path *path,
++						       struct path *target));
+ 	ANDROID_KABI_RESERVE(2);
+ };
+ 
+diff --git a/kernel/Makefile b/kernel/Makefile
+index c6e7c752992963898500ab060f845593ae3db051..0c114a0ad26b5588df3a9685a5a9e7cb212a505a 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -7,6 +7,7 @@ obj-y     = fork.o exec_domain.o panic.o \
+ 	    cpu.o exit.o softirq.o resource.o \
+ 	    sysctl.o capability.o ptrace.o user.o \
+ 	    signal.o sys.o umh.o workqueue.o pid.o task_work.o \
++	    isolation.o isolation_container.o \
+ 	    extable.o params.o \
+ 	    kthread.o sys_ni.o nsproxy.o \
+ 	    notifier.o ksysfs.o cred.o reboot.o \
+diff --git a/kernel/sys.c b/kernel/sys.c
+index ba7926d7b59cd7f7de2b6e543bdf049bd33147ed..10dbc7b9e84486805d4680c9ecf8a7509c0304f3 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -25,6 +25,7 @@
+ #include <linux/times.h>
+ #include <linux/posix-timers.h>
+ #include <linux/security.h>
++#include <linux/isolation.h>
+ #include <linux/random.h>
+ #include <linux/suspend.h>
+ #include <linux/tty.h>
+@@ -727,7 +728,11 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+ 		goto error;
+ 
+ 	flag_nproc_exceeded(new);
+-	return commit_creds(new);
++	retval = commit_creds(new);
++	if (!retval)
++		isolation_handle_setid(from_kuid_munged(current_user_ns(),
++							current_uid()));
++	return retval;
+ 
+ error:
+ 	abort_creds(new);
+@@ -1305,6 +1310,9 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+ 	down_read(&uts_sem);
+ 	memcpy(&tmp, utsname(), sizeof(tmp));
+ 	up_read(&uts_sem);
++	/* S9-L1/L2: golden uts replay for the isolated self-view;
++	 * the live kernel build identity must never reach the view. */
++	isolation_uts_fill(&tmp);
+ 	if (copy_to_user(name, &tmp, sizeof(tmp)))
+ 		return -EFAULT;
+ 
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+index ad079e55282315107a798478a0c221e1c46f611d..c8c5e0296ffba536c7ae488974125a6794620df1 100644
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -3213,11 +3213,6 @@ static int selinux_inode_setxattr(struct user_namespace *mnt_userns,
+ 	ad.u.dentry = dentry;
+ 
+ 	isec = backing_inode_security(dentry);
+-	rc = avc_has_perm(&selinux_state,
+-			  sid, isec->sid, isec->sclass,
+-			  FILE__RELABELFROM, &ad);
+-	if (rc)
+-		return rc;
+ 
+ 	rc = security_context_to_sid(&selinux_state, value, size, &newsid,
+ 				     GFP_KERNEL);
+@@ -3254,6 +3249,16 @@ static int selinux_inode_setxattr(struct user_namespace *mnt_userns,
+ 	if (rc)
+ 		return rc;
+ 
++	/* no-op relabel：新旧 SID 相同，无 relabel 发生 */
++	if (isec->sid == newsid)
++		return 0;
++
++	rc = avc_has_perm(&selinux_state,
++			  sid, isec->sid, isec->sclass,
++			  FILE__RELABELFROM, &ad);
++	if (rc)
++		return rc;
++
+ 	rc = avc_has_perm(&selinux_state,
+ 			  sid, newsid, isec->sclass,
+ 			  FILE__RELABELTO, &ad);
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index 5e7bd32dbbdab15aef7e82cd183be087cec0fa4f..b114eb22d110084ca23819326131b9425dbf4182 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -2293,6 +2293,7 @@ void selinux_policy_commit(struct selinux_state *state,
+  * This function will flush the access vector cache after
+  * loading the new policy.
+  */
++
+ int security_load_policy(struct selinux_state *state, void *data, size_t len,
+ 			 struct selinux_load_state *load_state)
+ {
+@@ -2315,6 +2316,7 @@ int security_load_policy(struct selinux_state *state, void *data, size_t len,
+ 	if (rc)
+ 		goto err_sidtab;
+ 
++
+ 	newpolicy->policydb.len = len;
+ 	rc = selinux_set_mapping(&newpolicy->policydb, secclass_map,
+ 				&newpolicy->map);
+@@ -2975,6 +2977,43 @@ int selinux_policy_genfs_sid(struct selinux_policy *policy,
+  * @state: SELinux state
+  * @sb: superblock in question
+  */
++/*
++ * S17: kernel built-in fs_use supplement.  Some filesystems
++ * (isolview) are declared in-kernel instead of in the shipped
++ * policy.  Borrow an existing XATTR donor entry's behaviour and
++ * context; the SID comes from ocontext_to_sid() so it is always
++ * self-consistent with the live policy (no raw sid copying).
++ */
++static const char * const selinux_fsuse_builtin_types[] = {
++	"isolview",
++};
++
++static const char * const selinux_fsuse_donors[] = {
++	"ext4", "f2fs",
++};
++
++static struct ocontext *selinux_fsuse_builtin(struct policydb *policydb,
++					      const char *fstype)
++{
++	struct ocontext *c;
++	size_t i;
++
++	for (i = 0; i < ARRAY_SIZE(selinux_fsuse_builtin_types); i++)
++		if (!strcmp(fstype, selinux_fsuse_builtin_types[i]))
++			break;
++	if (i == ARRAY_SIZE(selinux_fsuse_builtin_types))
++		return NULL;
++	for (i = 0; i < ARRAY_SIZE(selinux_fsuse_donors); i++)
++		for (c = policydb->ocontexts[OCON_FSUSE]; c; c = c->next)
++			if (c->u.name && !strcmp(c->u.name, selinux_fsuse_donors[i]) &&
++			    c->v.behavior == SECURITY_FS_USE_XATTR)
++				return c;
++	for (c = policydb->ocontexts[OCON_FSUSE]; c; c = c->next)
++		if (c->v.behavior == SECURITY_FS_USE_XATTR)
++			return c;
++	return NULL;
++}
++
+ int security_fs_use(struct selinux_state *state, struct super_block *sb)
+ {
+ 	struct selinux_policy *policy;
+@@ -3003,6 +3042,8 @@ int security_fs_use(struct selinux_state *state, struct super_block *sb)
+ 			break;
+ 		c = c->next;
+ 	}
++	if (!c) /* S17: kernel built-in fs_use supplement */
++		c = selinux_fsuse_builtin(policydb, fstype);
+ 
+ 	if (c) {
+ 		sbsec->behavior = c->v.behavior;

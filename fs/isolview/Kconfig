@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0
+config ISOLVIEW
+	tristate "isolview identity superblock"
+	help
+	  isolview serves the container filesystem view from a captured
+	  node table (base) plus a per-container delta tree: the tree is
+	  the whitelist, metadata is capture values, content is delegated
+	  to erofs.  One instance mounts one real-mount scope subtree
+	  (装配 N 挂载, 任务书 D-12).  Say M to build it as a module, Y to
+	  link it in; unsure, say N.
