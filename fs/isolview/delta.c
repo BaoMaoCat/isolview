@@ -200,29 +200,6 @@ static int delta_child(struct isolview_info *info, const char *rel,
 	return 0;
 }
 
-/* D2（债 #16）：rename 杀 T0 源名须留痕——delta 侧 whiteout 墓碑（S_IFCHR 0,0），
- * 否则 remount 对账时 T0 旧名以 base 态复活。仅 T0 源名（BASE/BASE_DELTA）需
- * 要；运行期 NODE_DELTA 名 T0 不收录，无复活面。 */
-static int delta_whiteout(struct isolview_info *info, const char *rel)
-{
-	struct path pp;
-	struct dentry *d;
-	int ret;
-
-	ret = delta_child(info, rel, &pp, &d);
-	if (ret)
-		return ret;
-	inode_lock(pp.dentry->d_inode);
-	if (d_is_negative(d))
-		ret = vfs_mknod(&init_user_ns, pp.dentry->d_inode, d, S_IFCHR, 0);
-	else
-		ret = -EEXIST;
-	inode_unlock(pp.dentry->d_inode);
-	dput(d);
-	path_put(&pp);
-	return ret;
-}
-
 static int delta_mkdir_at(struct dentry *anchor, const char *abspath)
 {
 	char *parent;
@@ -605,10 +582,14 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 	if (!info->delta_abs)
 		return -ENODEV;
 
-	/* D2：T0 源名判据（materialize/bind 前采样——bind 会把 BASE 翻成
-	 * BASE_DELTA，且 NODE_DELTA 名不需墓碑） */
+	/* B：T0 源名判据——T0 名不可变（write/chmod/unlink/rmdir/rename
+	 * 全拒，B4 面同构收齐）；delta 自生名正常搬。原 D2 whiteout 留痕
+	 * 机制随此拒判整体拆除（T0 名无死亡即无复活）。采样须在
+	 * materialize/bind 之前——bind 会把 BASE 翻成 BASE_DELTA。 */
 	base_name = (bind->obj->state == NODE_BASE ||
 		     bind->obj->state == NODE_BASE_DELTA);
+	if (base_name)
+		return -EROFS;
 	if (!delta_backed(bind)) {
 		ret = delta_materialize(info, bind);
 		if (ret)
@@ -659,11 +640,6 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 		delta_bind(info, bind, od);	/* od 经 d_move 跟到目标名；
 						 * bind 自带旧绑定替换，无需瞬态解绑 */
 		delta_refresh(info, bind);
-		/* D2：T0 源名留痕（墓碑），remount 不复活；留痕失败不回滚
-		 * rename（变异已成，降级为残留债并告警） */
-		if (base_name && delta_whiteout(info, src_rel))
-			pr_warn("isolview: rename whiteout failed: %s\n",
-				src_rel);
 	}
 	dput(nd);
 	dput(od);
@@ -920,17 +896,6 @@ static int delta_scan_dir(struct isolview_info *info, struct iso_node *dirn,
 				ret = -ENOMEM;
 				goto out;
 			}
-		}
-		if (IS_WHITEOUT(in)) {
-			/* D2（债 #16）：whiteout=持久墓碑——标 GONE（lookup 负口
-			 * 不回落 base，D-10；ls 面由 node_exists 滤）且不清理
-			 * （跨 remount 保形）。序：tree_load 先建 T0 节点，本处
-			 * 对账即标（mount 期 current_cred()==info->cred）。 */
-			spin_lock(&child->obj->bind_lock);
-			child->obj->state = NODE_GONE;
-			spin_unlock(&child->obj->bind_lock);
-			dput(d);
-			continue;
 		}
 		/* 树结构即类型：有子节点必为 dir。delta 侧类型冲突 = 状态污染
 		 * （别名 symlink 残留类）——涂成 symlink 会让 VFS 跟随走出视图

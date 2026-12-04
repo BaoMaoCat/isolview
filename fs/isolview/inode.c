@@ -93,7 +93,7 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 /* setattr 即可表达变异点：保证 delta 在（base 件按写路径语义 copy_up），
  * 下穿真件后 delta_refresh 涂装——快照单一来源，simple_setattr 不再是
  * 第二写者。身份面（uid/gid）paint 守卫天然冻结 = stat-lies-by-design。
- * 不可表达变异（unlink/rmdir 无 whiteout）仍 -EROFS，见 namei。
+ * 不可表达变异（unlink/rmdir）仍 -EROFS，见 namei（T0 名不可变面）。
  * 锁序恒为 视图 inode（VFS 持）→ 真件 inode，与 write/rename 同形。 */
 static int isolview_setattr(struct user_namespace *mnt_userns,
 			    struct dentry *dentry, struct iattr *attr)
