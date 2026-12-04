@@ -84,42 +84,99 @@ static int isolation_cfg_open(struct inode *inode, struct file *file)
 	return single_open(file, isolation_cfg_show, NULL);
 }
 
+/* One targets policy line "<uid>[ <ns_inum>]":
+ *   0       valid policy line (uid filled; inum optional)
+ *   -ENOENT not a policy line (empty / '#' comment)
+ *   -EINVAL malformed (bad uid / bad or extra token / oversized token)
+ * Single parser shared by cfg_write (fail-fast validate) and the status
+ * readout -- one semantic, no drift between writer and reader. */
+static int isolation_policy_parse_line(const char *line, size_t len,
+				       uid_t *uid, unsigned int *inum,
+				       bool *have_inum);
+
+/* Validate a config image's targets section (everything before the
+ * first "#BASELINE" substring -- same split rule as isolation_cfg_get).
+ * Returns 0, or -EINVAL with *@bad set to the 1-based bad line number. */
+static int isolation_cfg_validate(const char *text, int *bad)
+{
+	const char *sep = strstr(text, ISOL_CFG_TAG_BASE);
+	size_t tlen = sep ? (size_t)(sep - text) : strlen(text);
+	const char *p = text;
+	int lineno = 0;
+
+	while ((size_t)(p - text) < tlen && *p) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		uid_t uid;
+		unsigned int inum;
+		bool have_inum;
+		int ret;
+
+		lineno++;
+		if ((size_t)(p - text) + len > tlen)
+			len = tlen - (size_t)(p - text);
+		ret = isolation_policy_parse_line(p, len, &uid, &inum,
+						  &have_inum);
+		if (ret == -EINVAL) {
+			if (bad)
+				*bad = lineno;
+			return -EINVAL;
+		}
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+	return 0;
+}
+
 static ssize_t isolation_cfg_write(struct file *file, const char __user *buf,
 				   size_t count, loff_t *ppos)
 {
+	char *scratch;
 	size_t len;
+	int bad = 0;
 
-	if (*ppos == 0) {
-		if (count >= ISOL_CFG_SIZE)
-			return -ENOSPC;
-		mutex_lock(&isolation_cfg_lock);
-		memset(isolation_cfg_buf, 0, ISOL_CFG_SIZE);
-		if (copy_from_user(isolation_cfg_buf, buf, count)) {
-			mutex_unlock(&isolation_cfg_lock);
-			return -EFAULT;
-		}
-		isolation_cfg_len = count;
-		isolation_cfg_buf[count] = '\0';
-		mutex_unlock(&isolation_cfg_lock);
-		*ppos = count;
-		return count;
-	}
+	if (count >= ISOL_CFG_SIZE)
+		return -ENOSPC;
+	scratch = kmalloc(ISOL_CFG_SIZE, GFP_KERNEL);
+	if (!scratch)
+		return -ENOMEM;
 
-	/* append mode (cat may split writes) */
+	/* build the candidate image in scratch first: a rejected write
+	 * never touches the shared buffer (fail-atomic). */
 	mutex_lock(&isolation_cfg_lock);
-	len = isolation_cfg_len;
+	len = (*ppos == 0) ? 0 : isolation_cfg_len;
 	if (len + count >= ISOL_CFG_SIZE) {
 		mutex_unlock(&isolation_cfg_lock);
+		kfree(scratch);
 		return -ENOSPC;
 	}
-	if (copy_from_user(isolation_cfg_buf + len, buf, count)) {
+	if (len)
+		memcpy(scratch, isolation_cfg_buf, len);
+	if (copy_from_user(scratch + len, buf, count)) {
 		mutex_unlock(&isolation_cfg_lock);
+		kfree(scratch);
 		return -EFAULT;
 	}
+	scratch[len + count] = '\0';
+
+	if (isolation_cfg_validate(scratch, &bad)) {
+		mutex_unlock(&isolation_cfg_lock);
+		kfree(scratch);
+		pr_warn("isolation: config reject bad line %d\n", bad);
+		return -EINVAL;
+	}
+
+	/* commit window: valid -> valid; concurrent mmap readers may see
+	 * a torn mix of old/new lines mid-memcpy (deploy-time only --
+	 * full line-atomicity needs double-buffering, deliberately not
+	 * paid for here). */
+	memcpy(isolation_cfg_buf, scratch, len + count);
 	isolation_cfg_len = len + count;
 	isolation_cfg_buf[isolation_cfg_len] = '\0';
 	mutex_unlock(&isolation_cfg_lock);
-	*ppos += count;
+	kfree(scratch);
+	*ppos = len + count;
 	return count;
 }
 
@@ -658,16 +715,39 @@ static ssize_t isolation_proj_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 	kbuf[count] = '\0';
 
+	/* "!" = explicit clear verb */
 	p = kbuf;
-	while (p && *p && n < PROJ_MAX) {
-		unsigned int id;
-		char *nl = strchr(p, '\n');
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (p[0] == '!' && (p[1] == '\0' || p[1] == '\n')) {
+		mutex_lock(&proj_lock);
+		proj_cnt = 0;
+		mutex_unlock(&proj_lock);
+		pr_info("isolation: proj hide-list cleared\n");
+		return count;
+	}
 
-		if (nl)
-			*nl = '\0';
-		if (sscanf(p, "%u", &id) == 1)
+	p = kbuf;
+	while (p && *p) {
+		char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		char tok[32];
+		unsigned int id;
+
+		while (len && (p[len - 1] == '\r' || p[len - 1] == ' '))
+			len--;
+		if (len) {
+			if (n >= PROJ_MAX || len >= sizeof(tok))
+				return -EINVAL;
+			memcpy(tok, p, len);
+			tok[len] = '\0';
+			if (kstrtouint(tok, 10, &id))
+				return -EINVAL;
 			ids[n++] = id;
-		p = nl ? nl + 1 : NULL;
+		}
+		if (!nl)
+			break;
+		p = nl + 1;
 	}
 
 	mutex_lock(&proj_lock);
@@ -756,13 +836,47 @@ static ssize_t isolation_uts_write(struct file *file,
 				   const char __user *buf,
 				   size_t count, loff_t *ppos)
 {
-	char kbuf[256], *p, *nl;
+	char kbuf[256], *p, *nl, *ver;
+	int ne = 0;
 
 	if (count == 0 || count >= sizeof(kbuf))
 		return -EINVAL;
 	if (copy_from_user(kbuf, buf, count))
 		return -EFAULT;
 	kbuf[count] = '\0';
+
+	/* "!" = explicit clear verb */
+	p = kbuf;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (p[0] == '!' && (p[1] == '\0' || p[1] == '\n')) {
+		mutex_lock(&uts_lock);
+		memset(uts_golden_release, 0, sizeof(uts_golden_release));
+		memset(uts_golden_version, 0, sizeof(uts_golden_version));
+		uts_have = false;
+		mutex_unlock(&uts_lock);
+		pr_info("isolation: golden uts cleared\n");
+		return count;
+	}
+
+	/* validate shape first: 1-2 non-empty lines, each < UTS_FIELD_LEN */
+	p = kbuf;
+	while (*p) {
+		char *e = strchr(p, '\n');
+		size_t l = e ? (size_t)(e - p) : strlen(p);
+
+		while (l && (p[l - 1] == '\r' || p[l - 1] == ' '))
+			l--;
+		if (l) {
+			if (l >= UTS_FIELD_LEN || ++ne > 2)
+				return -EINVAL;
+		}
+		if (!e)
+			break;
+		p = e + 1;
+	}
+	if (ne < 1)
+		return -EINVAL;
 
 	mutex_lock(&uts_lock);
 	memset(uts_golden_release, 0, sizeof(uts_golden_release));
@@ -772,12 +886,14 @@ static ssize_t isolation_uts_write(struct file *file,
 	if (nl) {
 		*nl = '\0';
 		strscpy(uts_golden_release, p, UTS_FIELD_LEN);
-		p = nl + 1;
-		nl = strchr(p, '\n');
+		ver = nl + 1;
+		nl = strchr(ver, '\n');
 		if (nl)
 			*nl = '\0';
-		if (*p)
-			strscpy(uts_golden_version, p, UTS_FIELD_LEN);
+		if (*ver)
+			strscpy(uts_golden_version, ver, UTS_FIELD_LEN);
+	} else {
+		strscpy(uts_golden_release, p, UTS_FIELD_LEN);
 	}
 	uts_have = uts_golden_release[0] != '\0';
 	mutex_unlock(&uts_lock);
@@ -836,9 +952,9 @@ EXPORT_SYMBOL_GPL(isolation_uts_fill);
  * semantic; keep in sync if the attach join ever changes.
  */
 
-/* Parse one targets policy line "<uid>[ <ns_inum>]"; 0 on hit. */
-static int status_policy_line(const char *line, size_t len, uid_t *uid,
-			      unsigned int *inum, bool *have_inum)
+/* Definition of the single policy-line parser (contract above). */
+static int isolation_policy_parse_line(const char *line, size_t len, uid_t *uid,
+				       unsigned int *inum, bool *have_inum)
 {
 	char tok[32];
 	unsigned int val;
@@ -851,7 +967,7 @@ static int status_policy_line(const char *line, size_t len, uid_t *uid,
 	while (len && (line[len - 1] == '\r' || line[len - 1] == ' '))
 		len--;
 	if (!len || line[0] == '#')
-		return -EINVAL;
+		return -ENOENT;
 
 	ulen = 0;
 	while (ulen < len && line[ulen] != ' ' && line[ulen] != '\t')
@@ -872,11 +988,14 @@ static int status_policy_line(const char *line, size_t len, uid_t *uid,
 	}
 	*have_inum = false;
 	*inum = 0;
-	if (len && len < sizeof(tok)) {
+	if (len) {
+		if (len >= sizeof(tok))
+			return -EINVAL;
 		memcpy(tok, line, len);
 		tok[len] = '\0';
-		if (!kstrtouint(tok, 10, inum))
-			*have_inum = true;
+		if (kstrtouint(tok, 10, inum))
+			return -EINVAL;
+		*have_inum = true;
 	}
 	return 0;
 }
@@ -938,7 +1057,7 @@ static int status_bind_rows(struct seq_file *m, const char *targets, bool emit)
 		bool have_inum;
 		uid_t uid;
 
-		if (!status_policy_line(p, len, &uid, &inum, &have_inum)) {
+		if (!isolation_policy_parse_line(p, len, &uid, &inum, &have_inum)) {
 			hit = status_view_join(inum, have_inum);
 			if (hit) {
 				hitn++;
