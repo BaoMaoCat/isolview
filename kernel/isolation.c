@@ -40,6 +40,7 @@
 #include <linux/list.h>
 #include <linux/err.h>
 #include <linux/kstrtox.h>
+#include <linux/workqueue.h>
 #include <linux/mnt_namespace.h>
 #include <linux/ns_common.h>
 #include <asm/unaligned.h>
@@ -262,12 +263,17 @@ EXPORT_SYMBOL_GPL(isolation_cfg_get);
  * ("<uid>" legacy sole, or "<uid> <ns_inum>") against the registry.
  *
  * Locking: writers take isolation_views_lock (mutex); readers walk under
- * rcu_read_lock.  Retired entries are freed only after synchronize_rcu(),
- * so a reader's entry pointer is always live -- no dangling pointer and
- * no address-reuse aliasing.  Writes are serialized by the mutex.
+ * rcu_read_lock.  Teardown invariant (B): put_nsproxy() NEVER runs under
+ * isolation_views_lock -- a pin drop can cascade into ns teardown ->
+ * mount dissolve -> isolview_info_release -> isolation_view_mnt_ref(-1)
+ * which re-enters this mutex (and would sleep in atomic from an RCU
+ * callback).  view_unlink_locked() therefore only unlinks; the grace
+ * period + pin drop + free run in workqueue process context.  Readers
+ * stay safe: entries outlive them via the deferred retire.
  */
 struct isolation_view {
 	struct list_head	link;
+	struct work_struct	work;	/* retire tail (B: see invariant) */
 	struct nsproxy		*ns;	/* pinned; ns->mnt_ns is the key */
 	int			mnt_refs;
 	bool			registered;
@@ -311,13 +317,26 @@ static struct isolation_view *view_create(struct nsproxy *ns)
 	return v;
 }
 
-/* caller holds isolation_views_lock; unlinks and frees past a grace period */
-static void view_remove(struct isolation_view *v)
+/* Retire tail: process context, no lock held.  The grace period lets
+ * RCU readers finish dereferencing v->ns before the pin is dropped;
+ * the drop itself may cascade into isolation_view_mnt_ref(-1) -- which
+ * is exactly why it must not run under isolation_views_lock. */
+static void view_retire_work(struct work_struct *work)
 {
-	list_del_rcu(&v->link);
+	struct isolation_view *v = container_of(work, struct isolation_view,
+						work);
+
 	synchronize_rcu();
 	put_nsproxy(v->ns);
 	kfree(v);
+}
+
+/* caller holds isolation_views_lock; unlink now, retire later */
+static void view_unlink_locked(struct isolation_view *v)
+{
+	list_del_rcu(&v->link);
+	INIT_WORK(&v->work, view_retire_work);
+	schedule_work(&v->work);
 }
 
 static struct nsproxy *nsproxy_get_ref(struct task_struct *task)
@@ -407,6 +426,7 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 	char tmp[16];
 	struct task_struct *task;
 	struct nsproxy *ns;
+	struct nsproxy *defer_put = NULL;
 	bool unreg = false;
 	int pid, ret = 0;
 
@@ -419,17 +439,38 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 		tmp[count - 1] = '\0';
 
 	mutex_lock(&isolation_views_lock);
-	if (!strcmp(tmp, "0")) {
+	if (!strcmp(tmp, "0") || !strcmp(tmp, "!0") || !strcmp(tmp, "!")) {
 		struct isolation_view *v, *n;
+		bool force = tmp[0] == '!';
 
 		list_for_each_entry(v, &isolation_views, link) {
-			if (v->mnt_refs > 0) {
+			if (!force && v->mnt_refs > 0) {
 				ret = -EBUSY;
 				goto out_unlock;
 			}
 		}
 		list_for_each_entry_safe(v, n, &isolation_views, link)
-			view_remove(v);
+			view_unlink_locked(v);
+		goto out_unlock;
+	}
+
+	if (tmp[0] == '!') {
+		/* !<inum> = force-retire one view by nsfs inum.  The pid
+		 * may be dead (that is the point); the registry key is
+		 * the inum, same key space as the config policy. */
+		struct isolation_view *v;
+		unsigned int inum;
+
+		if (kstrtouint(tmp + 1, 10, &inum)) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		v = view_find_inum(inum);
+		if (!v) {
+			ret = -ENOENT;
+			goto out_unlock;
+		}
+		view_unlink_locked(v);
 		goto out_unlock;
 	}
 
@@ -471,7 +512,7 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 	if (unreg) {
 		struct isolation_view *v = view_find_ns(ns->mnt_ns);
 
-		put_nsproxy(ns);
+		defer_put = ns;
 		if (!v) {
 			ret = -ENOENT;
 			goto out_unlock;
@@ -480,17 +521,17 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 			ret = -EBUSY;
 			goto out_unlock;
 		}
-		view_remove(v);
+		view_unlink_locked(v);
 	} else {
 		struct isolation_view *v = view_find_ns(ns->mnt_ns);
 
 		if (v) {
 			v->registered = true;
-			put_nsproxy(ns);	/* entry already pins one */
+			defer_put = ns;	/* entry already pins one */
 		} else {
 			v = view_create(ns);	/* consumes the ref */
 			if (!v) {
-				put_nsproxy(ns);
+				defer_put = ns;
 				ret = -ENOMEM;
 				goto out_unlock;
 			}
@@ -501,6 +542,8 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 	}
 out_unlock:
 	mutex_unlock(&isolation_views_lock);
+	if (defer_put)
+		put_nsproxy(defer_put);
 	return ret ? ret : count;
 }
 
@@ -638,7 +681,7 @@ int isolation_view_mnt_ref(struct mnt_namespace *mnt_ns, int delta)
 	if (WARN_ON_ONCE(v->mnt_refs < 0))
 		v->mnt_refs = 0;
 	if (v->mnt_refs == 0 && !v->registered)
-		view_remove(v);
+		view_unlink_locked(v);
 out:
 	mutex_unlock(&isolation_views_lock);
 	return ret;
@@ -1197,7 +1240,7 @@ static bool isolation_is_zygote_child(void)
  * so it must stay lockless.  A view entry pins its nsproxy, which pins
  * the mnt_namespace; the pointer is compare-only, never dereferenced
  * beyond that -- no lock, no UAF window.  Retired entries outlive every
- * reader via the grace period in view_remove(). */
+ * reader via the retire work in view_unlink_locked(). */
 /* S12: the single view-reader predicate for every identity
  * and visibility hook.  Lockless and safe in atomic context.
  * Semantics: the reader is in ANY isolated view mount namespace
