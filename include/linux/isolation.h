@@ -14,6 +14,17 @@ struct inode;
  * mount; this returns the owning mount's captured dev. */
 dev_t isolview_inode_dev(struct inode *inode);
 
+struct mnt_namespace;
+
+/* isolview instance readout (D件): iterate the live isolview instances
+ * mounted into @ns.  @fn receives each instance's option identity;
+ * the callback runs in process context with the superblock pinned
+ * (may sleep) and must not be called under isolation_views_lock. */
+int isolview_iter_instances(struct mnt_namespace *ns,
+			    int (*fn)(const char *scope, const char *base,
+				      const char *delta, dev_t sdev, void *ctx),
+			    void *ctx);
+
 void isolation_handle_setid(uid_t uid);
 const struct cred *isolation_get_cred(void);
 int isolation_container_build(uid_t uid);

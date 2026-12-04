@@ -1098,7 +1098,7 @@ EXPORT_SYMBOL_GPL(isolation_uts_fill);
  * write-only (0200 verbs); this node is the single read face.
  *
  * Format v1 -- the header line freezes semantics, bump vN on change:
- *   #ISOL_STATUS v1
+ *   #ISOL_STATUS v2
  *   cfg_bytes <n>          raw config length as loaded
  *   cfg_targets <n>        policy lines (non-empty, non-comment)
  *   cfg_baseline <n>       baseline lines (non-empty, non-comment)
@@ -1107,6 +1107,7 @@ EXPORT_SYMBOL_GPL(isolation_uts_fill);
  *   uts_version <str>
  *   views <n>              registry entries (registered | count-only)
  *   V <ns_inum> <registered 0|1> <mnt_refs>
+ *   I <maj:min> <scope>\t<base>\t<delta>   (per live instance)
  *   bind <n>               policy uids resolved to a view
  *   C <uid> <ns_inum> <registered> <mnt_refs>
  *   proj <n>
@@ -1248,6 +1249,17 @@ static int status_bind_rows(struct seq_file *m, const char *targets, bool emit)
 	return hitn;
 }
 
+/* I-row printer for isolview_iter_instances (D件). */
+static int status_instance_row(const char *scope, const char *base,
+			       const char *delta, dev_t sdev, void *ctx)
+{
+	struct seq_file *m = ctx;
+
+	seq_printf(m, "I %u:%u %s\t%s\t%s\n", MAJOR(sdev), MINOR(sdev),
+		   scope, base, delta);
+	return 0;
+}
+
 static int isolation_status_show(struct seq_file *m, void *v)
 {
 	char *targets = NULL, *baseline = NULL;
@@ -1279,7 +1291,7 @@ static int isolation_status_show(struct seq_file *m, void *v)
 		ver[0] = '\0';
 	}
 
-	seq_printf(m, "#ISOL_STATUS v1\n");
+	seq_printf(m, "#ISOL_STATUS v2\n");
 	seq_printf(m, "cfg_bytes %zu\n", cfg_len);
 	seq_printf(m, "cfg_targets %d\n", t_cnt);
 	seq_printf(m, "cfg_baseline %d\n", b_cnt);
@@ -1287,14 +1299,53 @@ static int isolation_status_show(struct seq_file *m, void *v)
 	seq_printf(m, "uts_release %s\n", rel);
 	seq_printf(m, "uts_version %s\n", ver);
 
+	/* views segment: snapshot under the lock (with nsproxy pins),
+	 * print outside -- isolview_iter_instances takes s_umount and
+	 * fill_super nests views_lock under s_umount, never the reverse. */
+	{
+		struct status_snap {
+			unsigned int inum;
+			int registered;
+			int mnt_refs;
+			struct nsproxy *ns;
+		} *snap = NULL;
+		int i = 0;
+
+		mutex_lock(&isolation_views_lock);
+		list_for_each_entry(ve, &isolation_views, link)
+			v_cnt++;
+		if (v_cnt) {
+			snap = kcalloc(v_cnt, sizeof(*snap), GFP_KERNEL);
+			if (!snap) {
+				mutex_unlock(&isolation_views_lock);
+				kfree(targets);
+				kfree(baseline);
+				return -ENOMEM;
+			}
+		}
+		list_for_each_entry(ve, &isolation_views, link) {
+			snap[i].inum = from_mnt_ns(ve->ns->mnt_ns)->inum;
+			snap[i].registered = ve->registered;
+			snap[i].mnt_refs = ve->mnt_refs;
+			snap[i].ns = ve->ns;
+			get_nsproxy(snap[i].ns);
+			i++;
+		}
+		mutex_unlock(&isolation_views_lock);
+
+		seq_printf(m, "views %d\n", v_cnt);
+		for (i = 0; i < v_cnt; i++) {
+			seq_printf(m, "V %u %d %d\n", snap[i].inum,
+				   snap[i].registered, snap[i].mnt_refs);
+			isolview_iter_instances(snap[i].ns->mnt_ns,
+						status_instance_row, m);
+		}
+		for (i = 0; i < v_cnt; i++)
+			put_nsproxy(snap[i].ns);
+		kfree(snap);
+	}
+
 	mutex_lock(&isolation_views_lock);
-	list_for_each_entry(ve, &isolation_views, link)
-		v_cnt++;
-	seq_printf(m, "views %d\n", v_cnt);
-	list_for_each_entry(ve, &isolation_views, link)
-		seq_printf(m, "V %u %d %d\n",
-			   from_mnt_ns(ve->ns->mnt_ns)->inum,
-			   ve->registered ? 1 : 0, ve->mnt_refs);
 	hitn = status_bind_rows(m, targets, false);
 	seq_printf(m, "bind %d\n", hitn);
 	status_bind_rows(m, targets, true);

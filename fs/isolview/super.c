@@ -11,6 +11,8 @@
 #include <linux/statfs.h>
 #include <linux/module.h>
 #include <linux/namei.h>
+#include <linux/dcache.h>
+#include <linux/limits.h>
 #include <linux/quota.h>
 #include <linux/magic.h>
 #include <linux/slab.h>
@@ -445,6 +447,57 @@ static struct file_system_type isolview_fs_type = {
 	.kill_sb	= isolview_kill_sb,
 	.owner		= THIS_MODULE,
 };
+
+/* ========== instance readout iterator (D件) ==========
+ * Walk live isolview instances mounted into @ns and report each one's
+ * mount-option identity (scope, base, delta) plus its anon dev.  Zero
+ * ownership crossing: every field is the info's own, read while the
+ * superblock is pinned (iterate_supers_type holds s_umount).  Sleeps
+ * (d_path) -- callers must NOT hold isolation_views_lock: fill_super
+ * nests that mutex under s_umount, so holding both here would invert
+ * the order. */
+struct isol_iter_arg {
+	struct mnt_namespace *ns;
+	int (*fn)(const char *scope, const char *base, const char *delta,
+		  dev_t sdev, void *ctx);
+	void *ctx;
+	int n;
+};
+
+static void isol_iter_one(struct super_block *sb, void *p)
+{
+	struct isol_iter_arg *a = p;
+	struct isolview_info *info = sb->s_fs_info;
+	char *bbuf, *bstr = "";
+
+	if (!info || info->view_ns != a->ns)
+		return;
+	bbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (bbuf && info->base_root.dentry) {
+		char *r = d_path(&info->base_root, bbuf, PATH_MAX);
+
+		if (!IS_ERR(r))
+			bstr = r;
+	}
+	a->n++;
+	a->fn(info->scope ? info->scope : "", bstr,
+	      info->delta_abs ? info->delta_abs : "", info->anon_dev, a->ctx);
+	kfree(bbuf);
+}
+
+int isolview_iter_instances(struct mnt_namespace *ns,
+			    int (*fn)(const char *scope, const char *base,
+				      const char *delta, dev_t sdev, void *ctx),
+			    void *ctx)
+{
+	struct isol_iter_arg a = { .ns = ns, .fn = fn, .ctx = ctx };
+
+	if (!ns || !fn)
+		return 0;
+	iterate_supers_type(&isolview_fs_type, isol_iter_one, &a);
+	return a.n;
+}
+EXPORT_SYMBOL_GPL(isolview_iter_instances);
 
 static int __init isolview_init(void)
 {
