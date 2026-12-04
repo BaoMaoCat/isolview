@@ -41,6 +41,8 @@
 #include <linux/err.h>
 #include <linux/kstrtox.h>
 #include <linux/workqueue.h>
+#include <linux/spinlock.h>
+#include <linux/ktime.h>
 #include <linux/mnt_namespace.h>
 #include <linux/ns_common.h>
 #include <asm/unaligned.h>
@@ -67,6 +69,121 @@ EXPORT_SYMBOL_GPL(isolation_get_cred);
 #define ISOL_CFG_ORDER		2	/* 16 KiB */
 #define ISOL_CFG_MAGIC		0x49534f43	/* 'ISOC' */
 #define ISOL_CFG_TAG_BASE	"#BASELINE"
+
+/* ========== event ring (/proc/isolation/events) ==========
+ * Format v1 (header line freezes semantics):
+ *   #ISOL_EVENTS v1
+ *   <seq> <ts_ns> <verb> <args...>     one line per event
+ *   #gap <n>                            reader fell behind the ring
+ * Ring: 256 slots, overwrite-oldest.  Single-reader tail semantics:
+ * each open starts at the window bottom and consumes forward (read
+ * advances the per-open cursor; no partial lines are ever emitted).
+ * Producers: spinlock + vsnprintf, leaf lock (taken under cfg/uts/
+ * proj/views mutexes is fine -- the event lock never nests outside). */
+#define ISOL_EV_MAX	256
+#define ISOL_EV_LINE	96
+
+static char isol_ev_ring[ISOL_EV_MAX][ISOL_EV_LINE];
+static u64 isol_ev_seq;
+static DEFINE_SPINLOCK(isol_ev_lock);
+
+static void isol_event(const char *verb, const char *fmt, ...)
+{
+	u64 seq;
+	int off;
+
+	spin_lock(&isol_ev_lock);
+	seq = isol_ev_seq++;
+	off = snprintf(isol_ev_ring[seq % ISOL_EV_MAX], ISOL_EV_LINE,
+		       "%llu %llu %s ", seq, ktime_get_mono_fast_ns(), verb);
+	if (fmt && off > 0 && off < ISOL_EV_LINE) {
+		va_list args;
+
+		va_start(args, fmt);
+		vsnprintf(isol_ev_ring[seq % ISOL_EV_MAX] + off,
+			  ISOL_EV_LINE - off, fmt, args);
+		va_end(args);
+	}
+	spin_unlock(&isol_ev_lock);
+}
+
+struct isol_ev_reader {
+	u64 next;
+	bool hdr;	/* v1 header line not yet emitted */
+};
+
+static int isolation_events_open(struct inode *inode, struct file *file)
+{
+	struct isol_ev_reader *r = kzalloc(sizeof(*r), GFP_KERNEL);
+	u64 seq;
+
+	if (!r)
+		return -ENOMEM;
+	seq = READ_ONCE(isol_ev_seq);
+	r->next = (seq > ISOL_EV_MAX) ? seq - ISOL_EV_MAX : 0;
+	r->hdr = true;
+	file->private_data = r;
+	return 0;
+}
+
+static ssize_t isolation_events_read(struct file *file, char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	struct isol_ev_reader *r = file->private_data;
+	size_t used = 0;
+
+	while (used < count) {
+		char line[ISOL_EV_LINE + 32];
+		int n;
+
+		if (r->hdr) {
+			r->hdr = false;
+			n = snprintf(line, sizeof(line), "#ISOL_EVENTS v1\n");
+			if (n < 0 || used + n > count) {
+				r->hdr = true;
+				break;
+			}
+			if (copy_to_user(buf + used, line, n))
+				return used ? used : -EFAULT;
+			used += n;
+			continue;
+		}
+		spin_lock(&isol_ev_lock);
+		if (r->next + ISOL_EV_MAX < isol_ev_seq) {
+			u64 skipped = isol_ev_seq - ISOL_EV_MAX - r->next;
+
+			r->next = isol_ev_seq - ISOL_EV_MAX;
+			spin_unlock(&isol_ev_lock);
+			n = snprintf(line, sizeof(line), "#gap %llu\n", skipped);
+		} else if (r->next < isol_ev_seq) {
+			n = snprintf(line, sizeof(line), "%s\n",
+				     isol_ev_ring[r->next % ISOL_EV_MAX]);
+			r->next++;
+			spin_unlock(&isol_ev_lock);
+		} else {
+			spin_unlock(&isol_ev_lock);
+			break;
+		}
+		if (n < 0 || used + n > count)
+			break;
+		if (copy_to_user(buf + used, line, n))
+			return used ? used : -EFAULT;
+		used += n;
+	}
+	return used;
+}
+
+static int isolation_events_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
+}
+
+static const struct proc_ops isolation_events_pops = {
+	.proc_open	= isolation_events_open,
+	.proc_read	= isolation_events_read,
+	.proc_release	= isolation_events_release,
+};
 
 static char *isolation_cfg_buf;
 static size_t isolation_cfg_len;
@@ -164,6 +281,7 @@ static ssize_t isolation_cfg_write(struct file *file, const char __user *buf,
 	if (isolation_cfg_validate(scratch, &bad)) {
 		mutex_unlock(&isolation_cfg_lock);
 		kfree(scratch);
+		isol_event("cfg", "reject line=%d", bad);
 		pr_warn("isolation: config reject bad line %d\n", bad);
 		return -EINVAL;
 	}
@@ -173,6 +291,7 @@ static ssize_t isolation_cfg_write(struct file *file, const char __user *buf,
 	 * full line-atomicity needs double-buffering, deliberately not
 	 * paid for here). */
 	memcpy(isolation_cfg_buf, scratch, len + count);
+	isol_event("cfg", "bytes=%zu", len + count);
 	isolation_cfg_len = len + count;
 	isolation_cfg_buf[isolation_cfg_len] = '\0';
 	mutex_unlock(&isolation_cfg_lock);
@@ -451,6 +570,7 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 		}
 		list_for_each_entry_safe(v, n, &isolation_views, link)
 			view_unlink_locked(v);
+		isol_event(force ? "force-all" : "clear", NULL);
 		goto out_unlock;
 	}
 
@@ -471,6 +591,7 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 			goto out_unlock;
 		}
 		view_unlink_locked(v);
+		isol_event("force", "inum=%u", inum);
 		goto out_unlock;
 	}
 
@@ -522,6 +643,8 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 			goto out_unlock;
 		}
 		view_unlink_locked(v);
+		isol_event("unregister", "inum=%u",
+			   (unsigned int)from_mnt_ns(ns->mnt_ns)->inum);
 	} else {
 		struct isolation_view *v = view_find_ns(ns->mnt_ns);
 
@@ -537,6 +660,7 @@ static ssize_t isolation_ns_write(struct file *file, const char __user *buf,
 			}
 			v->registered = true;
 		}
+		isol_event("register", "mounted=%d", v->mnt_refs > 0);
 		pr_info("isolation: view-ns registered%s\n",
 			v->mnt_refs ? " (mounted)" : "");
 	}
@@ -678,6 +802,7 @@ int isolation_view_mnt_ref(struct mnt_namespace *mnt_ns, int delta)
 		}
 	}
 	v->mnt_refs += delta;
+	isol_event(delta > 0 ? "mount" : "umount", "refs=%d", v->mnt_refs);
 	if (WARN_ON_ONCE(v->mnt_refs < 0))
 		v->mnt_refs = 0;
 	if (v->mnt_refs == 0 && !v->registered)
@@ -766,6 +891,7 @@ static ssize_t isolation_proj_write(struct file *file, const char __user *buf,
 		mutex_lock(&proj_lock);
 		proj_cnt = 0;
 		mutex_unlock(&proj_lock);
+		isol_event("proj", "clear");
 		pr_info("isolation: proj hide-list cleared\n");
 		return count;
 	}
@@ -797,6 +923,7 @@ static ssize_t isolation_proj_write(struct file *file, const char __user *buf,
 	memcpy(proj_hide, ids, n * sizeof(u32));
 	proj_cnt = n;
 	mutex_unlock(&proj_lock);
+	isol_event("proj", "n=%d", n);
 	pr_info("isolation: proj hide-list %d ids\n", n);
 	return count;
 }
@@ -898,6 +1025,7 @@ static ssize_t isolation_uts_write(struct file *file,
 		memset(uts_golden_version, 0, sizeof(uts_golden_version));
 		uts_have = false;
 		mutex_unlock(&uts_lock);
+		isol_event("uts", "clear");
 		pr_info("isolation: golden uts cleared\n");
 		return count;
 	}
@@ -940,6 +1068,7 @@ static ssize_t isolation_uts_write(struct file *file,
 	}
 	uts_have = uts_golden_release[0] != '\0';
 	mutex_unlock(&uts_lock);
+	isol_event("uts", "set=%d", uts_have);
 	pr_info("isolation: golden uts set (%d)\n", uts_have);
 	return count;
 }
@@ -1272,6 +1401,7 @@ void isolation_handle_setid(uid_t uid)
 	if (!isolation_is_zygote_child())
 		return;
 
+	isol_event("attach", "uid=%u", uid);
 	pr_info("isolation: setid uid=%u pid=%d comm=%s\n",
 		uid, task_pid_nr(current), current->comm);
 
@@ -1321,6 +1451,8 @@ static int __init isolation_init(void)
 	proc_create("uts", 0200, dir, &isolation_uts_pops);
 
 	proc_create("status", 0400, dir, &isolation_status_pops);
+
+	proc_create("events", 0400, dir, &isolation_events_pops);
 
 	pr_info("isolation: config buffer ready (%d KiB)\n",
 		ISOL_CFG_SIZE / 1024);
