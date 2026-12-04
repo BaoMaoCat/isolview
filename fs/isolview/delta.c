@@ -1016,16 +1016,30 @@ int delta_scan_root(struct isolview_info *info)
 	return ret;
 }
 
-/* ---------- 挂载者凭证 wrapper（ovl 同型，copy_up.c override_creds） ----------
- * 真文件系统操作一律以挂载者凭证执行：delta 目录属主/标签与容器 uid
- * 无关；视图身份面由 getattr 层画（④'）。wrapper-split 保证 revert 不漏。 */
+/* ---------- 凭证口径（ovl 同型，copy_up.c override_creds） ----------
+ * 既有件操作以挂载者凭证执行（真件属主不拦路）；新件创建走写者凭证
+ * （真件属主+标签=写者，身份跨挂载持久——K2：出生涂装取真件 kstat）。
+ * delta 目录管理仍与容器 uid 无关；视图身份面由 getattr 层画（④'）。
+ * wrapper-split 保证 revert 不漏。 */
 struct file *delta_open(struct isolview_info *info, struct iso_node *node,
 			int flags, umode_t mode)
 {
-	const struct cred *old = override_creds(info->cred);
-	struct file *f = delta_open_impl(info, node, flags, mode);
+	struct file *f;
 
-	revert_creds(old);
+	if (delta_backed(node)) {
+		/* 既有件：挂载者代开（真件属主不拦路，读写既有内容） */
+		const struct cred *old = override_creds(info->cred);
+
+		f = delta_open_impl(info, node, flags, mode);
+		revert_creds(old);
+	} else {
+		/* 新件创建：写者凭证落真件（K2）——真件属主 + fscreate 标签
+		 * = 写者，跨挂载出生涂装（扫描 kstat，node_paint_stat 出生
+		 * 即定）取到正确身份与标签，重开权限不再被挂载者属主覆写
+		 * （SharedPreferences 二次保存 EACCES 的根因）。对齐
+		 * delta_materialize 的 current_cred 口径。 */
+		f = delta_open_impl(info, node, flags, mode);
+	}
 	return f;
 }
 
@@ -1055,11 +1069,8 @@ int delta_rmdir(struct isolview_info *info, struct iso_node *node)
 int delta_symlink(struct isolview_info *info, struct iso_node *node,
 		  const char *symname)
 {
-	const struct cred *old = override_creds(info->cred);
-	int ret = delta_symlink_impl(info, node, symname);
-
-	revert_creds(old);
-	return ret;
+	/* 符号链=新建名恒走写者凭证（同 delta_open 新件口径，K2 同类） */
+	return delta_symlink_impl(info, node, symname);
 }
 
 int delta_materialize(struct isolview_info *info, struct iso_node *node)
