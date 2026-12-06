@@ -42,7 +42,7 @@ static int isolview_xattr_get_delta(const struct xattr_handler *handler,
 				    struct dentry *dentry, struct inode *inode,
 				    const char *name, void *buffer, size_t size)
 {
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	const char *full;
 	int ret;
 
@@ -82,7 +82,7 @@ static int isolview_xattr_set_delta(const struct xattr_handler *handler,
 				    const char *name, const void *buffer,
 				    size_t size, int flags)
 {
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 	const char *full;
 	const struct cred *old;
@@ -150,16 +150,56 @@ static int isolview_initxattrs(struct inode *inode, const struct xattr *xattrs,
 
 /* 新建件标签 = 策略 type_transition（security_inode_init_security，
  * 与 ext4/f2fs create 同一官方缝隙；may_create 的 associate 判定同源） */
+/* delta 出生件唯一真相：type=app_data_file（策略常量）× category=任务 MLS。
+ * 不走 face_born 口径（那是 task domain，proc face 用）；不走 type_transition
+ * （parent SID 链已坏，init_security 产出不可信——15 字节笔误时代的遗产）。
+ * init_security 仍跑：只为 may_create/associate 官方缝隙；label 以本函数为准。
+ * 任务 ctx 格式：user:role:type:mls，mls=s0[:cats]（第 4 段起）。 */
+static int paint_delta_birth(struct inode *inode, struct iso_node *node)
+{
+	char *tctx = NULL, *nctx;
+	u32 sid = 0, tlen = 0;
+	const char *mls;
+	int ncolon;
+
+	security_cred_getsecid(current_cred(), &sid);
+	if (!sid)
+		return -EINVAL;
+	if (security_secid_to_secctx(sid, &tctx, &tlen) < 0 || !tctx)
+		return -EINVAL;
+	mls = tctx;
+	for (ncolon = 0; *mls && ncolon < 3; mls++) {
+		if (*mls == ':')
+			ncolon++;
+	}
+	if (ncolon < 3) {
+		kfree(tctx);
+		return -EINVAL;
+	}
+	nctx = kasprintf(GFP_KERNEL, "u:object_r:app_data_file:%s", mls);
+	kfree(tctx);
+	if (!nctx)
+		return -ENOMEM;
+	kfree(node->obj->label);
+	node->obj->label = nctx;
+	security_inode_setsecurity(inode, "selinux", nctx, strlen(nctx) + 1, 0);
+	return 0;
+}
+
 void node_paint_label(struct inode *inode, struct inode *dir,
 		      struct iso_node *node, const struct qstr *name)
 {
-	if (!node->obj->label) {
+	if (node->obj->label)
+		return;
+	if (delta_backed(node)) {
+		/* 唯一真相=paint_delta_birth；init_security 仅 associate 缝隙 */
 		security_inode_init_security(inode, dir, name,
 					     isolview_initxattrs, node);
-		if (delta_backed(node))
-			security_inode_setsecurity(inode, "selinux",
-				"app_data_file", 15, 0);
+		paint_delta_birth(inode, node);
+		return;
 	}
+	security_inode_init_security(inode, dir, name,
+				     isolview_initxattrs, node);
 }
 
 /* 活体件标签：真 fs 可能走 genfscon（proc/sysfs 不落盘 xattr），
@@ -224,7 +264,7 @@ static int isolview_xattr_get(const struct xattr_handler *handler,
 			      struct dentry *dentry, struct inode *inode,
 			      const char *name, void *buffer, size_t size)
 {
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	size_t len;
 
 	/*
@@ -306,7 +346,7 @@ static int isolview_xattr_set_security(const struct xattr_handler *handler,
 				       const char *name, const void *buffer,
 				       size_t size, int flags)
 {
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	int ret;
 
 	ret = isolview_xattr_set_delta(handler, mnt_userns, dentry, inode,
@@ -358,7 +398,7 @@ const struct xattr_handler *isolview_xattr_handlers[] = {
 ssize_t isolview_listxattr(struct dentry *dentry, char *buf, size_t size)
 {
 	struct inode *inode = d_inode(dentry);
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	static const char selinux_name[] = XATTR_NAME_SELINUX;
 	const size_t slen = sizeof(selinux_name);
 	char *dbuf = NULL;

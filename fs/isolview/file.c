@@ -21,7 +21,7 @@
 
 int isolview_open(struct inode *inode, struct file *file)
 {
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 	bool write = (file->f_flags & O_ACCMODE) != O_RDONLY;
 	struct file *real;
@@ -61,8 +61,19 @@ int isolview_open(struct inode *inode, struct file *file)
 	 * delta_open 拿 -ENOENT 再回退到同一结果，纯浪费一次 delta 树走
 	 * （性能基准 open 单元实测的固定开销来源之一）。
 	 */
-	if (!write && !delta_backed(node) && node->obj->nid)
+	/* erofs 早退仅限无 backing 的纯 base 件；有 delta/fwd 必开真件
+	 * 设 private_data（ioctl/mmap/fsync 同源契约） */
+	if (!write && !delta_backed(node) && !fwd_is_bound(node->obj) &&
+	    node->obj->nid) {
 		return 0;
+	}
+
+	/* 纯洞读（nid=0 且无 delta 件）：零 delta 接触，直走 live 兜底。
+	 * 契约：冻结面=捕获覆盖、live 面=显式登记、洞=live 兜底。
+	 * 必须短路——delta 管线的 filp_open 会走 mt_delta 路径，
+	 * 部分域下 -EACCES，而洞本无 delta 件可开（A/B 实证）。 */
+	if (!write && !delta_backed(node) && !node->obj->nid)
+		goto hole_live;
 
 	/* 确保 delta 父路径在（与 isolview_create 同构）——否则
 	 * filp_open 撞 ENOENT，delta_bind 不跑，delta_d 悬空 */
@@ -73,11 +84,30 @@ int isolview_open(struct inode *inode, struct file *file)
 	if (IS_ERR(real)) {
 		if (PTR_ERR(real) == -ENOENT && !write && node->obj->nid)
 			return 0;	/* base 内容路径（erofs 委托） */
+		if (PTR_ERR(real) == -ENOENT && !write && !node->obj->nid)
+			goto hole_live;
 		return PTR_ERR(real);
 	}
 	file->private_data = real;
 	delta_face_stamp(file->f_path.dentry, real->f_path.dentry);
 	return 0;
+
+hole_live:
+	/* 洞内容面 live 兜底（与短路共用）：fwd 绑定开真件。
+	 * 身份面不动（paint 保持冻结）——只兜内容面。 */
+	{
+		struct path fp;
+
+		if (fwd_get_hole(info, node, &fp))
+			return -ENOENT;
+		real = dentry_open(&fp, file->f_flags | O_NOATIME,
+				   current_cred());
+		path_put(&fp);
+		if (IS_ERR(real))
+			return PTR_ERR(real);
+		file->private_data = real;
+		return 0;
+	}
 }
 
 int isolview_file_release(struct inode *inode, struct file *file)
@@ -87,6 +117,15 @@ int isolview_file_release(struct inode *inode, struct file *file)
 		file->private_data = NULL;
 	}
 	return 0;
+}
+
+long isolview_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct file *real = file->private_data;
+
+	if (real && real->f_op->unlocked_ioctl)
+		return real->f_op->unlocked_ioctl(real, cmd, arg);
+	return -ENOTTY;
 }
 
 int isolview_fsync(struct file *file, loff_t start, loff_t end, int datasync)
@@ -107,7 +146,7 @@ int isolview_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 long isolview_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 {
 	struct inode *inode = file_inode(file);
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 	struct file *real = file->private_data;
 	int ret;
@@ -133,7 +172,7 @@ int isolview_quota_target(const struct path *path, struct path *target)
 
 	if (!inode || !inode->i_private)
 		return -ENOENT;
-	node = inode->i_private;
+	node = iso_inode_node(inode);
 	info = inode->i_sb->s_fs_info;
 
 	/* 持引用采样（A）：fwd_get/delta_dget 的 ref 转移给 target
@@ -229,7 +268,7 @@ static ssize_t delta_read_iter(struct kiocb *iocb, struct iov_iter *to,
 static ssize_t erofs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 	struct inode *ei;
 	loff_t pos = iocb->ki_pos;
@@ -287,7 +326,7 @@ ssize_t isolview_read_iter(struct kiocb *iocb, struct iov_iter *to)
 ssize_t isolview_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *real = iocb->ki_filp->private_data;
-	struct iso_node *node = iocb->ki_filp->f_inode->i_private;
+	struct iso_node *node = iso_inode_node(iocb->ki_filp->f_inode);
 	struct isolview_info *info = iocb->ki_filp->f_inode->i_sb->s_fs_info;
 	loff_t pos = iocb->ki_pos;
 	ssize_t done;
@@ -308,7 +347,7 @@ ssize_t isolview_write_iter(struct kiocb *iocb, struct iov_iter *from)
 static int isolview_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 	struct inode *ei = NULL;
 	struct address_space *src_map;
@@ -340,8 +379,16 @@ static int isolview_read_folio(struct file *file, struct folio *folio)
 				goto out_unlock;
 			}
 			src_map = bd->d_inode->i_mapping;
+		} else if (!node->obj->nid) {
+			/* 000D-b：洞内容面兜底（mmap 未换 mapping 时的安全网） */
+			if (fwd_get_hole(info, node, &fp)) {
+				err = -EIO;
+				goto out_unlock;
+			}
+			src_map = fp.dentry->d_inode->i_mapping;
+			is_fwd = true;
 		} else {
-			if (!info->base_root.dentry || !node->obj->nid) {
+			if (!info->base_root.dentry) {
 				err = -EIO;
 				goto out_unlock;
 			}

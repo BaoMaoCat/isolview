@@ -26,7 +26,7 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 			    u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 
 	/* FORWARD 活体件：全量委托真 fs（bind 面=系统给的）。
 	 * stx_mnt_id 由 vfs_statx 无条件覆盖为本挂载 id（fs/stat.c:235），
@@ -99,7 +99,7 @@ static int isolview_setattr(struct user_namespace *mnt_userns,
 			    struct dentry *dentry, struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 	struct dentry *tgt, *dd = NULL;
 	struct path fp;
@@ -116,6 +116,12 @@ static int isolview_setattr(struct user_namespace *mnt_userns,
 	} else {
 		if (iso_node_state(node) == NODE_ABSENT)
 			return -ENOENT;
+		/* 0009：捕获件身份恒冻结（stat-lies-by-design）——chown 显式拒，
+		 * 不再隐性下穿改 backing 属主；delta 出生件走 notify_change
+		 * →delta_refresh→paint 跟随 */
+		if ((attr->ia_valid & (ATTR_UID | ATTR_GID)) &&
+		    node->obj->ino && node->obj->ino < ISO_INO_SYNTH_BASE)
+			return -EPERM;
 		if (!info->delta_abs)
 			return -ENODEV;
 		/* 绑定优先伺服（#20）：GONE 僵尸经保留绑定直改真件；
@@ -143,7 +149,8 @@ static int isolview_setattr(struct user_namespace *mnt_userns,
 	return ret;
 }
 
-/* 变异点把 node 活体字段同步进已物化的 inode（身份字段不动）。 */
+/* 变异点把 node 活体字段同步进已物化的 inode（捕获件身份字段不动；
+ * 合成 ino 件身份随 0009 分层同步——getattr 走 generic_fillattr 读 inode）。 */
 void isolview_inode_sync(struct iso_node *node)
 {
 	struct inode *inode = node->obj->inode;
@@ -156,6 +163,10 @@ void isolview_inode_sync(struct iso_node *node)
 	inode->i_atime = node->obj->atime;
 	inode->i_mtime = node->obj->mtime;
 	inode->i_ctime = node->obj->ctime;
+	if (node->obj->ino >= ISO_INO_SYNTH_BASE) {
+		i_uid_write(inode, node->obj->uid);
+		i_gid_write(inode, node->obj->gid);
+	}
 }
 
 /* FWD_LIVE 的权限判定委托真 inode：真机 /proc/<pid> 走 proc_pid_permission
@@ -166,19 +177,54 @@ void isolview_inode_sync(struct iso_node *node)
 static int isolview_permission(struct user_namespace *mnt_userns,
 			       struct inode *inode, int mask)
 {
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
+	struct isolview_info *info = node->obj->info;
 	struct path fp;
 	struct inode *ri;
 	int ret;
 
-	if (node->obj->fwd_state != FWD_LIVE || !node->obj->fwd.dentry)
+	/* RCU-walk 不可持引用/不可绑定（path_put/lookup 可睡）：回退 ref-walk（A）。
+	 * 未绑且无 live 基址时 unix 判定不睡，可走快径。 */
+	if (mask & MAY_NOT_BLOCK) {
+		/* 已绑（委托可睡）或待绑（行走可睡）才回退 ref-walk；
+		 * DEAD/无基址走 unix 快径不睡 */
+		if (fwd_is_bound(node->obj) ||
+		    (info->live_root.dentry && node->obj->fwd_state == FWD_NONE))
+			return -ECHILD;
 		return generic_permission(mnt_userns, inode, mask);
-	/* RCU-walk 不可持引用（path_put 可睡）：回退 ref-walk（A） */
-	if (mask & MAY_NOT_BLOCK)
-		return -ECHILD;
-	if (!fwd_get(node->obj, &fp))
+	}
+	/* lazy-bind：捕获件首次查权限时绑真件，不置 FWD_LIVE——内容照旧
+	 * 冻结。权限面恒真值（1415 族同型病的结构性收口：generic_permission
+	 * 对非 generic 仲裁的真 fs 必翻车，FUSE/proc 同理）。delta 件真身在
+	 * delta 树不在 live 基址，不绑；无真件回落 unix。 */
+	if (node->obj->fwd_state == FWD_NONE && !delta_backed(node) &&
+	    info->live_root.dentry) {
+		if (fwd_bind_live(info, node) == 0) {
+			/* 升格 PERM：并发下 LIVE 优先，不得降级 */
+			spin_lock(&node->obj->bind_lock);
+			if (node->obj->fwd_state == FWD_NONE)
+				node->obj->fwd_state = FWD_PERM;
+			spin_unlock(&node->obj->bind_lock);
+		}
+	}
+	/* 权限专委件采样（守恒式直采）：绑而不活不进 fwd_get——那个口是
+	 * 活委托语义（映射/内容面），此处任意真件绑定即可问权限。 */
+	spin_lock(&node->obj->bind_lock);
+	if (node->obj->fwd.dentry) {
+		fp = node->obj->fwd;
+		path_get(&fp);
+		spin_unlock(&node->obj->bind_lock);
+	} else {
+		spin_unlock(&node->obj->bind_lock);
 		return generic_permission(mnt_userns, inode, mask);
+	}
 	ri = fp.dentry->d_inode;
+	/* 自委托防线：委托目标必须是异 sb 真件——同 sb = 绑到视图自身，
+	 * 直调 i_op->permission 即 isolview_permission 递归（panic 实证）。 */
+	if (ri->i_sb == inode->i_sb) {
+		path_put(&fp);
+		return generic_permission(mnt_userns, inode, mask);
+	}
 	if (ri->i_op->permission)
 		ret = ri->i_op->permission(mnt_userns, ri, mask);
 	else
@@ -221,6 +267,8 @@ const struct inode_operations isolview_dir_inode_ops = {
 	.create		= isolview_create,
 	.mkdir		= isolview_mkdir,
 	.symlink	= isolview_symlink,
+	.link		= isolview_link,
+	.tmpfile	= isolview_tmpfile,
 	.unlink		= isolview_unlink,
 	.rmdir		= isolview_rmdir,
 	.rename		= isolview_rename,
@@ -271,7 +319,7 @@ static const char *iso_link_target(struct iso_node *node,
 static const char *isolview_get_link(struct dentry *dentry, struct inode *inode,
 				     struct delayed_call *done)
 {
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 
 	/* FWD_LIVE：链接目标与 getattr/open 同源，委托真 fs（审计表）。
@@ -334,7 +382,7 @@ static int isolview_readlink(struct dentry *dentry, char __user *buf,
 			     int buflen)
 {
 	struct inode *inode = d_inode(dentry);
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 	DEFINE_DELAYED_CALL(done);
 	const char *link;
@@ -397,7 +445,7 @@ static int isolview_d_revalidate(struct dentry *dentry, unsigned int flags)
 		inode = d_inode_rcu(dentry);
 		if (!inode)
 			return 1;
-		node = inode->i_private;
+		node = iso_inode_node(inode);
 		if (node && node->obj->fwd_state == FWD_LIVE && node->obj->fwd_pid)
 			return -ECHILD;
 		return 1;
@@ -406,7 +454,7 @@ static int isolview_d_revalidate(struct dentry *dentry, unsigned int flags)
 	inode = d_inode(dentry);
 	if (!inode)
 		return 1;
-	node = inode->i_private;
+	node = iso_inode_node(inode);
 	if (!node || node->obj->fwd_state != FWD_LIVE || !node->obj->fwd_pid)
 		return 1;
 
@@ -462,7 +510,7 @@ const struct dentry_operations isolview_dentry_ops = {
  * Keying on obj makes the D1 dual-name contract structural: alias link
  * and canonical link share one obj (M2), so both names materialise one
  * inode (two dentries one inode) with no call-site canon discipline.
- * i_private holds the canonical link -- rel/parent consumers are
+ * i_private holds the obj (same lifetime as inode); node = obj->home --
  * path-level (M4 revisits).  Object memory outlives every inode on it
  * (put_super frees the tree after shrink/evict, see isolview_put_super),
  * so pointer identity is stable.
@@ -471,7 +519,11 @@ static int isolview_iget_test(struct inode *inode, void *data)
 {
 	struct iso_node *node = data;
 
-	return ((struct iso_node *)inode->i_private)->obj == node->obj;
+	/* 000B：ino 代际比对——复生发新号，陈代 inode（僵尸 fd 持）拒配，
+	 * iget5 自然发新件（真机同构：重建同名=新 inode）。与 D4 face
+	 * 变体的元组 test 同构。 */
+	return inode->i_private == node->obj &&
+	       inode->i_ino == node->obj->ino;
 }
 
 static int isolview_iget_set(struct inode *inode, void *data)
@@ -479,7 +531,7 @@ static int isolview_iget_set(struct inode *inode, void *data)
 	struct iso_node *node = ((struct iso_node *)data)->obj->home;
 
 	inode->i_ino = node->obj->ino;
-	inode->i_private = node;
+	inode->i_private = node->obj;
 	return 0;
 }
 
@@ -488,7 +540,7 @@ static int isolview_iget_set(struct inode *inode, void *data)
  * 都可能踩到陈尸）。 */
 void isolview_evict_inode(struct inode *inode)
 {
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 
 	if (node && node->obj->inode == inode)
 		node->obj->inode = NULL;
@@ -507,7 +559,7 @@ dev_t isolview_inode_dev(struct inode *inode)
 
 	if (inode->i_sb->s_magic != ISOLVIEW_MAGIC)
 		return inode->i_sb->s_dev;
-	node = inode->i_private;
+	node = iso_inode_node(inode);
 	return node && node->obj->dev ? node->obj->dev : inode->i_sb->s_dev;
 }
 EXPORT_SYMBOL_GPL(isolview_inode_dev);
@@ -589,7 +641,7 @@ struct inode *isolview_iget(struct super_block *sb, struct iso_node *node)
  * inode），与 iget 由 inode 缓存锁天然串行，无独立锁面。 */
 static int face_iget_test(struct inode *inode, void *data)
 {
-	struct iso_node *n = inode->i_private;
+	struct iso_node *n = iso_inode_node(inode);
 	struct iso_node *p = data;
 
 	return n->obj->face_inst && n->obj->face_idx == p->obj->face_idx &&
@@ -602,7 +654,7 @@ static int face_iget_set(struct inode *inode, void *data)
 	struct iso_node *n = data;
 
 	inode->i_ino = n->obj->ino;
-	inode->i_private = n;
+	inode->i_private = n->obj;
 	return 0;
 }
 

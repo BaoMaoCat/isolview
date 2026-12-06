@@ -36,9 +36,14 @@ enum node_state {
 	NODE_GONE,		/* 曾有 delta 件已删（D-10 不回落 base） */
 };
 
-/* node 级 FORWARD 绑定状态（D-9 真 fs bind 进树） */
+/* node 级 FORWARD 绑定状态——单轴生命周期四态（D-9 真 fs bind 进树）：
+ *   NONE 未绑 / LIVE 绑且内容活 / PERM 绑而内容冻（仅权限委托）/
+ *   DEAD 已试无真件（负缓存，不再重走）。
+ * 守恒式：fwd.dentry 非空 ⟺ state ∈ {LIVE, PERM} ⟺ 持有引用要放。 */
 #define FWD_NONE	0
 #define FWD_LIVE	1
+#define FWD_PERM	2
+#define FWD_DEAD	3
 
 /*
  * FWD_LIVE 委托面审计表 —— 每加一口必须补行；漏口 = unlabeled / EIO /
@@ -147,6 +152,32 @@ static inline bool iso_node_is_root_named(struct iso_node *node,
 	       !strcmp(node->name, name);
 }
 
+static inline bool fwd_is_live(const struct iso_object *obj)
+{
+	return obj->fwd_state == FWD_LIVE;
+}
+
+static inline bool fwd_is_bound(const struct iso_object *obj)
+{
+	return obj->fwd.dentry != NULL;
+}
+
+/* i_private 持 obj（与 inode 同寿，M3 iget 键=obj）——不再持 node，
+ * 根治「home 消亡悬垂 i_private」（硬链接删 home panic 实证）。
+ * 要 node 一律走 obj->home（canonical，home 移交后恒为活边）。 */
+static inline struct iso_object *iso_inode_obj(const struct inode *inode)
+{
+	return inode->i_private;
+}
+
+static inline struct iso_node *iso_inode_node(const struct inode *inode)
+{
+	struct iso_object *obj = inode->i_private;
+
+	return obj ? obj->home : NULL;
+}
+
+
 /* mountinfo 字段0/3/5：挂载点 → 所属真实 fs 的 dev + 采集 mount id
  * （D-12 per-mount 归属 + D-13 ⑤出口对位的 golden mnt_id） */
 struct isolview_devent {
@@ -247,6 +278,7 @@ struct iso_node *iso_node_attach(struct isolview_info *info,
 				 struct iso_node *parent, const char *name);
 int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 		   const char *new_name);
+void iso_name_dead(struct iso_node *node, bool keep_in_tree);
 void iso_node_drop(struct iso_node *node);
 
 /* inode.c + namei.c */
@@ -268,6 +300,11 @@ int isolview_create(struct user_namespace *mnt_userns, struct inode *dir,
 		    struct dentry *dentry, umode_t mode, bool excl);
 int isolview_mkdir(struct user_namespace *mnt_userns, struct inode *dir,
 		   struct dentry *dentry, umode_t mode);
+long isolview_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+int isolview_tmpfile(struct user_namespace *mnt_userns, struct inode *dir,
+		     struct file *file, umode_t mode);
+int isolview_link(struct dentry *old_dentry, struct inode *dir,
+		  struct dentry *dentry);
 int isolview_unlink(struct inode *dir, struct dentry *dentry);
 int isolview_rmdir(struct inode *dir, struct dentry *dentry);
 int isolview_symlink(struct user_namespace *mnt_userns, struct inode *dir,
@@ -275,6 +312,9 @@ int isolview_symlink(struct user_namespace *mnt_userns, struct inode *dir,
 int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 		    struct dentry *old_dentry, struct inode *new_dir,
 		    struct dentry *new_dentry, unsigned int flags);
+struct iso_node *iso_node_alias(struct isolview_info *info,
+				struct iso_node *parent, const char *name,
+				struct iso_node *target);
 extern const struct inode_operations isolview_dir_inode_ops;
 extern const struct inode_operations isolview_file_inode_ops;
 extern const struct inode_operations isolview_symlink_inode_ops;
@@ -305,16 +345,22 @@ struct dentry *delta_dget_face(struct iso_node *node,
 				   struct dentry *view_dentry);
 void delta_face_stamp(struct dentry *view_dentry, struct dentry *real);
 bool fwd_get(struct iso_object *obj, struct path *out);
+int fwd_get_hole(struct isolview_info *info, struct iso_node *node,
+		 struct path *out);
 struct file *delta_open(struct isolview_info *info, struct iso_node *node,
 			int flags, umode_t mode);
 int delta_mkdir_p(struct isolview_info *info, struct iso_node *node, bool self);
 int delta_unlink(struct isolview_info *info, struct iso_node *node);
 int delta_rmdir(struct isolview_info *info, struct iso_node *node);
+int delta_link(struct isolview_info *info, struct iso_node *src,
+	       struct iso_node *dst);
 int delta_symlink(struct isolview_info *info, struct iso_node *node,
 		  const char *symname);
+int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
+		  umode_t mode);
 int delta_rename(struct isolview_info *info, struct iso_node *bind,
 		 const char *src_rel, struct iso_node *dst_parent,
-		 const char *new_name);
+		 const char *new_name, unsigned int flags);
 int delta_materialize(struct isolview_info *info, struct iso_node *node);
 /* 标死留活件（#20 B 形态）：只记 NODE_GONE（名死），**保留 delta_d 绑定**
  * 伺服僵尸 fd（fstat/ftruncate/xattr 经绑定走真件）。灭失点在
@@ -354,6 +400,7 @@ static inline enum node_state iso_node_state(struct iso_node *s)
 /* 物化+预绑定：挂载对账 / 变异点刷新 / inode 同步 */
 int delta_scan_root(struct isolview_info *info);
 void delta_refresh(struct isolview_info *info, struct iso_node *node);
+void delta_revive_dir(struct isolview_info *info, struct iso_node *node);
 void isolview_inode_sync(struct iso_node *node);
 
 /* xattr.c：SELinux 标签通道（§1.6 R2） */

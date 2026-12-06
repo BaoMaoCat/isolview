@@ -131,7 +131,8 @@ static void iso_obj_unchain(struct iso_object *obj)
  * 别名持共享体时不经此路（home 不早释，drop 只在 nlinks==1 收）。 */
 static void iso_obj_free(struct iso_object *obj)
 {
-	if (obj->fwd_state == FWD_LIVE)
+	/* 守恒式：fwd.dentry 非空 ⟺ 持有引用要放 */
+	if (obj->fwd.dentry)
 		path_put(&obj->fwd);
 	kfree(obj->target);
 	kfree(obj->label);
@@ -263,37 +264,92 @@ int iso_node_rekey(struct iso_node *node, struct iso_node *np,
  * 别名存活——home 不早释，A2 共享体搁浅 UAF 候选关闭）。标死件挂 node
  * 平铺链，umount 平铺收必达（旧树遍历收不到 rb_erase 后的僵尸边，
  * 「umount 收尸」自此与实现相符）。 */
-void iso_node_drop(struct iso_node *node)
+/* 名亡唯一口（D1 口径：名边归名、体归体、home=拥有者标签）。
+ *   别名/硬链接余名 → 消本名边，obj 不动（home 仅移交）
+ *   末名+inode      → 僵尸 GONE（keep_in_tree 伺服 revive/僵尸 fd）
+ *   末名+无引用      → 释放 obj
+ * keep_in_tree：unlink 末名留树伺服 000A revive；drop（rename 覆盖/
+ * 回滚）彻底消名。判断只在此一处，调用方不重复。 */
+void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 {
 	struct iso_object *obj = node->obj;
 	struct isolview_info *info = obj->info;
 	bool free_obj = false;
 
 	spin_lock(&info->tree_lock);
-	rb_erase(&node->rb, &node->parent->obj->children);
-	if (node != obj->home) {
-		/* 别名只是名字边：摘除即消名，共享身份体不动（home 存活）。
-		 * 与快照时代行为一致（别名从未物化，恒走即释）。 */
+	if (node != obj->home || obj->nlinks > 1) {
+		/* 别名 或 硬链接余名仍在：只消本名边，共享体不动 */
+		if (node == obj->home) {
+			struct iso_node *it, *other = NULL;
+
+			list_for_each_entry(it, &info->nodes, link) {
+				if (it != node && it->obj == obj) {
+					other = it;
+					break;
+				}
+			}
+			if (other)
+				obj->home = other;
+		}
 		obj->nlinks--;
+		rb_erase(&node->rb, &node->parent->obj->children);
 		iso_node_free(node);
 		spin_unlock(&info->tree_lock);
 		return;
 	}
-	if (obj->nlinks == 1 && !obj->inode && RB_EMPTY_ROOT(&obj->children)) {
+	/* 末名 */
+	if (!obj->inode && RB_EMPTY_ROOT(&obj->children)) {
+		rb_erase(&node->rb, &node->parent->obj->children);
 		iso_node_free(node);
 		iso_obj_unchain(obj);
 		free_obj = true;
-	} else {
-		/* 标死留活件（#20 B 形态）：名死（NODE_GONE）绑定活——
-		 * delta_d 留给僵尸 fd 伺服（fstat/改属性经绑定走真件），
-		 * 灭失点在 iso_obj_free 的 dput。按名不可达由 lookup 负口
-		 * 保证（D-10 不回落 base）；无 delta 件的 base 僵尸保态。 */
-		if (node->obj->delta_d)
-			node_kill(node);
+	} else if (obj->delta_d) {
+		/* 僵尸（#20）：名死绑定活，delta_d 留给 fd 伺服。
+		 * GONE 写走 node_kill（bind_lock 口径），不在此裸写 state。 */
+		if (!keep_in_tree) {
+			rb_erase(&node->rb, &node->parent->obj->children);
+			/* node 留 info->nodes 平铺链，umount 收 */
+		}
+		spin_unlock(&info->tree_lock);
+		node_kill(node);
+		return;
 	}
 	spin_unlock(&info->tree_lock);
 	if (free_obj)
 		iso_obj_free(obj);	/* 睡眠型解绑，锁外（M5fix-1） */
+}
+
+void iso_node_drop(struct iso_node *node)
+{
+	/* rename 覆盖/半成品回滚：彻底消名（不留 revive 口） */
+	iso_name_dead(node, false);
+}
+
+/* 运行期别名（硬链接同构）：D1 口径——node 持路径边、obj 归 home、
+ * nlinks 计名。插入新名→弃空壳 obj→挂共享体→nlinks++。
+ * 仅对新名调用（VFS ->link 保证负 dentry）；装载期走 iso_make_alias。 */
+struct iso_node *iso_node_alias(struct isolview_info *info,
+				struct iso_node *parent, const char *name,
+				struct iso_node *target)
+{
+	struct iso_node *node;
+	struct iso_object *fresh;
+
+	parent = parent->obj->home;
+	target = target->obj->home;
+	node = iso_node_insert(info, parent, name);
+	if (!node)
+		return NULL;
+	if (node->obj == target->obj)
+		return node;
+	fresh = node->obj;
+	spin_lock(&info->tree_lock);
+	iso_obj_unchain(fresh);
+	node->obj = target->obj;
+	node->obj->nlinks++;
+	spin_unlock(&info->tree_lock);
+	iso_obj_free(fresh);
+	return node;
 }
 
 /* D1 双别名：把 (parent, name) 挂成 target 的第二条路径（别名链接）。

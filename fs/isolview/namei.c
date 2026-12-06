@@ -24,8 +24,9 @@
 #include "isolview.h"
 
 /*
- * 活体字段随 delta 刷新（V2.3）；身份字段（ino/uid/gid/nlink/btime）出生即定：
- * base=采集行值（永不动），delta 新件=合成 ino + 创建属主（④' 字段级分层）。
+ * 活体字段随 delta 刷新（V2.3）；身份字段分层（④' 收口，0009）：
+ * base=采集行值恒冻结（stat-lies-by-design），delta 出生件=合成 ino +
+ * 属主随 backing 刷新（setattr chown 后显示与 DAC 基准同步）。
  */
 void node_paint_stat(struct isolview_info *info, struct iso_node *node,
 		     struct kstat *st)
@@ -39,10 +40,15 @@ void node_paint_stat(struct isolview_info *info, struct iso_node *node,
 	if (!node->obj->ino) {
 		node->obj->ino = ISO_INO_SYNTH_BASE +
 			    atomic64_inc_return(&info->new_ino);
-		node->obj->uid = from_kuid(&init_user_ns, st->uid);
-		node->obj->gid = from_kgid(&init_user_ns, st->gid);
 		node->obj->nlink = st->nlink;
 		node->obj->btime = st->btime;
+		node->obj->uid = from_kuid(&init_user_ns, st->uid);
+		node->obj->gid = from_kgid(&init_user_ns, st->gid);
+	} else if (node->obj->ino >= ISO_INO_SYNTH_BASE) {
+		/* delta 出生件：身份随 backing（0009，chown 可见）；
+		 * 捕获件（采集 ino）恒冻结 */
+		node->obj->uid = from_kuid(&init_user_ns, st->uid);
+		node->obj->gid = from_kgid(&init_user_ns, st->gid);
 	}
 }
 
@@ -70,7 +76,8 @@ void fwd_unbind(struct iso_node *node)
 
 	/* 指针清零锁内、path_put 锁外（可睡）——A 换绑原子形 */
 	spin_lock(&obj->bind_lock);
-	if (obj->fwd_state == FWD_LIVE) {
+	/* 守恒式：fwd.dentry 非空 ⟺ 持有引用要放（含绑而不活的权限专委件） */
+	if (obj->fwd.dentry) {
 		old = obj->fwd;
 		/* 解绑即清（卫生账）：指针置空，防重绑路径把陈尸当已绑 */
 		obj->fwd.dentry = NULL;
@@ -88,6 +95,8 @@ void fwd_unbind(struct iso_node *node)
 bool fwd_get(struct iso_object *obj, struct path *out)
 {
 	spin_lock(&obj->bind_lock);
+	/* 活委托语义：仅 FWD_LIVE 放行——映射委托（iget/mmap 换 i_mapping）
+	 * 等内容面读者全走此口，绑而不活的权限专委件不得入（防冻结面漏真值）。 */
 	if (obj->fwd_state == FWD_LIVE && obj->fwd.dentry) {
 		*out = obj->fwd;
 		path_get(out);
@@ -96,6 +105,31 @@ bool fwd_get(struct iso_object *obj, struct path *out)
 	}
 	spin_unlock(&obj->bind_lock);
 	return false;
+}
+
+/* 000D-b 洞内容面取源：绑真件取 path，不要求 FWD_LIVE——身份面冻结
+ * 不转活（paint 谎言保持），只兜 nid=0 无捕获内容的内容面。
+ * 与 fwd_get 的差别：fwd_get 只放行 FWD_LIVE（防冻结面漏真值）；
+ * 洞件本无冻结内容可保护，故显式开口。成功持引用；0=ok，负=fail。 */
+int fwd_get_hole(struct isolview_info *info, struct iso_node *node,
+		 struct path *out)
+{
+	int ret;
+
+	if (node->obj->nid)
+		return -EINVAL;
+	ret = fwd_bind_live(info, node);
+	if (ret)
+		return ret;
+	spin_lock(&node->obj->bind_lock);
+	if (!node->obj->fwd.dentry) {
+		spin_unlock(&node->obj->bind_lock);
+		return -ENOENT;
+	}
+	*out = node->obj->fwd;
+	path_get(out);
+	spin_unlock(&node->obj->bind_lock);
+	return 0;
 }
 
 static bool name_is_numeric(const char *s)
@@ -197,7 +231,7 @@ static bool iso_magic_link(struct isolview_info *info, struct iso_node *node)
 struct dentry *isolview_lookup(struct inode *dir, struct dentry *dentry,
 			       unsigned int flags)
 {
-	struct iso_node *parent = dir->i_private;
+	struct iso_node *parent = iso_inode_node(dir);
 	struct isolview_info *info = dir->i_sb->s_fs_info;
 	struct iso_node *node;
 	struct inode *inode;
@@ -269,8 +303,11 @@ hit:
 	 * FWD_LIVE）。冻结 target 解析进 live 树会过期（NN 重分配族，
 	 * /sys/class/regulator），readlink/get_link 必须同源现行值。
 	 * proc 魔法链目标现算不绑；delta 件不绑（绑定面只收采集表件）。
+	 * 门到 proc scope：root 实例的 live_root 只做权限委托（见
+	 * isolview_permission），冻结 symlink 不得随 live 基址转活。
 	 */
-	if (info->live_root.dentry && node->obj->fwd_state != FWD_LIVE &&
+	if (!strcmp(info->scope, "/proc") && info->live_root.dentry &&
+	    node->obj->fwd_state != FWD_LIVE &&
 	    !delta_backed(node) && S_ISLNK(node->obj->mode) &&
 	    !iso_magic_link(info, node) &&
 	    !fwd_bind_live(info, node)) {
@@ -315,7 +352,7 @@ try_fwd:
 int isolview_create(struct user_namespace *mnt_userns, struct inode *dir,
 		    struct dentry *dentry, umode_t mode, bool excl)
 {
-	struct iso_node *parent = dir->i_private;
+	struct iso_node *parent = iso_inode_node(dir);
 	struct isolview_info *info = dir->i_sb->s_fs_info;
 	struct iso_node *node;
 	struct inode *inode;
@@ -366,7 +403,7 @@ out_drop:
 int isolview_mkdir(struct user_namespace *mnt_userns, struct inode *dir,
 		   struct dentry *dentry, umode_t mode)
 {
-	struct iso_node *parent = dir->i_private;
+	struct iso_node *parent = iso_inode_node(dir);
 	struct isolview_info *info = dir->i_sb->s_fs_info;
 	struct iso_node *node;
 	struct inode *inode;
@@ -388,7 +425,9 @@ int isolview_mkdir(struct user_namespace *mnt_userns, struct inode *dir,
 	ret = delta_mkdir_p(info, node, true);
 	if (ret)
 		goto out_drop;
-	delta_refresh(info, node);
+	/* 000A：建名族 revive 口——rm→同名重建（GONE 僵尸找回）必须
+	 * 换绑+转 DELTA，否则 lookup 切负、其内建件 ENOENT */
+	delta_revive_dir(info, node);
 	node_paint_creator(node);
 	inode = isolview_iget(dir->i_sb, node);
 	if (IS_ERR(inode))
@@ -407,7 +446,7 @@ out_drop:
 
 int isolview_unlink(struct inode *dir, struct dentry *dentry)
 {
-	struct iso_node *parent = dir->i_private;
+	struct iso_node *parent = iso_inode_node(dir);
 	struct isolview_info *info = dir->i_sb->s_fs_info;
 	struct iso_node *node;
 
@@ -440,7 +479,7 @@ int isolview_unlink(struct inode *dir, struct dentry *dentry)
  * vfs_rmdir 兜底）；base 目录返 EROFS。 */
 int isolview_rmdir(struct inode *dir, struct dentry *dentry)
 {
-	struct iso_node *parent = dir->i_private;
+	struct iso_node *parent = iso_inode_node(dir);
 	struct isolview_info *info = dir->i_sb->s_fs_info;
 	struct iso_node *node;
 	struct rb_node *n;
@@ -476,11 +515,87 @@ int isolview_rmdir(struct inode *dir, struct dentry *dentry)
 	return delta_rmdir(info, node);
 }
 
+int isolview_tmpfile(struct user_namespace *mnt_userns, struct inode *dir,
+		     struct file *file, umode_t mode)
+{
+	struct iso_node *parent = iso_inode_node(dir);
+	struct isolview_info *info = dir->i_sb->s_fs_info;
+	struct iso_node *node;
+	struct inode *inode;
+	int ret;
+
+	parent = parent->obj->home;
+	if (parent->obj->fwd_state == FWD_LIVE)
+		return -EPERM;
+	if (!info->delta_abs)
+		return -ENODEV;
+	node = iso_node_attach(info, parent, ".tmpfile");
+	if (!node)
+		return -ENOMEM;
+	ret = delta_tmpfile(info, node, mode);
+	if (ret) {
+		iso_node_drop(node);
+		return ret;
+	}
+	node_paint_creator(node);
+	inode = isolview_iget(dir->i_sb, node);
+	if (IS_ERR(inode)) {
+		iso_node_drop(node);
+		return PTR_ERR(inode);
+	}
+	node_paint_label(inode, dir, node, &file->f_path.dentry->d_name);
+	d_tmpfile(file, inode);
+	return finish_open_simple(file, 0);
+}
+
+/* 硬链接：一 inode 双名（D1 同构）——iso_node_alias 挂路径边共享 obj，
+ * delta_link 落背盘第二名。两层门同 unlink：FWD→EPERM、base→EROFS。 */
+int isolview_link(struct dentry *old_dentry, struct inode *dir,
+		  struct dentry *dentry)
+{
+	struct iso_node *src = iso_inode_node(old_dentry->d_inode);
+	struct iso_node *parent = iso_inode_node(dir);
+	struct isolview_info *info = dir->i_sb->s_fs_info;
+	struct iso_node *alias;
+	int ret;
+
+	parent = parent->obj->home;
+	if (parent->obj->fwd_state == FWD_LIVE)
+		return -EPERM;
+	if (!info->delta_abs)
+		return -ENODEV;
+	if (!src)
+		return -ENOENT;
+	if (src->obj->fwd_state == FWD_LIVE)
+		return -EPERM;
+	switch (src->obj->state) {
+	case NODE_DELTA:
+		break;
+	case NODE_BASE:
+	case NODE_BASE_DELTA:
+		return -EROFS;
+	default:
+		return -ENOENT;
+	}
+	alias = iso_node_alias(info, parent, dentry->d_name.name, src);
+	if (!alias)
+		return -ENOMEM;
+	ret = delta_link(info, src, alias);
+	if (ret) {
+		iso_node_drop(alias);
+		return ret;
+	}
+	inc_nlink(old_dentry->d_inode);
+	ihold(old_dentry->d_inode);
+	d_instantiate(dentry, old_dentry->d_inode);
+	return 0;
+}
+
 /* symlink 变异点：delta 层落链 + target 落 node（创建侧闭合旧债#3） */
 int isolview_symlink(struct user_namespace *mnt_userns, struct inode *dir,
 		     struct dentry *dentry, const char *symname)
 {
-	struct iso_node *parent = dir->i_private;
+	struct iso_node *parent = iso_inode_node(dir);
 	struct isolview_info *info = dir->i_sb->s_fs_info;
 	struct iso_node *node;
 	struct inode *inode;
@@ -527,8 +642,8 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 		    struct dentry *old_dentry, struct inode *new_dir,
 		    struct dentry *new_dentry, unsigned int flags)
 {
-	struct iso_node *op = old_dir->i_private;
-	struct iso_node *np = new_dir->i_private;
+	struct iso_node *op = iso_inode_node(old_dir);
+	struct iso_node *np = iso_inode_node(new_dir);
 	struct isolview_info *info = old_dir->i_sb->s_fs_info;
 	struct iso_node *src, *dst;
 	const char *old_name = old_dentry->d_name.name;
@@ -542,7 +657,8 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 		return -EPERM;
 	if (!info->delta_abs)
 		return -ENODEV;	/* delta 层未配置，非权限问题 */
-	if (flags)
+	/* 项目不支持 whiteout（overlayfs copy-up 专用）；只放行 EXCHANGE */
+	if (flags & ~RENAME_EXCHANGE)
 		return -EINVAL;
 	src = iso_node_find(op, old_name);
 	if (!src)
@@ -569,19 +685,64 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 
 	/* F5 单 node 语义：delta 搬家先做（树不动，失败干净返回），
 	 * 绑定回 src；名字由 rekey 承接——同 ino 延续，与 d_move 对齐 */
-	ret = delta_rename(info, src, old_rel, np, new_name);
+	ret = delta_rename(info, src, old_rel, np, new_name, flags);
 	if (ret)
 		goto out_rel;
 
 	/* 覆盖目标让位 → node 树搬家。
 	 * base 源与 delta 源同路径，单挂载 mv 语义正确；
 	 * 债 #16 收窄为跨挂载残留（remount 时 T0 base 旧名复活）。 */
+	if (flags & RENAME_EXCHANGE) {
+		char *tname;
+		struct iso_node *tp;
+		struct rb_node **p, *q = NULL;
+		struct iso_node *s;
+
+		if (!dst) {
+			ret = -ENOENT;
+			goto out_rel;
+		}
+		spin_lock(&info->tree_lock);
+		rb_erase(&src->rb, &src->parent->obj->children);
+		rb_erase(&dst->rb, &dst->parent->obj->children);
+		tname = src->name;
+		src->name = dst->name;
+		dst->name = tname;
+		tp = src->parent;
+		src->parent = dst->parent;
+		dst->parent = tp;
+		p = &src->parent->obj->children.rb_node;
+		while (*p) {
+			q = *p;
+			s = rb_entry(q, struct iso_node, rb);
+			if (strcmp(src->name, s->name) < 0)
+				p = &q->rb_left;
+			else
+				p = &q->rb_right;
+		}
+		rb_link_node(&src->rb, q, p);
+		rb_insert_color(&src->rb, &src->parent->obj->children);
+		p = &dst->parent->obj->children.rb_node;
+		q = NULL;
+		while (*p) {
+			q = *p;
+			s = rb_entry(q, struct iso_node, rb);
+			if (strcmp(dst->name, s->name) < 0)
+				p = &q->rb_left;
+			else
+				p = &q->rb_right;
+		}
+		rb_link_node(&dst->rb, q, p);
+		rb_insert_color(&dst->rb, &dst->parent->obj->children);
+		spin_unlock(&info->tree_lock);
+		goto out_rel;
+	}
 	if (dst)
 		iso_node_drop(dst);
 	ret = iso_node_rekey(src, np, new_name);
 	if (ret) {
 		/* rekey 失败（ENOMEM）：delta 已搬，补偿搬回旧名 */
-		if (delta_rename(info, src, new_rel, op, old_name))
+		if (delta_rename(info, src, new_rel, op, old_name, 0))
 			pr_warn("isolview: rekey failed: %d, delta moved\n",
 				ret);
 		goto out_rel;
@@ -604,6 +765,7 @@ struct isolview_dirent {
 struct isolview_dirlist {
 	int			n;
 	int			cap;
+	u64			pino;	/* 000C：.. 快照（出生时父号冻结） */
 	struct isolview_dirent	**e;
 };
 
@@ -656,6 +818,10 @@ static struct isolview_dirlist *build_list(struct iso_node *dirn)
 	list = kzalloc(sizeof(*list), GFP_KERNEL);
 	if (!list)
 		return ERR_PTR(-ENOMEM);
+	/* 000C：
+	 * .. 号出生快照（真机孤儿 d_parent 冻结语义）——父此后复生
+	 * 换号不回灌僵尸 fd 的 .. */
+	list->pino = dirn->parent ? dirn->parent->obj->ino : dirn->obj->ino;
 
 	/*
 	 * 纯树归并（物化口径）：rb 序即字典序，单趟收集；
@@ -678,7 +844,7 @@ static struct isolview_dirlist *build_list(struct iso_node *dirn)
 
 static int isolview_iterate(struct file *file, struct dir_context *ctx)
 {
-	struct iso_node *dirn = file_inode(file)->i_private;
+	struct iso_node *dirn = iso_inode_node(file_inode(file));
 	struct isolview_dirlist *list = file->private_data;
 	loff_t i;
 
@@ -709,14 +875,16 @@ static int isolview_iterate(struct file *file, struct dir_context *ctx)
 	}
 
 	if (ctx->pos == 0) {
-		if (!dir_emit(ctx, ".", 1, dirn->obj->ino, DT_DIR))
+		/* 000B：.
+		 * ino 取 inode 快照（出生冻结值）——复生后 obj->ino 换新号，
+		 * 僵尸 fd 的 . 应仍示旧号（真机同构） */
+		if (!dir_emit(ctx, ".", 1, file_inode(file)->i_ino, DT_DIR))
 			return 0;
 		ctx->pos = 1;
 	}
 	if (ctx->pos == 1) {
-		if (!dir_emit(ctx, "..", 2,
-			      dirn->parent ? dirn->parent->obj->ino : dirn->obj->ino,
-			      DT_DIR))
+		/* 000C：.. 取快照（同 . 口径）——父复生后 obj->ino 换新号 */
+		if (!dir_emit(ctx, "..", 2, list->pino, DT_DIR))
 			return 0;
 		ctx->pos = 2;
 	}
@@ -735,7 +903,7 @@ static int isolview_iterate(struct file *file, struct dir_context *ctx)
 
 static int isolview_dir_release(struct inode *inode, struct file *file)
 {
-	struct iso_node *dirn = inode->i_private;
+	struct iso_node *dirn = iso_inode_node(inode);
 
 	if (dirn && dirn->obj->fwd_state == FWD_LIVE) {
 		if (file->private_data) {
@@ -751,11 +919,50 @@ static int isolview_dir_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/* 目录 fsync：真机 ext4/f2fs 合法（刷 dirent）。视图缺此口时 VFS 回
+ * -EINVAL——MT「sync recovery directory」踩中。口径同 isolview_fsync：
+ * 有 backing（FWD_LIVE/delta）则真 fsync；冻结面无脏 dirent，返 0。
+ * 不复用 isolview_fsync：目录 private_data 是 dirlist*，不是 file*。 */
+static int isolview_dir_fsync(struct file *file, loff_t start, loff_t end,
+			      int datasync)
+{
+	struct inode *inode = file_inode(file);
+	struct iso_node *node = iso_inode_node(inode);
+	struct isolview_info *info = inode->i_sb->s_fs_info;
+	struct file *real = NULL;
+	struct path fp;
+	struct dentry *bd;
+	int ret;
+
+	if (node->obj->fwd_state == FWD_LIVE) {
+		if (!fwd_get(node->obj, &fp))
+			return 0;
+		real = dentry_open(&fp, O_RDONLY | O_DIRECTORY | O_NOATIME,
+				   current_cred());
+		path_put(&fp);
+	} else {
+		bd = delta_dget(node->obj);
+		if (!bd)
+			return 0;	/* 冻结目录：无脏 dirent */
+		fp.mnt = info->delta_root.mnt;
+		fp.dentry = bd;
+		real = dentry_open(&fp, O_RDONLY | O_DIRECTORY | O_NOATIME,
+				   current_cred());
+		dput(bd);
+	}
+	if (IS_ERR(real))
+		return PTR_ERR(real);
+	ret = vfs_fsync(real, datasync);
+	fput(real);
+	return ret;
+}
+
 const struct file_operations isolview_dir_ops = {
 	.iterate_shared	= isolview_iterate,
 	.release	= isolview_dir_release,
 	.llseek		= generic_file_llseek,
 	.read		= generic_read_dir,
+	.fsync		= isolview_dir_fsync,
 };
 
 /* delta/FWD 洞位 mkwrite：generic 只标脏不落块，f2fs 对无块脏 folio
@@ -787,7 +994,7 @@ static const struct vm_operations_struct isolview_vm_ops = {
 static int isolview_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct inode *inode = file_inode(file);
-	struct iso_node *node = inode->i_private;
+	struct iso_node *node = iso_inode_node(inode);
 	bool delegated;
 	int ret;
 
@@ -805,6 +1012,12 @@ static int isolview_mmap(struct file *file, struct vm_area_struct *vma)
 			dput(bd);
 			delegated = true;
 		} else if (fwd_get(node->obj, &fp)) {
+			inode->i_mapping = fp.dentry->d_inode->i_mapping;
+			path_put(&fp);
+			delegated = true;
+		} else if (!node->obj->nid &&
+			   !fwd_get_hole(inode->i_sb->s_fs_info, node, &fp)) {
+			/* 000D-b：洞映射委托——与 open 同源真 mapping */
 			inode->i_mapping = fp.dentry->d_inode->i_mapping;
 			path_put(&fp);
 			delegated = true;
@@ -835,6 +1048,7 @@ const struct file_operations isolview_file_ops = {
 	.write_iter	= isolview_write_iter,
 	.mmap		= isolview_mmap,
 	.fsync		= isolview_fsync,
+	.unlocked_ioctl	= isolview_ioctl,
 	.fallocate	= isolview_fallocate,
 	.llseek		= generic_file_llseek,
 };
@@ -843,44 +1057,55 @@ const struct file_operations isolview_file_ops = {
 int fwd_bind_live(struct isolview_info *info, struct iso_node *node)
 {
 	struct path p;
-	struct dentry *d;
-	char *buf, *seg, *next;
+	char *buf;
 	int ret = 0;
 
 	if (node->obj->fwd.dentry)
 		return 0;
+	/* 负缓存：已试无真件不再重走（调用方靠返回值判成败，返 -ENOENT
+	 * 保持「未绑定」语义——symlink 路径 !fwd_bind_live() 后解引用安全） */
+	if (node->obj->fwd_state == FWD_DEAD)
+		return -ENOENT;
 	if (!info->live_root.dentry)
 		return -ENOENT;
 	buf = iso_node_rel_dup(node);
 	if (!buf)
 		return -ENOMEM;
-	p.mnt = info->live_root.mnt;
-	p.dentry = info->live_root.dentry;
-	mntget(p.mnt);
-	dget(p.dentry);
-	seg = buf;
-	while (seg && *seg) {
-		next = strchr(seg, '/');
-		if (next)
-			*next++ = '\0';
-		inode_lock(p.dentry->d_inode);
-		d = lookup_one_len(seg, p.dentry, strlen(seg));
-		inode_unlock(p.dentry->d_inode);
-		if (IS_ERR(d)) {
-			ret = PTR_ERR(d);
-			goto fail;
-		}
-		if (d_is_negative(d)) {
-			/* 真机名已消失（动态命名漂移）：不得入链，负 dentry 无 inode */
-			dput(d);
-			ret = -ENOENT;
-			goto fail;
-		}
-		dput(p.dentry);
-		p.dentry = d;
-		seg = next;
+	if (!buf[0]) {
+		/* 视图根 = live_root 本身 */
+		kfree(buf);
+		p.mnt = info->live_root.mnt;
+		p.dentry = info->live_root.dentry;
+		mntget(p.mnt);
+		dget(p.dentry);
+		goto publish;
 	}
+	/* 不带 LOOKUP_DOWN：move 后视图挂在 live_root 根 dentry 之上，
+	 * 起点下钻会走进视图自身（自绑→自委托→递归炸栈，实证 panic）。
+	 * 目标是旧根自己的子树。 */
+	ret = vfs_path_lookup(info->live_root.dentry, info->live_root.mnt,
+			      buf, 0, &p);
 	kfree(buf);
+	if (ret) {
+		/* 无真件 = 终态负缓存；瞬态错（ENOMEM/EACCES）保持可重试 */
+		if (ret == -ENOENT) {
+			spin_lock(&node->obj->bind_lock);
+			if (node->obj->fwd_state == FWD_NONE)
+				node->obj->fwd_state = FWD_DEAD;
+			spin_unlock(&node->obj->bind_lock);
+		}
+		return ret;
+	}
+	if (d_is_negative(p.dentry)) {
+		/* 真机名已消失（动态命名漂移）：不得入链，负 dentry 无 inode */
+		path_put(&p);
+		spin_lock(&node->obj->bind_lock);
+		if (node->obj->fwd_state == FWD_NONE)
+			node->obj->fwd_state = FWD_DEAD;
+		spin_unlock(&node->obj->bind_lock);
+		return -ENOENT;
+	}
+publish:
 	/* 发布锁内（A）：双线程同过早退检查时，后到者放掉自己的 path，
 	 * 旧绑定保留——裸 assign 的覆盖泄漏窗关闭 */
 	spin_lock(&node->obj->bind_lock);
@@ -892,8 +1117,4 @@ int fwd_bind_live(struct isolview_info *info, struct iso_node *node)
 	node->obj->fwd = p;
 	spin_unlock(&node->obj->bind_lock);
 	return 0;
-fail:
-	path_put(&p);
-	kfree(buf);
-	return ret;
 }
