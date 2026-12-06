@@ -253,11 +253,54 @@ static const struct inode_operations isolview_special_inode_ops = {
 	.permission	= isolview_permission,
 };
 
+static int isolview_fileattr_get(struct dentry *dentry,
+				struct fileattr *fa)
+{
+	struct inode *inode = d_inode(dentry);
+	struct iso_node *node = iso_inode_node(inode);
+	struct isolview_info *info = inode->i_sb->s_fs_info;
+	struct dentry *bd;
+	int ret;
+
+	/* delta 背盘：委托真 fs fileattr */
+	bd = delta_dget(node->obj);
+	if (bd) {
+		ret = vfs_fileattr_get(bd, fa);
+		dput(bd);
+		return ret;
+	}
+	/* 冻结件：无 fileattr 语义，返 0（与无标志同貌） */
+	fa->flags = 0;
+	fa->flags_valid = true;
+	return 0;
+}
+
+static int isolview_fileattr_set(struct user_namespace *mnt_userns,
+				 struct dentry *dentry,
+				 struct fileattr *fa)
+{
+	struct inode *inode = d_inode(dentry);
+	struct iso_node *node = iso_inode_node(inode);
+	struct isolview_info *info = inode->i_sb->s_fs_info;
+	struct dentry *bd;
+	int ret;
+
+	bd = delta_dget(node->obj);
+	if (bd) {
+		ret = vfs_fileattr_set(mnt_userns, bd, fa);
+		dput(bd);
+		return ret;
+	}
+	return -EOPNOTSUPP;
+}
+
 const struct inode_operations isolview_file_inode_ops = {
 	.getattr	= isolview_getattr,
 	.setattr	= isolview_setattr,
 	.listxattr	= isolview_listxattr,
 	.permission	= isolview_permission,
+	.fileattr_get	= isolview_fileattr_get,
+	.fileattr_set	= isolview_fileattr_set,
 };
 
 const struct inode_operations isolview_dir_inode_ops = {
@@ -274,6 +317,8 @@ const struct inode_operations isolview_dir_inode_ops = {
 	.rename		= isolview_rename,
 	.listxattr	= isolview_listxattr,
 	.permission	= isolview_permission,
+	.fileattr_get	= isolview_fileattr_get,
+	.fileattr_set	= isolview_fileattr_set,
 };
 
 /* 链接目标单一来源：get_link 与 readlink 同源伺服，两口互证一致。
