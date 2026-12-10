@@ -441,9 +441,12 @@ int isolview_create(struct user_namespace *mnt_userns, struct inode *dir,
 	if (!info->delta_abs)
 		return -ENODEV;	/* delta 层未配置，非权限问题 */
 	node = iso_node_find(parent, dentry->d_name.name);
-	if (!node) {
+	if (!node || node->obj->state == NODE_GONE ||
+	    node->obj->state == NODE_ABSENT) {
 		if (iso_name_collides(info, parent, dentry->d_name.name))
 			return -EEXIST;
+	}
+	if (!node) {
 		node = iso_node_attach(info, parent, dentry->d_name.name);
 		if (!node)
 			return -ENOMEM;
@@ -493,9 +496,12 @@ int isolview_mkdir(struct user_namespace *mnt_userns, struct inode *dir,
 	if (!info->delta_abs)
 		return -ENODEV;	/* delta 层未配置，非权限问题 */
 	node = iso_node_find(parent, dentry->d_name.name);
-	if (!node) {
+	if (!node || node->obj->state == NODE_GONE ||
+	    node->obj->state == NODE_ABSENT) {
 		if (iso_name_collides(info, parent, dentry->d_name.name))
 			return -EEXIST;
+	}
+	if (!node) {
 		node = iso_node_attach(info, parent, dentry->d_name.name);
 		if (!node)
 			return -ENOMEM;
@@ -682,9 +688,12 @@ int isolview_symlink(struct user_namespace *mnt_userns, struct inode *dir,
 	if (!info->delta_abs)
 		return -ENODEV;	/* delta 层未配置，非权限问题 */
 	node = iso_node_find(parent, dentry->d_name.name);
-	if (!node) {
+	if (!node || node->obj->state == NODE_GONE ||
+	    node->obj->state == NODE_ABSENT) {
 		if (iso_name_collides(info, parent, dentry->d_name.name))
 			return -EEXIST;
+	}
+	if (!node) {
 		node = iso_node_attach(info, parent, dentry->d_name.name);
 		if (!node)
 			return -ENOMEM;
@@ -751,7 +760,8 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 	/* D10d：目标名归一碰撞。真机实测 mv foo→ZWSP-foo = EINVAL
 	 * （归一自改名，同 inode）；撞他节点 = POSIX 覆盖语义，挂到
 	 * dst 让位路径同走。 */
-	if (!dst) {
+	if (!dst || dst->obj->state == NODE_GONE ||
+	    dst->obj->state == NODE_ABSENT) {
 		struct iso_node *hit = iso_name_collides(info, np, new_name);
 
 		if (hit == src)
