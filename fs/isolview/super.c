@@ -6,6 +6,7 @@
  * prints nothing: mount text must not leak construction paths.
  */
 #include <linux/fs.h>
+#include <linux/file.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/statfs.h>
@@ -30,6 +31,7 @@ enum isolview_opt {
 	Opt_live,
 	Opt_mntinfo,
 	Opt_servelist,
+	Opt_casefold,
 };
 
 static const struct fs_parameter_spec isolview_fs_parameters[] = {
@@ -40,6 +42,7 @@ static const struct fs_parameter_spec isolview_fs_parameters[] = {
 	fsparam_string("live",	Opt_live),
 	fsparam_string("mntinfo",	Opt_mntinfo),
 	fsparam_string("servelist",	Opt_servelist),
+	fsparam_u32("casefold",	Opt_casefold),
 	{}
 };
 
@@ -51,6 +54,7 @@ struct isolview_opts {
 	char *live;
 	char *mntinfo;
 	char *servelist;
+	u32 casefold;	/* 1 = 实例面恒归一（FUSE 面手动标记） */
 };
 
 static int isolview_parse_param(struct fs_context *fc, struct fs_parameter *param)
@@ -63,6 +67,12 @@ static int isolview_parse_param(struct fs_context *fc, struct fs_parameter *para
 	opt = fs_parse(fc, isolview_fs_parameters, param, &result);
 	if (opt < 0)
 		return opt;
+
+	/* casefold=1：实例面恒归一（FUSE 面手动标记，D8-B） */
+	if (opt == Opt_casefold) {
+		o->casefold = result.uint_32;
+		return 0;
+	}
 
 	s = kstrdup(param->string, GFP_KERNEL);
 	if (!s)
@@ -208,6 +218,8 @@ static void isolview_info_release(struct isolview_info *info)
 		path_put(&info->real_root);
 	if (info->live_root.dentry)
 		path_put(&info->live_root);
+	if (info->live_root_file)
+		fput(info->live_root_file);
 	kfree(info->scope);
 	kfree(info->delta_abs);
 	kfree(info->delta_root_str);
@@ -245,6 +257,7 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 		ret = -ENOMEM;
 		goto out_err;
 	}
+	info->casefold_default = o->casefold ? 1 : 0;
 
 	/* V1.6: erofs content backend.  base= 指向已挂载的 erofs（装配期
 	 * 先挂）。持 struct path（与 delta_root 同型同生命周期）：挂载引用
@@ -266,6 +279,18 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 		ret = kern_path(o->live, LOOKUP_FOLLOW, &info->live_root);
 		if (ret)
 			goto out_err;
+		/* D8-fix: filp_open 钉住 live_root 的 mount，move 后不受 mount 树重排影响 */
+		{
+			struct file *lf = filp_open(o->live, O_PATH, 0);
+
+			if (IS_ERR(lf)) {
+				pr_warn("isolview: filp_open(%s) failed rc=%ld\n",
+					o->live, PTR_ERR(lf));
+				info->live_root_file = NULL;
+			} else {
+				info->live_root_file = lf;
+			}
+		}
 	}
 
 	/* V2: delta= 真文件树根（ovl-upper 形态），同 base 装配契约 */

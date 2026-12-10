@@ -44,9 +44,23 @@ enum node_state {
 #define FWD_LIVE	1
 #define FWD_PERM	2
 #define FWD_DEAD	3
+#define FWD_ALIAS	4	/* 查找别名：内容活（同 LIVE 委托面）
+				 * 但非 dirent——枚举隐身（casefold 名变体，
+				 * 真机 ls 父目录不示，D8 ZWSP 实证） */
+
+/* 伺服标签权威源（单源口：xattr.c iso_label_take 唯一写点）。
+ * backing 件 xattr 是 delta 自己的域标签（mt_delta_file），另一层，
+ * 永不作为伺服标签源——换绑/扫描不得从它回填。 */
+enum iso_label_src {
+	ISO_LABEL_NONE = 0,	/* 无伺服标签 */
+	ISO_LABEL_T0,		/* 采集行——身份冻结，派生源永不可盖 */
+	ISO_LABEL_BIRTH,	/* 出生涂装（父类型继承，xattr.c） */
+	ISO_LABEL_LIVE,		/* 活体委托（fwd/face，随源刷新） */
+	ISO_LABEL_SET,		/* 显式 setxattr——挂载期内唯一可盖 T0 */
+};
 
 /*
- * FWD_LIVE 委托面审计表 —— 每加一口必须补行；漏口 = unlabeled / EIO /
+ * FWD_LIVE/FWD_ALIAS 委托面审计表（fwd_content_live 共享）—— 每加一口必须补行；漏口 = unlabeled / EIO /
  * 空目标 类 bug（xattr 漏口曾致 zygote 拿不到上下文、app 起不来）。
  *
  *   getattr        inode.c  vfs_getattr(&node->obj->fwd)
@@ -106,10 +120,12 @@ struct iso_object {
 	spinlock_t		bind_lock;
 	struct dentry		*delta_d;	/* 绑定真 dentry（LIVE 时持有） */
 	char			*target;/* symlink target or NULL */
-	char			*label;		/* 采集 SELinux 上下文（§1.6 R2） */
+	char			*label;		/* 伺服 SELinux 上下文（§1.6 R2） */
+	u8			label_src;	/* ISO_LABEL_* 权威源 */
 	struct inode		*inode;	/* lazy, NULL until materialised */
 	struct path		fwd;		/* FORWARD：真 fs 对象（dentry+mnt） */
 	u8			fwd_state;	/* FWD_* */
+	u8			casefold;	/* 0=unknown 1=no 2=yes（live IS_CASEFOLDED） */
 	pid_t			fwd_pid;	/* 所属任务（创建时定，见 fwd_lookup） */
 	struct rb_root		children;
 	/* D4 face per-task 变体身份（procfs task_to_inode 同构）：
@@ -157,9 +173,36 @@ static inline bool fwd_is_live(const struct iso_object *obj)
 	return obj->fwd_state == FWD_LIVE;
 }
 
+/* 内容活判据（LIVE ∨ ALIAS）：getattr/iterate/dir_release/fwd_get
+ * 内容委托口唯一门槛——两态同享活委托面，差别只在 node_exists（ALIAS 不入枚举）。 */
+static inline bool fwd_content_live(const struct iso_object *obj)
+{
+	return obj->fwd_state == FWD_LIVE || obj->fwd_state == FWD_ALIAS;
+}
+
 static inline bool fwd_is_bound(const struct iso_object *obj)
 {
 	return obj->fwd.dentry != NULL;
+}
+
+/* T0 面变异拒判单点（全族归位）。
+ * 名面（unlink/rmdir/rename/link）：T0 名不可变 → op 层 -EROFS
+ *   （VFS 契约：victim 只在 op 层可见；pre-DAC victim 通道
+ *   IS_IMMUTABLE=EPERM≠ro 同源，弃用）。
+ * 内容面（write-open/setattr materialize）：捕获内容件只读 →
+ *   permission 层 -EROFS（pre-DAC 仿 sb_permission 位次，
+ *   真机 ro 挂载同貌：mnt_want_write 先于 DAC）。
+ * 两谓词分立是有意的：T0 目录（nid=0）的 create/chmod 走 delta
+ * 语义不拒；名仍不可变。 */
+static inline bool t0_name_immutable(struct iso_node *node)
+{
+	return node->obj->state == NODE_BASE ||
+	       node->obj->state == NODE_BASE_DELTA;
+}
+
+static inline bool t0_content_ro(struct iso_node *node)
+{
+	return node->obj->nid != 0;
 }
 
 /* i_private 持 obj（与 inode 同寿，M3 iget 键=obj）——不再持 node，
@@ -239,12 +282,14 @@ struct isolview_info {
 	struct path		delta_root;	/* 绑定解析根（fill_super 持有） */
 	dev_t			anon_dev; /* get_anon_bdev value, restored at kill */
 	char			*scope;	  /* unescaped, e.g. "/data" or "/" */
+	u8			casefold_default; /* 1=实例面恒归一（FUSE 标记） */
 	struct mnt_namespace	*view_ns; /* S12/MC: ns this view was mounted
 					 * into; gate accounting hold/drop.
 					 * Pinned by the view entry. */
 	atomic64_t		new_ino;  /* 合成 ino 序列（delta 新件） */
 	const struct cred	*cred;	  /* 挂载者凭证：真文件操作用（ovl 同型） */
 	struct path		live_root; /* 真 procfs 根（live= 选项，pid 树委托源） */
+	struct file		*live_root_file; /* filp_open 钉住，move 后不受影响 */
 	struct path		real_root; /* 真根引用（挂载期捕获）：base 件
 					    * 真对照解析（quota 归属转发 #12） */
 	const char		**serve_pats;	/* serve_list L 项（绝对路径前缀，装载期用毕即焚） */
@@ -407,7 +452,15 @@ void isolview_inode_sync(struct iso_node *node);
 extern const struct xattr_handler *isolview_xattr_handlers[];
 ssize_t isolview_listxattr(struct dentry *dentry, char *buf, size_t size);
 void node_paint_live(struct iso_node *node, struct kstat *st);
+void node_paint_attach(struct iso_node *node, struct inode *src,
+		       struct kstat *st);
 void node_paint_label(struct inode *inode, struct inode *dir,
 		      struct iso_node *node, const struct qstr *name);
+/* 伺服标签单源口（xattr.c）：take 接管 kmalloc 串所有权，写口内部裁决 */
+bool iso_label_take(struct iso_node *node, char *owned,
+		    enum iso_label_src src);
+void iso_label_clear(struct iso_node *node);
+void iso_label_birth(struct iso_node *node, struct iso_node *parent,
+		     struct inode *inode);
 
 #endif /* _FS_ISOLVIEW_H */

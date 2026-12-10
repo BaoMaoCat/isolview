@@ -36,14 +36,46 @@ static bool delta_contained(struct dentry *anchor, struct dentry *d)
 	return is_subdir(d, anchor);
 }
 
-static int delta_kern_path(struct dentry *anchor, const char *path,
-			   struct path *out)
+/* D9-fix: delta paths resolve against the delta_root mount (anchor), not
+ * via absolute kern_path on current's ns: the assembly shield (tmpfs over
+ * mt_delta) makes runtime resolution land on a different mount and every
+ * delta write failed with "delta path escaped". Anchor resolution is immune
+ * to that mismatch; the containment contract is kept as defense-in-depth.
+ */
+static int delta_rel_root(const char *root_abs, const char *path,
+			  const char **rel_out)
 {
-	int ret = kern_path(path, 0, out);
+	size_t rootlen = strlen(root_abs);
+	const char *rel;
 
+	if (strncmp(path, root_abs, rootlen) ||
+	    (path[rootlen] && path[rootlen] != '/'))
+		return -EACCES;
+	rel = path + rootlen;
+	while (*rel == '/')
+		rel++;
+	*rel_out = rel;
+	return 0;
+}
+
+static int delta_kern_path(struct path *root, const char *root_abs,
+			   const char *path, struct path *out)
+{
+	const char *rel;
+	int ret;
+
+	ret = delta_rel_root(root_abs, path, &rel);
 	if (ret)
 		return ret;
-	if (!delta_contained(anchor, out->dentry)) {
+	if (!rel[0]) {
+		*out = *root;
+		path_get(out);
+	} else {
+		ret = vfs_path_lookup(root->dentry, root->mnt, rel, 0, out);
+		if (ret)
+			return ret;
+	}
+	if (!delta_contained(root->dentry, out->dentry)) {
 		pr_warn("isolview: delta path escaped: %s\n", path);
 		path_put(out);
 		return -EACCES;
@@ -51,12 +83,21 @@ static int delta_kern_path(struct dentry *anchor, const char *path,
 	return 0;
 }
 
-static struct file *delta_filp_open(struct dentry *anchor, const char *path,
+static struct file *delta_filp_open(struct path *root, const char *root_abs,
+				    const char *path,
 				    int flags, umode_t mode)
 {
-	struct file *f = filp_open(path, flags, mode);
+	const char *rel;
+	struct file *f;
 
-	if (!IS_ERR(f) && !delta_contained(anchor, f->f_path.dentry)) {
+	if (delta_rel_root(root_abs, path, &rel) || !rel[0])
+		return ERR_PTR(-EISDIR);
+	/* file_open_root walks the anchor mount; O_CREAT/O_TRUNC semantics are
+	 * equivalent to filp_open (create cred = current = writer, K2 kept).
+	 */
+	f = file_open_root(root, rel, flags, mode);
+
+	if (!IS_ERR(f) && !delta_contained(root->dentry, f->f_path.dentry)) {
 		pr_warn("isolview: delta open escaped: %s\n", path);
 		fput(f);
 		return ERR_PTR(-EACCES);
@@ -69,10 +110,10 @@ static struct file *delta_filp_open(struct dentry *anchor, const char *path,
  * __lookup_slow 间接调 NULL 的 i_op->lookup（CFI 探针 panic，
  * comm:mkdir PC:__lookup_slow 实证）。symlink 位于中间段的逃逸
  * 由 delta_kern_path 的容器契约拒；位于末段的非目录由这里拒。 */
-static int delta_kern_path_dir(struct dentry *anchor, const char *path,
-			       struct path *out)
+static int delta_kern_path_dir(struct path *root, const char *root_abs,
+			       const char *path, struct path *out)
 {
-	int ret = delta_kern_path(anchor, path, out);
+	int ret = delta_kern_path(root, root_abs, path, out);
 
 	if (ret)
 		return ret;
@@ -109,11 +150,15 @@ char *delta_path_dup(struct isolview_info *info, struct iso_node *node)
 		kfree(buf);
 		return ERR_PTR(-ENOMEM);
 	}
-	if (!rel[0])
-		n = snprintf(buf, DELTA_PATH_MAX, "%s", info->delta_root_str);
-	else
-		n = snprintf(buf, DELTA_PATH_MAX, "%s/%s", info->delta_root_str,
-			     rel);
+	if (!rel[0]) {
+		/* 浮动节点（face 变体，parent=NULL 无树挂接）rel 空——
+		 * 无 delta 路径可言，拒之。原「退化为 delta 根」会静默
+		 * 开出目录 fd（EISDIR 源，000G 探针实证）。 */
+		kfree(buf);
+		kfree(rel);
+		return ERR_PTR(-ENOENT);
+	}
+	n = snprintf(buf, DELTA_PATH_MAX, "%s/%s", info->delta_root_str, rel);
 	kfree(rel);
 	if (n < 0 || n >= DELTA_PATH_MAX) {
 		kfree(buf);
@@ -149,7 +194,8 @@ static struct file *delta_open_impl(struct isolview_info *info,
 	path = delta_path_dup(info, node);
 	if (IS_ERR(path))
 		return ERR_CAST(path);
-	f = delta_filp_open(info->delta_root.dentry, path, flags, mode);
+	f = delta_filp_open(&info->delta_root, info->delta_root_str,
+			    path, flags, mode);
 	kfree(path);
 	if (!IS_ERR(f)) {
 		f->f_flags |= O_NOATIME;	/* 读不漂 atime；open 权限已过 */
@@ -181,7 +227,8 @@ static int delta_child(struct isolview_info *info, const char *rel,
 	}
 	slash = strrchr(path, '/');
 	*slash = '\0';
-	ret = delta_kern_path_dir(info->delta_root.dentry, path, &pp);
+	ret = delta_kern_path_dir(&info->delta_root, info->delta_root_str,
+			       path, &pp);
 	*slash = '/';
 	if (ret) {
 		kfree(path);
@@ -201,8 +248,8 @@ static int delta_child(struct isolview_info *info, const char *rel,
 	return 0;
 }
 
-static int delta_mkdir_at(struct dentry *anchor, const char *abspath,
-			  bool plumbing)
+static int delta_mkdir_at(struct path *root, const char *root_abs,
+			  const char *abspath, bool plumbing)
 {
 	char *parent;
 	struct path pp;
@@ -225,7 +272,7 @@ static int delta_mkdir_at(struct dentry *anchor, const char *abspath,
 		*(slash + 1) = '\0';
 	else
 		*slash = '\0';
-	ret = delta_kern_path_dir(anchor, parent, &pp);
+	ret = delta_kern_path_dir(root, root_abs, parent, &pp);
 	if (ret) {
 		kfree(parent);
 		return ret;
@@ -322,11 +369,13 @@ static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node,
 		n += 1 + seglen;
 		acc[n] = '\0';
 
-		ret = delta_kern_path_dir(info->delta_root.dentry, acc, &pp);
+		ret = delta_kern_path_dir(&info->delta_root, info->delta_root_str,
+			       acc, &pp);
 		if (!ret) {
 			path_put(&pp);
 		} else if (ret == -ENOENT) {
-			ret = delta_mkdir_at(info->delta_root.dentry, acc,
+			ret = delta_mkdir_at(&info->delta_root,
+				     info->delta_root_str, acc,
 					     !self || cut);
 			if (ret)
 				break;
@@ -452,7 +501,7 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 	 * root/测试工具。产品语义：base 有内容件 = 只读面，一律拒绝——
 	 * 拒绝点 = 权限效验通过后、内容拷执行前。原拷贝实现保留于下（注释），
 	 * 测试场景可恢复。 */
-	if (node->obj->nid) {
+	if (t0_content_ro(node)) {
 		return -EROFS;
 		/*
 		struct inode *ei;
@@ -522,7 +571,8 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 		return -ENAMETOOLONG;
 	}
 
-	ret = delta_kern_path_dir(info->delta_root.dentry, ppath, &ppp);
+	ret = delta_kern_path_dir(&info->delta_root, info->delta_root_str,
+			       ppath, &ppp);
 	kfree(ppath);
 	if (ret)
 		return ret;
@@ -607,7 +657,6 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 	struct dentry *od, *nd;
 	struct renamedata rd;
 	char *trel;
-	bool base_name;
 	int ret;
 
 	if (!info->delta_abs)
@@ -617,9 +666,7 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 	 * 全拒，B4 面同构收齐）；delta 自生名正常搬。原 D2 whiteout 留痕
 	 * 机制随此拒判整体拆除（T0 名无死亡即无复活）。采样须在
 	 * materialize/bind 之前——bind 会把 BASE 翻成 BASE_DELTA。 */
-	base_name = (bind->obj->state == NODE_BASE ||
-		     bind->obj->state == NODE_BASE_DELTA);
-	if (base_name)
+	if (t0_name_immutable(bind))
 		return -EROFS;
 	if (!delta_backed(bind)) {
 		ret = delta_materialize(info, bind);
@@ -836,7 +883,8 @@ void delta_refresh(struct isolview_info *info, struct iso_node *node)
 
 		if (IS_ERR(path))
 			goto out;
-		if (delta_kern_path(info->delta_root.dentry, path, &p)) {
+		if (delta_kern_path(&info->delta_root, info->delta_root_str,
+				    path, &p)) {
 			kfree(path);
 			goto out;
 		}
@@ -987,19 +1035,12 @@ static int delta_scan_one(struct isolview_info *info, struct iso_node *dirn,
 			node_paint_stat(info, child, &st);
 			isolview_inode_sync(child);
 		}
-		/* 出身即来源：delta-bound 节点 label 以 delta 件 xattr 为权威，
-		 * T0 快照值仅作 xattr 缺失时的 fallback */
-		{
-			char lbuf[256];
-			int ln = vfs_getxattr(&init_user_ns, d,
-					      XATTR_NAME_SELINUX, lbuf,
-					      sizeof(lbuf) - 1);
-
-			if (ln > 0) {
-				kfree(child->obj->label);
-				child->obj->label = kstrndup(lbuf, ln, GFP_KERNEL);
-			}
-		}
+		/* T0 冻结/显式 SET 不动（身份面④'「采集行值恒冻结」）；
+		 * 骨架件（无伺服标签）走出生涂装（父类型继承）。
+		 * backing 件 xattr 是 delta 域标签（mt_delta_file），另一层，
+		 * 永不回填伺服面——此处原「出身即来源」覆盖是层级泄漏源。 */
+		if (child->obj->label_src == ISO_LABEL_NONE)
+			iso_label_birth(child, dirn, child->obj->inode);
 		/* symlink target 身份恢复（readlink/get_link 同源伺服的源） */
 		if (S_ISLNK(in->i_mode) && !child->obj->target) {
 			struct delayed_call done;
@@ -1067,7 +1108,7 @@ static int delta_scan_dir(struct isolview_info *info, struct iso_node *dirn,
 /* 锚下逐段补 rel（scope 后缀，绝对形如 "/data"）——A③ bootstrap：
  * 每段 parent ≥ 锚，逃逸守卫全程有效；不重建锚前缀链（前缀链是
  * 锚存在的必要条件，重走反而把守卫锚定问题踩成空串怪相）。 */
-static int delta_mkdir_p_rel(struct dentry *anchor, const char *anchor_abs,
+static int delta_mkdir_p_rel(struct path *anchor, const char *anchor_abs,
 			     const char *rel)
 {
 	char *acc, *cur;
@@ -1084,7 +1125,7 @@ static int delta_mkdir_p_rel(struct dentry *anchor, const char *anchor_abs,
 
 		if (cut)
 			*cut = '\0';
-		ret = delta_mkdir_at(anchor, acc, true);
+		ret = delta_mkdir_at(anchor, anchor_abs, acc, true);
 		if (ret || !cut)
 			break;
 		*cut = '/';
@@ -1111,7 +1152,7 @@ int delta_scan_root(struct isolview_info *info)
 		ret = kern_path(info->delta_abs, 0, &anchor);
 		if (ret)
 			return ret;
-		ret = delta_mkdir_p_rel(anchor.dentry, info->delta_abs,
+		ret = delta_mkdir_p_rel(&anchor, info->delta_abs,
 					info->delta_root_str +
 					strlen(info->delta_abs));
 		path_put(&anchor);

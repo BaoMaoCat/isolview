@@ -61,12 +61,13 @@ int isolview_open(struct inode *inode, struct file *file)
 	 * delta_open 拿 -ENOENT 再回退到同一结果，纯浪费一次 delta 树走
 	 * （性能基准 open 单元实测的固定开销来源之一）。
 	 */
-	/* erofs 早退仅限无 backing 的纯 base 件；有 delta/fwd 必开真件
-	 * 设 private_data（ioctl/mmap/fsync 同源契约） */
-	if (!write && !delta_backed(node) && !fwd_is_bound(node->obj) &&
-	    node->obj->nid) {
+	/* erofs 早退：无 delta 且非 LIVE 委托的捕获内容件——内容面走捕获。
+	 * 「绑而不活不进内容面」不变式落此：PERM 权限专委不改内容面，
+	 * face 节点（D-13 回放文本）由此走 erofs_read_iter。
+	 * LIVE/delta 件必开真件设 private_data（ioctl/mmap/fsync 同源契约）。 */
+	if (!write && !delta_backed(node) &&
+	    node->obj->fwd_state != FWD_LIVE && node->obj->nid)
 		return 0;
-	}
 
 	/* 纯洞读（nid=0 且无 delta 件）：零 delta 接触，直走 live 兜底。
 	 * 契约：冻结面=捕获覆盖、live 面=显式登记、洞=live 兜底。

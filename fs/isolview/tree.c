@@ -10,6 +10,7 @@
  */
 #include <linux/fs.h>
 #include <linux/file.h>
+#include <linux/magic.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/string.h>
@@ -18,6 +19,9 @@
 #include <linux/sched/task.h>
 #include <linux/isolation_table.h>
 #include <linux/isolation.h>
+#ifdef CONFIG_UNICODE
+#include <linux/unicode.h>
+#endif
 
 #include "isolview.h"
 
@@ -62,16 +66,110 @@ static char *iso_unescape(const char *in, size_t len)
 /* ---------- tree ---------- */
 
 /* 锁内 rb 遍历（M5fix-1）：调用方持 tree_lock，或装载/teardown 单线程期。 */
+/* ---------- D8-B: casefold 门控归一 ----------
+ * 宿主 f2fs encoding=UTF-8 只在 casefold 目录归一（Default_Ignorable
+ * 剥除，U+200B 等）。视图对齐：casefold 目录用 utf8_strncasecmp，否则 strcmp。
+ * casefold 态懒探测（live inode IS_CASEFOLDED），可睡眠——锁外调用。 */
+static void iso_dir_probe_casefold(struct isolview_info *info,
+				   struct iso_node *dir)
+{
+	struct path lp;
+	char *prel;
+
+	if (dir->obj->casefold)
+		return;
+	/* 实例面恒归一（FUSE 手动标记，D8-B） */
+	if (info->casefold_default) {
+		dir->obj->casefold = 2;
+		return;
+	}
+	if (!info->live_root.dentry) {
+		dir->obj->casefold = 1;
+		return;
+	}
+	prel = iso_node_rel_dup(dir);
+	if (!prel)
+		return;
+	if (prel[0]) {
+		if (vfs_path_lookup(info->live_root.dentry, info->live_root.mnt,
+				    prel, 0, &lp)) {
+			kfree(prel);
+			dir->obj->casefold = 1;
+			return;
+		}
+	} else {
+		lp.mnt = info->live_root.mnt;
+		lp.dentry = info->live_root.dentry;
+		mntget(lp.mnt);
+		dget(lp.dentry);
+	}
+	kfree(prel);
+
+	/* FUSE 面全量 casefold（实测：daemon/FUSE 归一），自动标记 */
+	if (lp.mnt->mnt_sb->s_magic == FUSE_SUPER_MAGIC) {
+		dir->obj->casefold = 2;
+		path_put(&lp);
+		return;
+	}
+	if (lp.dentry->d_inode && IS_CASEFOLDED(lp.dentry->d_inode))
+		dir->obj->casefold = 2;
+	else
+		dir->obj->casefold = 1;
+	path_put(&lp);
+}
+
+#ifdef CONFIG_UNICODE
+static struct unicode_map *isolview_utf8;
+static DEFINE_MUTEX(isolview_utf8_lock);
+
+static struct unicode_map *isolview_get_utf8(void)
+{
+	mutex_lock(&isolview_utf8_lock);
+	if (!isolview_utf8)
+		isolview_utf8 = utf8_load(0x000C0100);	/* Unicode 12.1.0 */
+	mutex_unlock(&isolview_utf8_lock);
+	return isolview_utf8;
+}
+
+static int __maybe_unused iso_name_cmp(struct isolview_info *info, struct iso_node *dir,
+			const char *n1, const char *n2)
+{
+	struct unicode_map *um;
+
+	if (dir->obj->casefold != 2)
+		return strcmp(n1, n2);
+	um = info->live_root.mnt ? info->live_root.mnt->mnt_sb->s_encoding : NULL;
+	if (!um)
+		um = isolview_get_utf8();
+	if (!um)
+		return strcmp(n1, n2);
+	{
+		struct qstr q1 = QSTR_INIT(n1, strlen(n1));
+		struct qstr q2 = QSTR_INIT(n2, strlen(n2));
+
+		return utf8_strncasecmp(um, &q1, &q2);
+	}
+}
+#else
+static int __maybe_unused iso_name_cmp(struct isolview_info *info, struct iso_node *dir,
+			const char *n1, const char *n2)
+{
+	return strcmp(n1, n2);
+}
+#endif
+
 static struct iso_node *iso_node_find_raw(struct iso_node *dir,
 					  const char *name)
 {
-	struct rb_node *n = dir->obj->children.rb_node;
-	int c;
+	struct rb_node *n;
 
+	/* D8-fix: byte-exact 查找, raw_name 独立追踪（ZWSP 变体不并入）。
+	 * 归一由 live fs (f2fs casefold) 做, 节点各持原名供权限判定。 */
+	n = dir->obj->children.rb_node;
 	while (n) {
 		struct iso_node *s = rb_entry(n, struct iso_node, rb);
+		int c = strcmp(name, s->name);
 
-		c = strcmp(name, s->name);
 		if (c < 0)
 			n = n->rb_left;
 		else if (c > 0)
@@ -87,6 +185,13 @@ struct iso_node *iso_node_find(struct iso_node *dir, const char *name)
 	struct isolview_info *info = dir->obj->info;
 	struct iso_node *node;
 
+	/* 懒探测 casefold（可睡眠，锁外） */
+	iso_dir_probe_casefold(info, dir);
+#ifdef CONFIG_UNICODE
+	/* 预载 unicode_map（可睡眠，锁外） */
+	if (dir->obj->casefold == 2)
+		isolview_get_utf8();
+#endif
 	/* M2：children 随身份体共享，别名目录直查即中，委托消亡。
 	 * M5fix-1：rb 遍历与 insert/drop 的 rb 变异同锁（共享 dir 锁下
 	 * 并发 lookup 可同树读写，dir 锁消不掉）。 */
@@ -997,13 +1102,16 @@ static void iso_paint(struct isolview_info *info, struct iso_node *node,
 	node->obj->mask = r->mask;
 	node->obj->attr = r->attr;
 	node->obj->amask = r->amask;
+	/* 采集口：attr bit30 = FS_CASEFOLD_FL（f2fs 自动，D8-B） */
+	if (r->attr & (1ULL << 30))
+		node->obj->casefold = 2;
 	node->obj->rdev_major = r->rdev >> 20;
 	node->obj->rdev_minor = r->rdev & 0xfffff;
 	kfree(node->obj->target);
 	node->obj->target = r->target;
 	r->target = NULL;
-	kfree(node->obj->label);
-	node->obj->label = r->label;
+	/* T0 捕获标签：身份冻结源（iso_label_take 接管行串所有权） */
+	iso_label_take(node, r->label, ISO_LABEL_T0);
 	r->label = NULL;
 }
 

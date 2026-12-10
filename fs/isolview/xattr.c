@@ -141,32 +141,72 @@ static int isolview_initxattrs(struct inode *inode, const struct xattr *xattrs,
 	const struct xattr *x;
 
 	for (x = xattrs; x->name; x++) {
-		if (!strcmp(x->name, XATTR_NAME_SELINUX) && !node->obj->label)
-			node->obj->label = kstrndup(x->value, x->value_len,
-					       GFP_KERNEL);
+		if (!strcmp(x->name, XATTR_NAME_SELINUX))
+			iso_label_take(node,
+				       kstrndup(x->value, x->value_len,
+						GFP_KERNEL),
+				       ISO_LABEL_BIRTH);
 	}
 	return 0;
 }
 
-/* 新建件标签 = 策略 type_transition（security_inode_init_security，
- * 与 ext4/f2fs create 同一官方缝隙；may_create 的 associate 判定同源） */
-/* delta 出生件唯一真相：type=app_data_file（策略常量）× category=任务 MLS。
- * 不走 face_born 口径（那是 task domain，proc face 用）；不走 type_transition
- * （parent SID 链已坏，init_security 产出不可信——15 字节笔误时代的遗产）。
- * init_security 仍跑：只为 may_create/associate 官方缝隙；label 以本函数为准。
- * 任务 ctx 格式：user:role:type:mls，mls=s0[:cats]（第 4 段起）。 */
-static int paint_delta_birth(struct inode *inode, struct iso_node *node)
+/* 伺服标签唯一写口。owned 为 kmalloc 串（可 NULL）；写入成功=接管所有权。
+ * 权威裁决：SET 恒可写；在位 T0/SET 时仅 SET 可覆盖；其余同级/低级可重算。
+ * 拒绝或 owned==NULL 时释放 owned 并返回 false。
+ * backing 件 xattr（delta 域标签）不是伺服源，调用方不得从它取值。 */
+bool iso_label_take(struct iso_node *node, char *owned,
+		    enum iso_label_src src)
+{
+	if (!owned)
+		return false;
+	if (src != ISO_LABEL_SET &&
+	    (node->obj->label_src == ISO_LABEL_T0 ||
+	     node->obj->label_src == ISO_LABEL_SET)) {
+		kfree(owned);
+		return false;
+	}
+	kfree(node->obj->label);
+	node->obj->label = owned;
+	node->obj->label_src = src;
+	return true;
+}
+
+void iso_label_clear(struct iso_node *node)
+{
+	kfree(node->obj->label);
+	node->obj->label = NULL;
+	node->obj->label_src = ISO_LABEL_NONE;
+}
+
+/* 出生涂装（唯一规则）：父有伺服标签 → 全串继承（fscreate/genfscon 同貌：
+ * fuse 目录生 fuse、app 目录生 app_data_file×同 cats）；父无标签 →
+ * 回退 app_data_file×写者 cats（000D-paint 旧口径，仅此残余）。
+ * init_security 仍跑（node_paint_label 内）：只为 may_create/associate
+ * 官方缝隙；伺服标签以本函数为准。 */
+void iso_label_birth(struct iso_node *node, struct iso_node *parent,
+		     struct inode *inode)
 {
 	char *tctx = NULL, *nctx;
 	u32 sid = 0, tlen = 0;
 	const char *mls;
 	int ncolon;
 
+	if (parent && parent->obj->label) {
+		nctx = kstrdup(parent->obj->label, GFP_KERNEL);
+		if (!nctx)
+			return;
+		if (!iso_label_take(node, nctx, ISO_LABEL_BIRTH))
+			return;
+		if (inode)
+			security_inode_setsecurity(inode, "selinux", nctx,
+						  strlen(nctx) + 1, 0);
+		return;
+	}
 	security_cred_getsecid(current_cred(), &sid);
 	if (!sid)
-		return -EINVAL;
+		return;
 	if (security_secid_to_secctx(sid, &tctx, &tlen) < 0 || !tctx)
-		return -EINVAL;
+		return;
 	mls = tctx;
 	for (ncolon = 0; *mls && ncolon < 3; mls++) {
 		if (*mls == ':')
@@ -174,28 +214,30 @@ static int paint_delta_birth(struct inode *inode, struct iso_node *node)
 	}
 	if (ncolon < 3) {
 		kfree(tctx);
-		return -EINVAL;
+		return;
 	}
 	nctx = kasprintf(GFP_KERNEL, "u:object_r:app_data_file:%s", mls);
 	kfree(tctx);
 	if (!nctx)
-		return -ENOMEM;
-	kfree(node->obj->label);
-	node->obj->label = nctx;
-	security_inode_setsecurity(inode, "selinux", nctx, strlen(nctx) + 1, 0);
-	return 0;
+		return;
+	if (!iso_label_take(node, nctx, ISO_LABEL_BIRTH))
+		return;
+	if (inode)
+		security_inode_setsecurity(inode, "selinux", nctx,
+					  strlen(nctx) + 1, 0);
 }
 
 void node_paint_label(struct inode *inode, struct inode *dir,
 		      struct iso_node *node, const struct qstr *name)
 {
-	if (node->obj->label)
+	if (node->obj->label_src != ISO_LABEL_NONE)
 		return;
 	if (delta_backed(node)) {
-		/* 唯一真相=paint_delta_birth；init_security 仅 associate 缝隙 */
+		/* 伺服标签唯一真相=iso_label_birth（父类型继承）；
+		 * init_security 仅 may_create/associate 官方缝隙 */
 		security_inode_init_security(inode, dir, name,
 					     isolview_initxattrs, node);
-		paint_delta_birth(inode, node);
+		iso_label_birth(node, iso_inode_node(dir), inode);
 		return;
 	}
 	security_inode_init_security(inode, dir, name,
@@ -212,12 +254,12 @@ void node_paint_label_live(struct iso_node *node, struct inode *src)
 	void *ctx = NULL;
 	int n;
 
-	if (node->obj->label)
+	if (node->obj->label_src != ISO_LABEL_NONE)
 		return;
 	n = security_inode_getsecurity(&init_user_ns, src, "selinux",
 				      &ctx, true);
 	if (n > 0)
-		node->obj->label = ctx;
+		iso_label_take(node, ctx, ISO_LABEL_LIVE);
 	else
 		kfree(ctx);
 }
@@ -254,8 +296,11 @@ void isolview_face_born(struct iso_node *node)
 		kfree(ctx);
 		return;
 	}
-	kfree(node->obj->label);
-	node->obj->label = kmemdup_nul(ctx, len, GFP_KERNEL);
+	if (!iso_label_take(node, kmemdup_nul(ctx, len, GFP_KERNEL),
+			    ISO_LABEL_LIVE)) {
+		kfree(ctx);
+		return;
+	}
 	security_inode_setsecurity(node->obj->inode, "selinux", ctx, len, 0);
 	kfree(ctx);
 }
@@ -355,17 +400,11 @@ static int isolview_xattr_set_security(const struct xattr_handler *handler,
 		return ret;
 	if (!node || strcmp(name, "selinux"))
 		return 0;
-	if (!buffer) {
-		kfree(node->obj->label);
-		node->obj->label = NULL;
-	} else {
-		char *nl = kstrndup(buffer, size, GFP_KERNEL);
-
-		if (!nl)
-			return -ENOMEM;
-		kfree(node->obj->label);
-		node->obj->label = nl;
-	}
+	if (!buffer)
+		iso_label_clear(node);
+	else if (!iso_label_take(node, kstrndup(buffer, size, GFP_KERNEL),
+				ISO_LABEL_SET))
+		return -ENOMEM;
 	return 0;
 }
 

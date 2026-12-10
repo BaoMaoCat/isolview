@@ -12,6 +12,7 @@
  * (fs/stat.c:44) and only synthesises VFS-enforced attrs.
  */
 #include <linux/fs.h>
+#include <linux/fileattr.h>
 #include <linux/kdev_t.h>
 #include <linux/namei.h>
 #include <linux/sched.h>
@@ -31,17 +32,19 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 	/* FORWARD 活体件：全量委托真 fs（bind 面=系统给的）。
 	 * stx_mnt_id 由 vfs_statx 无条件覆盖为本挂载 id（fs/stat.c:235），
 	 * 与树面同源（D-13 对位表 1:1）。 */
-	if (node->obj->fwd_state == FWD_LIVE) {
+	if (fwd_content_live(node->obj)) {
 		struct path fp;
 		int fret;
 
 		/* fwd_get 持引用采样（A）：getattr 期间绑定不可被解 */
-		if (!fwd_get(node->obj, &fp))
+		if (!fwd_get(node->obj, &fp)) {
 			return -ENOENT;
+		}
 		fret = vfs_getattr(&fp, stat, request_mask, flags);
 		path_put(&fp);
-		if (fret)
+		if (fret) {
 			return -ENOENT;
+		}
 		stat->result_mask |= STATX_BASIC_STATS | STATX_BTIME;
 		return 0;
 	}
@@ -52,8 +55,9 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 	 * 负口，D-10 不回落 base）；GONE 僵尸经 fd 留活面伺服涂装值
 	 * （#20），此处只挡半成品 ABSENT。
 	 */
-	if (iso_node_state(node) == NODE_ABSENT)
+	if (iso_node_state(node) == NODE_ABSENT) {
 		return -ENOENT;
+	}
 
 	/* P1 面伺服：旧名未哈希 dentry（被删 fd 的 detached 面）精确伺服其
 	 * 捕获件——与 fd 读（private_data）同面，消灭 read/fstat 分裂。
@@ -183,6 +187,21 @@ static int isolview_permission(struct user_namespace *mnt_userns,
 	struct inode *ri;
 	int ret;
 
+	/* D8-fix: 与真机 fuse_permission 对齐——不在此跳 DAC。
+	 * 权限判定落到 live inode 委托（下方 ri->i_op->permission）：
+	 * FUSE live inode → fuse_permission → daemon pf_access（①②③ raw 名）。
+	 * T0/RCU/lazy-bind 仅作用于非 FUSE 面（冻结件/委托绑定）。 */
+
+	/* T0 内容件写拒（全族归位·内容面）：pre-DAC 位，仿 sb_permission——
+	 * 真机 ro 挂载同貌（mnt_want_write 先于 DAC 的等价位次）。
+	 * FWD_LIVE 走委托不拦；delta 件与 T0 目录不在此拒
+	 * （create/chmod 走 delta 语义，名面变异在 op 层拒）。 */
+	if ((mask & MAY_WRITE) && !S_ISDIR(inode->i_mode) &&
+	    node->obj->fwd_state != FWD_LIVE && !delta_backed(node) &&
+	    t0_content_ro(node)) {
+		return -EROFS;
+	}
+
 	/* RCU-walk 不可持引用/不可绑定（path_put/lookup 可睡）：回退 ref-walk（A）。
 	 * 未绑且无 live 基址时 unix 判定不睡，可走快径。 */
 	if (mask & MAY_NOT_BLOCK) {
@@ -253,23 +272,33 @@ static const struct inode_operations isolview_special_inode_ops = {
 	.permission	= isolview_permission,
 };
 
+/* fileattr 三态同源（open/getattr 口径）：delta 背盘 → fwd 背盘 → 冻结。
+ * hole（nid=0 无 delta）走 fwd 兜底（000D-b 同向），不落「冻结返 0」。 */
+static struct dentry *fileattr_backing(struct iso_node *node)
+{
+	struct dentry *bd = delta_dget(node->obj);
+
+	if (bd)
+		return bd;
+	if (node->obj->fwd_state == FWD_LIVE && node->obj->fwd.dentry)
+		return dget(node->obj->fwd.dentry);
+	return NULL;
+}
+
 static int isolview_fileattr_get(struct dentry *dentry,
 				struct fileattr *fa)
 {
 	struct inode *inode = d_inode(dentry);
 	struct iso_node *node = iso_inode_node(inode);
-	struct isolview_info *info = inode->i_sb->s_fs_info;
 	struct dentry *bd;
 	int ret;
 
-	/* delta 背盘：委托真 fs fileattr */
-	bd = delta_dget(node->obj);
+	bd = fileattr_backing(node);
 	if (bd) {
 		ret = vfs_fileattr_get(bd, fa);
 		dput(bd);
 		return ret;
 	}
-	/* 冻结件：无 fileattr 语义，返 0（与无标志同貌） */
 	fa->flags = 0;
 	fa->flags_valid = true;
 	return 0;
@@ -281,11 +310,10 @@ static int isolview_fileattr_set(struct user_namespace *mnt_userns,
 {
 	struct inode *inode = d_inode(dentry);
 	struct iso_node *node = iso_inode_node(inode);
-	struct isolview_info *info = inode->i_sb->s_fs_info;
 	struct dentry *bd;
 	int ret;
 
-	bd = delta_dget(node->obj);
+	bd = fileattr_backing(node);
 	if (bd) {
 		ret = vfs_fileattr_set(mnt_userns, bd, fa);
 		dput(bd);

@@ -10,6 +10,8 @@
  */
 #include <linux/fs.h>
 #include <linux/fs_types.h>
+#include <linux/fs_struct.h>
+#include <linux/mount.h>
 #include <linux/file.h>
 #include <linux/falloc.h>
 #include <linux/mm.h>
@@ -22,6 +24,8 @@
 #include <linux/user_namespace.h>
 
 #include "isolview.h"
+
+extern struct vfsmount *lookup_mnt(const struct path *path);
 
 /*
  * 活体字段随 delta 刷新（V2.3）；身份字段分层（④' 收口，0009）：
@@ -68,6 +72,17 @@ void node_paint_live(struct iso_node *node, struct kstat *st)
 	node->obj->btime = st->btime;
 }
 
+/* attach 双腿涂装（形态+标签）唯一入口——D8 教训：分腿调用必漏。
+ * 标签真源 = 真件 LSM 在核 SID（genfscon/xattr 通吃），落
+ * node->obj->label 走既有 xattr 通道；形态取真件 kstat。
+ * 调用方不得拆腿再补，新出生口一律走此口。 */
+void node_paint_attach(struct iso_node *node, struct inode *src,
+		       struct kstat *st)
+{
+	node_paint_live(node, st);
+	node_paint_label_live(node, src);
+}
+
 void fwd_unbind(struct iso_node *node)
 {
 	struct iso_object *obj = node->obj;
@@ -95,9 +110,9 @@ void fwd_unbind(struct iso_node *node)
 bool fwd_get(struct iso_object *obj, struct path *out)
 {
 	spin_lock(&obj->bind_lock);
-	/* 活委托语义：仅 FWD_LIVE 放行——映射委托（iget/mmap 换 i_mapping）
+	/* 活委托语义：fwd_content_live（LIVE∨ALIAS）放行——映射委托（iget/mmap 换 i_mapping）
 	 * 等内容面读者全走此口，绑而不活的权限专委件不得入（防冻结面漏真值）。 */
-	if (obj->fwd_state == FWD_LIVE && obj->fwd.dentry) {
+	if (fwd_content_live(obj) && obj->fwd.dentry) {
 		*out = obj->fwd;
 		path_get(out);
 		spin_unlock(&obj->bind_lock);
@@ -186,8 +201,9 @@ static struct dentry *fwd_lookup(struct dentry *dentry, struct path *base,
 		return ERR_PTR(-ENOMEM);
 	}
 	/* 活体字段一次性落 node（审计表不变式）：mmap/read_folio 的尺寸与
-	 * 属主取自 node，不取会退化成 0。内容/标签仍走委托，不缓存。 */
-	node_paint_live(node, &st);
+	 * 属主取自 node，不取会退化成 0。内容/标签仍走委托，不缓存。
+	 * 形态+标签双腿收口 node_paint_attach（标签真源 = 真 inode SID）。 */
+	node_paint_attach(node, real.dentry->d_inode, &st);
 	/* 已绑不重绑（卫生账）：attach-dup 竞态守卫——锁内判定（A），
 	 * 双线程同过 else 的 mntget 泄漏窗关闭。已绑时放掉本次查找
 	 * 的引用，旧绑定保留；未绑才接（real 的 dget 引用转移 + mntget）。 */
@@ -211,8 +227,7 @@ static struct dentry *fwd_lookup(struct dentry *dentry, struct path *base,
 	} else {
 		node->obj->fwd_pid = parent->obj->fwd_pid;
 	}
-	/* 标签真源 = LSM 在核 SID（genfscon/xattr 通吃），落 node->obj->label */
-	node_paint_label_live(node, real.dentry->d_inode);
+	/* 标签已随 attach 收口（node_paint_attach），此处不复涂 */
 	inode = isolview_iget(dentry->d_sb, node);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
@@ -334,12 +349,72 @@ hit:
 	inode = isolview_iget(dir->i_sb, node);
 	if (IS_ERR(inode))
 		return ERR_CAST(inode);
+	/* 【E】bind-mount 让行：树节点不遮蔽活绑定。
+	 * 若本 dentry 是 mountpoint（装配期 bind），返绑定根——子层走真盘。 */
+	if (d_mountpoint(dentry)) {
+		struct path p;
+
+		p.mnt = current->fs->pwd.mnt;
+		p.dentry = dentry;
+		{
+			struct vfsmount *m = lookup_mnt(&p);
+
+			if (m) {
+				struct dentry *root = m->mnt_root;
+
+				mntput(m);
+				iput(inode);
+				d_drop(dentry);
+				dget(root);
+				return root;
+			}
+		}
+	}
 	d_add(dentry, inode);
 	return NULL;
 try_fwd:
 	/* fwd 子树下任意名（proc pid 子树）继续委托 */
 	if (parent->obj->fwd_state == FWD_LIVE)
 		return fwd_lookup(dentry, &parent->obj->fwd, parent);
+	/* D8-fix: live 回源——对齐真机 daemon→f2fs 归一查找。
+	 * 用 live_root_file（filp_open 钉住）取 path，move 后不受 mount 树重排影响。 */
+	if (info->live_root_file) {
+		struct path lroot = info->live_root_file->f_path;
+		char *prel = iso_rel_join(parent, dentry->d_name.name);
+
+		if (prel) {
+			struct path lp;
+			struct kstat st;
+			if (!vfs_path_lookup(lroot.dentry, lroot.mnt,
+					     prel, 0, &lp)) {
+				kfree(prel);
+				if (!vfs_getattr(&lp, &st,
+						 STATX_BASIC_STATS | STATX_BTIME,
+						 0)) {
+					struct iso_node *n2;
+
+					n2 = iso_node_attach(info, parent,
+							     dentry->d_name.name);
+					if (n2) {
+						node_paint_attach(n2,
+								  lp.dentry->d_inode,
+								  &st);
+						if (fwd_bind_live(info, n2) == 0) {
+							spin_lock(&n2->obj->bind_lock);
+							if (n2->obj->fwd_state == FWD_NONE)
+								n2->obj->fwd_state = FWD_ALIAS;
+							spin_unlock(&n2->obj->bind_lock);
+						}
+						node = n2;
+						goto hit;
+					}
+				}
+				path_put(&lp);
+			} else {
+				kfree(prel);
+			}
+		}
+	}
 	pr_debug("isolview: lookup-miss parent=%s name=%.*s ret=-2\n",
 		 parent->name, (int)dentry->d_name.len,
 		 (const char *)dentry->d_name.name);
@@ -459,17 +534,14 @@ int isolview_unlink(struct inode *dir, struct dentry *dentry)
 	if (!node)
 		return -ENOENT;
 	/* 两层门（#16/#21）：FWD 委托件不支持变异（EPERM，490 父门同向）；
-	 * base 面冻结 EROFS；仅 delta 件可删 */
+	 * T0 名不可变 EROFS（全族归位·名面单点）；仅 delta 件可删 */
 	if (node->obj->fwd_state == FWD_LIVE)
 		return -EPERM;
+	if (t0_name_immutable(node))
+		return -EROFS;
 	switch (node->obj->state) {
 	case NODE_DELTA:
 		return delta_unlink(info, node);
-	case NODE_BASE:
-	case NODE_BASE_DELTA:
-		return -EROFS;	/* base 件在只读快照，权限归 LSM 管 */
-	case NODE_ABSENT:
-	case NODE_GONE:
 	default:
 		return -ENOENT;
 	}
@@ -492,17 +564,14 @@ int isolview_rmdir(struct inode *dir, struct dentry *dentry)
 	node = iso_node_find(parent, dentry->d_name.name);
 	if (!node)
 		return -ENOENT;
-	/* 两层门（#16/#21）：FWD→EPERM；base 面→EROFS；仅 delta 目录可删 */
+	/* 两层门（#16/#21）：FWD→EPERM；T0 名不可变→EROFS（名面单点）；仅 delta 目录可删 */
 	if (node->obj->fwd_state == FWD_LIVE)
 		return -EPERM;
+	if (t0_name_immutable(node))
+		return -EROFS;
 	switch (node->obj->state) {
 	case NODE_DELTA:
 		break;
-	case NODE_BASE:
-	case NODE_BASE_DELTA:
-		return -EROFS;	/* base 目录在只读快照，权限归 LSM 管 */
-	case NODE_ABSENT:
-	case NODE_GONE:
 	default:
 		return -ENOENT;
 	}
@@ -568,12 +637,11 @@ int isolview_link(struct dentry *old_dentry, struct inode *dir,
 		return -ENOENT;
 	if (src->obj->fwd_state == FWD_LIVE)
 		return -EPERM;
+	if (t0_name_immutable(src))
+		return -EROFS;
 	switch (src->obj->state) {
 	case NODE_DELTA:
 		break;
-	case NODE_BASE:
-	case NODE_BASE_DELTA:
-		return -EROFS;
 	default:
 		return -ENOENT;
 	}
@@ -848,7 +916,7 @@ static int isolview_iterate(struct file *file, struct dir_context *ctx)
 	struct isolview_dirlist *list = file->private_data;
 	loff_t i;
 
-	if (dirn->obj->fwd_state == FWD_LIVE) {
+	if (fwd_content_live(dirn->obj)) {
 		struct file *real = file->private_data;
 
 		if (!real) {
@@ -905,7 +973,7 @@ static int isolview_dir_release(struct inode *inode, struct file *file)
 {
 	struct iso_node *dirn = iso_inode_node(inode);
 
-	if (dirn && dirn->obj->fwd_state == FWD_LIVE) {
+	if (dirn && fwd_content_live(dirn->obj)) {
 		if (file->private_data) {
 			fput(file->private_data);
 			file->private_data = NULL;
