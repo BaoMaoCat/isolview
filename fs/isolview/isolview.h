@@ -314,8 +314,8 @@ void isolview_devmap_free(struct isolview_info *info);
 dev_t isolview_dev_of(struct isolview_info *info, const char *path);
 void isolview_tree_free(struct isolview_info *info);
 struct iso_node *iso_node_find(struct iso_node *dir, const char *name);
-bool iso_name_collides(struct isolview_info *info, struct iso_node *dir,
-		       const char *name);
+struct iso_node *iso_name_collides(struct isolview_info *info,
+			      struct iso_node *dir, const char *name);
 char *iso_node_rel_dup(struct iso_node *node);
 /* fs/internal.h 的导出面（namei.c EXPORT_SYMBOL）：相对 dentry-mnt 解析 */
 extern int vfs_path_lookup(struct dentry *, struct vfsmount *, const char *,

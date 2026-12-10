@@ -748,10 +748,17 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 	dst = iso_node_find(np, new_name);
 	if (dst == src)
 		return 0;
-	/* D10-fix：目标名归一碰撞 = 真机同名（实测 mv foo→ZWSP-foo 拒）。
-	 * errno 口径按真机复测校准（预置 EEXIST）。 */
-	if (!dst && iso_name_collides(info, np, new_name))
-		return -EEXIST;
+	/* D10d：目标名归一碰撞。真机实测 mv foo→ZWSP-foo = EINVAL
+	 * （归一自改名，同 inode）；撞他节点 = POSIX 覆盖语义，挂到
+	 * dst 让位路径同走。 */
+	if (!dst) {
+		struct iso_node *hit = iso_name_collides(info, np, new_name);
+
+		if (hit == src)
+			return -EINVAL;
+		if (hit)
+			dst = hit;
+	}
 
 	new_rel = iso_rel_join(np, new_name);
 	if (!new_rel)

@@ -160,21 +160,20 @@ static int iso_name_cmp_map(struct unicode_map *um, const char *n1,
  * miss 后才进这里）；GONE/ABSENT 名死可复用，不参与碰撞（000A
  * revive 复建不受影响）。unicode map 预载在锁外（utf8_load 可睡眠），
  * 锁内仅 utf8_strncasecmp（不睡）；rb 遍历与变异同锁（M5fix-1）。 */
-bool iso_name_collides(struct isolview_info *info, struct iso_node *dir,
-		       const char *name)
+struct iso_node *iso_name_collides(struct isolview_info *info,
+			      struct iso_node *dir, const char *name)
 {
 	struct unicode_map *um;
 	struct rb_node *n;
-	bool hit = false;
 
 	if (dir->obj->casefold != 2)
-		return false;
+		return NULL;
 	um = info->live_root.mnt ? info->live_root.mnt->mnt_sb->s_encoding :
 				  NULL;
 	if (!um)
 		um = isolview_get_utf8();
 	if (!um)
-		return false;
+		return NULL;
 	spin_lock(&info->tree_lock);
 	for (n = rb_first(&dir->obj->children); n; n = rb_next(n)) {
 		struct iso_node *s = rb_entry(n, struct iso_node, rb);
@@ -183,18 +182,18 @@ bool iso_name_collides(struct isolview_info *info, struct iso_node *dir,
 			continue;
 		if (strcmp(name, s->name) != 0 &&
 		    iso_name_cmp_map(um, name, s->name) == 0) {
-			hit = true;
-			break;
+			spin_unlock(&info->tree_lock);
+			return s;
 		}
 	}
 	spin_unlock(&info->tree_lock);
-	return hit;
+	return NULL;
 }
 #else
-bool iso_name_collides(struct isolview_info *info, struct iso_node *dir,
-		       const char *name)
+struct iso_node *iso_name_collides(struct isolview_info *info,
+			      struct iso_node *dir, const char *name)
 {
-	return false;
+	return NULL;
 }
 #endif
 
