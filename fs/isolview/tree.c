@@ -319,6 +319,10 @@ static struct iso_node *iso_node_insert(struct isolview_info *info,
 	}
 	node->parent = parent;
 	node->obj->dev = parent ? parent->obj->dev : 0;	/* delta 新件随父归属 */
+	/* D10c：casefold 出生即随父（f2fs 子目录继承 encoding 语义）。
+	 * 懒探测的坏首访会被永久缓存（casefold 一锤定音），新生子树的
+	 * 归一碰撞判定随之失明——出生涂装从根上绕开探测缓存。 */
+	node->obj->casefold = parent ? parent->obj->casefold : 0;
 	node->obj->children = RB_ROOT;
 	node->obj->home = node;
 	node->obj->nlinks = 1;
