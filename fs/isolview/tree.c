@@ -84,7 +84,12 @@ static void iso_dir_probe_casefold(struct isolview_info *info,
 		return;
 	}
 	if (!info->live_root.dentry) {
-		dir->obj->casefold = 1;
+			if (dir->parent) {
+				iso_dir_probe_casefold(info, dir->parent);
+				dir->obj->casefold = dir->parent->obj->casefold == 2 ? 2 : 1;
+			} else {
+				dir->obj->casefold = 1;
+			}
 		return;
 	}
 	prel = iso_node_rel_dup(dir);
@@ -94,7 +99,15 @@ static void iso_dir_probe_casefold(struct isolview_info *info,
 		if (vfs_path_lookup(info->live_root.dentry, info->live_root.mnt,
 				    prel, 0, &lp)) {
 			kfree(prel);
-			dir->obj->casefold = 1;
+			/* D10b：live 缺名 = delta 出生目录——继承父目录
+			 * casefold（真机 f2fs 子目录继承 encoding），否则
+			 * 归一碰撞判定在新生子树里整片失明。 */
+			if (dir->parent) {
+				iso_dir_probe_casefold(info, dir->parent);
+				dir->obj->casefold = dir->parent->obj->casefold == 2 ? 2 : 1;
+			} else {
+				dir->obj->casefold = 1;
+			}
 			return;
 		}
 	} else {
