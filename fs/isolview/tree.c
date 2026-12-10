@@ -131,30 +131,57 @@ static struct unicode_map *isolview_get_utf8(void)
 	return isolview_utf8;
 }
 
-static int __maybe_unused iso_name_cmp(struct isolview_info *info, struct iso_node *dir,
-			const char *n1, const char *n2)
+static int iso_name_cmp_map(struct unicode_map *um, const char *n1,
+			    const char *n2)
+{
+	struct qstr q1 = QSTR_INIT(n1, strlen(n1));
+	struct qstr q2 = QSTR_INIT(n2, strlen(n2));
+
+	return utf8_strncasecmp(um, &q1, &q2);
+}
+
+/* D10-fix：归一碰撞判定（真机 f2fs 同名语义）。casefold 目录下，与存活
+ * 子名「归一等价」（大小写 + Default_Ignorable 折叠）即同名——建名族
+ * 必须 -EEXIST，否则视图会造出真机不存在的第二节点（foo/Foo、
+ * foo/ZWSP-foo 实测分歧）。字节等价由 iso_node_find_raw 判（byte
+ * miss 后才进这里）；GONE/ABSENT 名死可复用，不参与碰撞（000A
+ * revive 复建不受影响）。unicode map 预载在锁外（utf8_load 可睡眠），
+ * 锁内仅 utf8_strncasecmp（不睡）；rb 遍历与变异同锁（M5fix-1）。 */
+bool iso_name_collides(struct isolview_info *info, struct iso_node *dir,
+		       const char *name)
 {
 	struct unicode_map *um;
+	struct rb_node *n;
+	bool hit = false;
 
 	if (dir->obj->casefold != 2)
-		return strcmp(n1, n2);
-	um = info->live_root.mnt ? info->live_root.mnt->mnt_sb->s_encoding : NULL;
+		return false;
+	um = info->live_root.mnt ? info->live_root.mnt->mnt_sb->s_encoding :
+				  NULL;
 	if (!um)
 		um = isolview_get_utf8();
 	if (!um)
-		return strcmp(n1, n2);
-	{
-		struct qstr q1 = QSTR_INIT(n1, strlen(n1));
-		struct qstr q2 = QSTR_INIT(n2, strlen(n2));
+		return false;
+	spin_lock(&info->tree_lock);
+	for (n = rb_first(&dir->obj->children); n; n = rb_next(n)) {
+		struct iso_node *s = rb_entry(n, struct iso_node, rb);
 
-		return utf8_strncasecmp(um, &q1, &q2);
+		if (s->obj->state == NODE_GONE || s->obj->state == NODE_ABSENT)
+			continue;
+		if (strcmp(name, s->name) != 0 &&
+		    iso_name_cmp_map(um, name, s->name) == 0) {
+			hit = true;
+			break;
+		}
 	}
+	spin_unlock(&info->tree_lock);
+	return hit;
 }
 #else
-static int __maybe_unused iso_name_cmp(struct isolview_info *info, struct iso_node *dir,
-			const char *n1, const char *n2)
+bool iso_name_collides(struct isolview_info *info, struct iso_node *dir,
+		       const char *name)
 {
-	return strcmp(n1, n2);
+	return false;
 }
 #endif
 
