@@ -734,6 +734,8 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 	const char *old_name = old_dentry->d_name.name;
 	const char *new_name = new_dentry->d_name.name;
 	char *new_rel, *old_rel;
+	const char *tgt_name = new_name;
+	char *tgt_alloc = NULL;
 	int ret;
 
 	op = op->obj->home;
@@ -757,20 +759,31 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 	dst = iso_node_find(np, new_name);
 	if (dst == src)
 		return 0;
-	/* D10d：目标名归一碰撞。真机实测 mv foo→ZWSP-foo = EINVAL
-	 * （归一自改名，同 inode）；撞他节点 = POSIX 覆盖语义，挂到
-	 * dst 让位路径同走。 */
+	/* D10d/D10f：目标名按真机语义解析。真机实测 mv foo→ZWSP-foo
+	 * = EINVAL（归一自改名，同 inode）；撞他节点 = f2fs_set_link
+	 * 原地替换并保留目标原始名（实测 mv bar→Foo 后名仍 foo）；
+	 * 死名（GONE/ABSENT）不参与碰撞，其槽位不挡路（真机无墓碑）。 */
 	if (!dst || dst->obj->state == NODE_GONE ||
 	    dst->obj->state == NODE_ABSENT) {
 		struct iso_node *hit = iso_name_collides(info, np, new_name);
 
 		if (hit == src)
 			return -EINVAL;
-		if (hit)
+		if (hit) {
+			if (dst)
+				iso_node_drop(dst);	/* 墓碑槽位让位 */
+			tgt_alloc = kstrdup(hit->name, GFP_KERNEL);
+			if (!tgt_alloc)
+				return -ENOMEM;
+			tgt_name = tgt_alloc;
 			dst = hit;
+		} else if (dst) {
+			iso_node_drop(dst);	/* 纯墓碑目标：彻底消名 */
+			dst = NULL;
+		}
 	}
 
-	new_rel = iso_rel_join(np, new_name);
+	new_rel = iso_rel_join(np, tgt_name);
 	if (!new_rel)
 		return -ENOMEM;
 	/* src_rel 须 rekey 前取旧路径（M4 惰性 rel 按需构造） */
@@ -782,7 +795,7 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 
 	/* F5 单 node 语义：delta 搬家先做（树不动，失败干净返回），
 	 * 绑定回 src；名字由 rekey 承接——同 ino 延续，与 d_move 对齐 */
-	ret = delta_rename(info, src, old_rel, np, new_name, flags);
+	ret = delta_rename(info, src, old_rel, np, tgt_name, flags);
 	if (ret)
 		goto out_rel;
 
@@ -836,7 +849,7 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 	}
 	if (dst)
 		iso_node_drop(dst);
-	ret = iso_node_rekey(src, np, new_name);
+	ret = iso_node_rekey(src, np, tgt_name);
 	if (ret) {
 		/* rekey 失败（ENOMEM）：delta 已搬，补偿搬回旧名 */
 		if (delta_rename(info, src, new_rel, op, old_name, 0))
@@ -846,6 +859,7 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 	}
 	ret = 0;
 out_rel:
+	kfree(tgt_alloc);
 	kfree(old_rel);
 	kfree(new_rel);
 	return ret;
