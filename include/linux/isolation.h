@@ -20,9 +20,19 @@ struct mnt_namespace;
  * mounted into @ns.  @fn receives each instance's option identity;
  * the callback runs in process context with the superblock pinned
  * (may sleep) and must not be called under isolation_views_lock. */
+struct isolview_inst_info {
+	dev_t sdev;
+	const char *scope;
+	const char *base;
+	const char *delta;
+	const char *nodes;
+	const char *live;
+	const char *servelist;
+};
+
 int isolview_iter_instances(struct mnt_namespace *ns,
-			    int (*fn)(const char *scope, const char *base,
-				      const char *delta, dev_t sdev, void *ctx),
+			    int (*fn)(const struct isolview_inst_info *inst,
+				      void *ctx),
 			    void *ctx);
 
 void isolation_handle_setid(uid_t uid);

@@ -167,10 +167,16 @@ static int isolview_show_options(struct seq_file *m, struct dentry *root)
 
 	if (!info)
 		return 0;
+	if (info->nodes_str)
+		seq_show_option(m, "nodes", info->nodes_str);
 	if (info->scope)
 		seq_show_option(m, "scope", info->scope);
 	if (info->delta_abs)
 		seq_show_option(m, "delta", info->delta_abs);
+	if (info->live_str)
+		seq_show_option(m, "live", info->live_str);
+	if (info->servelist_str)
+		seq_show_option(m, "servelist", info->servelist_str);
 	if (info->casefold_default)
 		seq_puts(m, ",casefold=1");
 	return 0;
@@ -232,6 +238,9 @@ static void isolview_info_release(struct isolview_info *info)
 	if (info->live_root_file)
 		fput(info->live_root_file);
 	kfree(info->scope);
+	kfree(info->nodes_str);
+	kfree(info->live_str);
+	kfree(info->servelist_str);
 	kfree(info->delta_abs);
 	kfree(info->delta_root_str);
 	kfree(info);
@@ -267,6 +276,25 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!info->scope) {
 		ret = -ENOMEM;
 		goto out_err;
+	}
+	info->nodes_str = kstrdup(o->nodes, GFP_KERNEL);
+	if (!info->nodes_str) {
+		ret = -ENOMEM;
+		goto out_err;
+	}
+	if (o->live) {
+		info->live_str = kstrdup(o->live, GFP_KERNEL);
+		if (!info->live_str) {
+			ret = -ENOMEM;
+			goto out_err;
+		}
+	}
+	if (o->servelist) {
+		info->servelist_str = kstrdup(o->servelist, GFP_KERNEL);
+		if (!info->servelist_str) {
+			ret = -ENOMEM;
+			goto out_err;
+		}
 	}
 	info->casefold_default = o->casefold ? 1 : 0;
 
@@ -494,8 +522,7 @@ static struct file_system_type isolview_fs_type = {
  * the order. */
 struct isol_iter_arg {
 	struct mnt_namespace *ns;
-	int (*fn)(const char *scope, const char *base, const char *delta,
-		  dev_t sdev, void *ctx);
+	int (*fn)(const struct isolview_inst_info *inst, void *ctx);
 	void *ctx;
 	int n;
 };
@@ -504,6 +531,7 @@ static void isol_iter_one(struct super_block *sb, void *p)
 {
 	struct isol_iter_arg *a = p;
 	struct isolview_info *info = sb->s_fs_info;
+	struct isolview_inst_info inst;
 	char *bbuf, *bstr = "";
 
 	if (!info || info->view_ns != a->ns)
@@ -515,15 +543,21 @@ static void isol_iter_one(struct super_block *sb, void *p)
 		if (!IS_ERR(r))
 			bstr = r;
 	}
+	inst.sdev = info->anon_dev;
+	inst.scope = info->scope ? info->scope : "";
+	inst.base = bstr;
+	inst.delta = info->delta_abs ? info->delta_abs : "";
+	inst.nodes = info->nodes_str ? info->nodes_str : "";
+	inst.live = info->live_str ? info->live_str : "";
+	inst.servelist = info->servelist_str ? info->servelist_str : "";
 	a->n++;
-	a->fn(info->scope ? info->scope : "", bstr,
-	      info->delta_abs ? info->delta_abs : "", info->anon_dev, a->ctx);
+	a->fn(&inst, a->ctx);
 	kfree(bbuf);
 }
 
 int isolview_iter_instances(struct mnt_namespace *ns,
-			    int (*fn)(const char *scope, const char *base,
-				      const char *delta, dev_t sdev, void *ctx),
+			    int (*fn)(const struct isolview_inst_info *inst,
+				      void *ctx),
 			    void *ctx)
 {
 	struct isol_iter_arg a = { .ns = ns, .fn = fn, .ctx = ctx };

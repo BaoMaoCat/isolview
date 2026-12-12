@@ -1107,7 +1107,7 @@ EXPORT_SYMBOL_GPL(isolation_uts_fill);
  *   uts_version <str>
  *   views <n>              registry entries (registered | count-only)
  *   V <ns_inum> <registered 0|1> <mnt_refs>
- *   I <maj:min> <scope>\t<base>\t<delta>   (per live instance)
+ *   I <maj:min> <scope>\t<base>\t<delta>\t<nodes>\t<live>\t<servelist>   (per live instance)
  *   bind <n>               policy uids resolved to a view
  *   C <uid> <ns_inum> <registered> <mnt_refs>
  *   proj <n>
@@ -1250,13 +1250,14 @@ static int status_bind_rows(struct seq_file *m, const char *targets, bool emit)
 }
 
 /* I-row printer for isolview_iter_instances (D件). */
-static int status_instance_row(const char *scope, const char *base,
-			       const char *delta, dev_t sdev, void *ctx)
+static int status_instance_row(const struct isolview_inst_info *inst, void *ctx)
 {
 	struct seq_file *m = ctx;
 
-	seq_printf(m, "I %u:%u %s\t%s\t%s\n", MAJOR(sdev), MINOR(sdev),
-		   scope, base, delta);
+	seq_printf(m, "I %u:%u %s\t%s\t%s\t%s\t%s\t%s\n",
+		   MAJOR(inst->sdev), MINOR(inst->sdev),
+		   inst->scope, inst->base, inst->delta,
+		   inst->nodes, inst->live, inst->servelist);
 	return 0;
 }
 

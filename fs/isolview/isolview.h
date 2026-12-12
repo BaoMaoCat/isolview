@@ -283,6 +283,9 @@ struct isolview_info {
 	struct path		delta_root;	/* 绑定解析根（fill_super 持有） */
 	dev_t			anon_dev; /* get_anon_bdev value, restored at kill */
 	char			*scope;	  /* unescaped, e.g. "/data" or "/" */
+	char			*nodes_str;	/* mount opt: nodes= (.mnt.fixed) */
+	char			*live_str;	/* mount opt: live= (delegate root) */
+	char			*servelist_str;	/* mount opt: servelist= (NULL if off) */
 	u8			casefold_default; /* 1=实例面恒归一（FUSE 标记） */
 	struct mnt_namespace	*view_ns; /* S12/MC: ns this view was mounted
 					 * into; gate accounting hold/drop.
