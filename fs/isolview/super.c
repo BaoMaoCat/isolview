@@ -3,12 +3,13 @@
  * isolview superblock: fs_context mount, one instance per real mount
  * (D-12).  Instance identity (s_dev / s_id / statfs) comes from the M
  * row of its node table -- never synthesised (D-3).  show_options
- * prints nothing: mount text must not leak construction paths.
+ * reports active mount options; isolated views replay frozen mountinfo.
  */
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
+#include <linux/seq_file.h>
 #include <linux/statfs.h>
 #include <linux/module.h>
 #include <linux/namei.h>
@@ -162,6 +163,16 @@ static int isolview_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 static int isolview_show_options(struct seq_file *m, struct dentry *root)
 {
+	struct isolview_info *info = root->d_sb->s_fs_info;
+
+	if (!info)
+		return 0;
+	if (info->scope)
+		seq_show_option(m, "scope", info->scope);
+	if (info->delta_abs)
+		seq_show_option(m, "delta", info->delta_abs);
+	if (info->casefold_default)
+		seq_puts(m, ",casefold=1");
 	return 0;
 }
 
