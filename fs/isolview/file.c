@@ -27,6 +27,13 @@ int isolview_open(struct inode *inode, struct file *file)
 	struct file *real;
 	int ret;
 
+	/* FWD_ALIAS 文件打开归位视图树规范节点（内容走 erofs/delta，不逃逸宿主） */
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(info, node);
+		if (!node)
+			return -ENOENT;
+	}
+
 	/* FORWARD 活体件：直接开真对象（procfs 写权限由真 fs 把关）。
 	 * fwd_get 持引用采样（A）：dentry_open 持自身引用后放。 */
 	if (node->obj->fwd_state == FWD_LIVE) {

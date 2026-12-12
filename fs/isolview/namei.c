@@ -243,6 +243,29 @@ static bool iso_magic_link(struct isolview_info *info, struct iso_node *node)
 		iso_node_is_root_named(node, "thread-self"));
 }
 
+static void iso_paint_from_canon(struct iso_node *dst, struct iso_node *canon)
+{
+	dst->obj->ino = canon->obj->ino;
+	dst->obj->mode = canon->obj->mode;
+	dst->obj->uid = canon->obj->uid;
+	dst->obj->gid = canon->obj->gid;
+	dst->obj->nlink = canon->obj->nlink;
+	dst->obj->size = canon->obj->size;
+	dst->obj->blocks = canon->obj->blocks;
+	dst->obj->atime = canon->obj->atime;
+	dst->obj->mtime = canon->obj->mtime;
+	dst->obj->ctime = canon->obj->ctime;
+	dst->obj->btime = canon->obj->btime;
+	dst->obj->dev = canon->obj->dev;
+	dst->obj->attr = canon->obj->attr;
+	dst->obj->amask = canon->obj->amask;
+	dst->obj->rdev_major = canon->obj->rdev_major;
+	dst->obj->rdev_minor = canon->obj->rdev_minor;
+	if (canon->obj->label)
+		iso_label_take(dst, kstrdup(canon->obj->label, GFP_KERNEL),
+			       ISO_LABEL_LIVE);
+}
+
 struct dentry *isolview_lookup(struct inode *dir, struct dentry *dentry,
 			       unsigned int flags)
 {
@@ -252,6 +275,15 @@ struct dentry *isolview_lookup(struct inode *dir, struct dentry *dentry,
 	struct inode *inode;
 
 	parent = parent->obj->home;
+	/* FWD_ALIAS 目录的子查找归位到视图树规范节点（防穿过别名逃逸到宿主） */
+	if (parent->obj->fwd_state == FWD_ALIAS) {
+		parent = iso_alias_canon(info, parent);
+		if (!parent) {
+			d_add(dentry, NULL);
+			return NULL;
+		}
+		parent = parent->obj->home;
+	}
 
 	/*
 	 * proc 根下数字名（pid 树）恒委托真 procfs：树里的冻结 pid 行
@@ -308,9 +340,14 @@ struct dentry *isolview_lookup(struct inode *dir, struct dentry *dentry,
 	if (!node)
 		goto try_fwd;
 	/* 非 base 非活 = 不存在（半成品/已删统一切负，口径与 build_list 同）；
-	 * FWD_LIVE 活体件（L 根/pid/B''）必须豁免——它们无 delta 身份 */
-	if (!node_exists(node))
+	 * FWD_LIVE 活体件（L 根/pid/B''）必须豁免——它们无 delta 身份；
+	 * 已建立的 FWD_ALIAS 只要规范节点仍在位即直接命中（免重复绑定）。 */
+	if (!node_exists(node)) {
+		if (node->obj->fwd_state == FWD_ALIAS &&
+		    iso_alias_canon(info, node))
+			goto hit;
 		goto try_fwd;
+	}
 hit:
 	/*
 	 * 链接口补全：活体实例上的表 symlink，真机对应件存在且同型 →
@@ -376,42 +413,29 @@ try_fwd:
 	/* fwd 子树下任意名（proc pid 子树）继续委托 */
 	if (parent->obj->fwd_state == FWD_LIVE)
 		return fwd_lookup(dentry, &parent->obj->fwd, parent);
-	/* D8-fix: live 回源——对齐真机 daemon→f2fs 归一查找。
-	 * 用 live_root_file（filp_open 钉住）取 path，move 后不受 mount 树重排影响。 */
-	if (info->live_root_file) {
-		struct path lroot = info->live_root_file->f_path;
-		char *prel = iso_rel_join(parent, dentry->d_name.name);
+	/* D8-fix 视图内归一别名：仅当视图树中存在归一等价的规范节点 canon 时
+	 * 才建 FWD_ALIAS（视图外宿主名一律 ENOENT，绝不逃逸）。
+	 * 权限经 n2 自身 raw 名绑定 live fs 委托；内容/枚举/子查找归位 canon。 */
+	{
+		struct iso_node *canon =
+			iso_name_collides(info, parent, dentry->d_name.name);
 
-		if (prel) {
-			struct path lp;
-			struct kstat st;
-			if (!vfs_path_lookup(lroot.dentry, lroot.mnt,
-					     prel, 0, &lp)) {
-				kfree(prel);
-				if (!vfs_getattr(&lp, &st,
-						 STATX_BASIC_STATS | STATX_BTIME,
-						 0)) {
-					struct iso_node *n2;
+		if (canon) {
+			struct iso_node *n2 =
+				iso_node_attach(info, parent,
+						dentry->d_name.name);
 
-					n2 = iso_node_attach(info, parent,
-							     dentry->d_name.name);
-					if (n2) {
-						node_paint_attach(n2,
-								  lp.dentry->d_inode,
-								  &st);
-						if (fwd_bind_live(info, n2) == 0) {
-							spin_lock(&n2->obj->bind_lock);
-							if (n2->obj->fwd_state == FWD_NONE)
-								n2->obj->fwd_state = FWD_ALIAS;
-							spin_unlock(&n2->obj->bind_lock);
-						}
-						node = n2;
-						goto hit;
-					}
-				}
-				path_put(&lp);
-			} else {
-				kfree(prel);
+			if (n2) {
+				iso_paint_from_canon(n2, canon);
+				/* 尽力以 raw 名绑 live 供 permission 委托（delta 独有件无 live 则回落 generic） */
+				fwd_bind_live(info, n2);
+				spin_lock(&n2->obj->bind_lock);
+				if (n2->obj->fwd_state == FWD_NONE ||
+				    n2->obj->fwd_state == FWD_DEAD)
+					n2->obj->fwd_state = FWD_ALIAS;
+				spin_unlock(&n2->obj->bind_lock);
+				node = n2;
+				goto hit;
 			}
 		}
 	}
@@ -979,7 +1003,15 @@ static int isolview_iterate(struct file *file, struct dir_context *ctx)
 		return iterate_dir(real, ctx);
 	}
 	if (!list) {
-		list = build_list(dirn);
+		struct iso_node *list_dir = dirn;
+
+		/* FWD_ALIAS 目录枚举走视图树规范节点的 children（不透宿主 live 目录） */
+		if (dirn->obj->fwd_state == FWD_ALIAS) {
+			list_dir = iso_alias_canon(dirn->obj->info, dirn);
+			if (!list_dir)
+				return -ENOENT;
+		}
+		list = build_list(list_dir);
 		if (IS_ERR(list))
 			return PTR_ERR(list);
 		file->private_data = list;

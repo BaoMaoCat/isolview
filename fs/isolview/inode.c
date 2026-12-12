@@ -49,6 +49,13 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 		return 0;
 	}
 
+	/* FWD_ALIAS：身份/时间戳归位视图树规范节点，与 stat(规范名) 严格一致 */
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(node->obj->info, node);
+		if (!node)
+			return -ENOENT;
+	}
+
 	/*
 	 * 物化口径：活体字段由变异点涂进 node/inode，查询路径纯读
 	 * （无 delta 探测、无字段合并）。已删件按名不可达（lookup
@@ -79,7 +86,8 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 		}
 	}
 
-	generic_fillattr(mnt_userns, inode, stat);
+	generic_fillattr(mnt_userns,
+			 node->obj->inode ? node->obj->inode : inode, stat);
 	/* D-3 冻结语义：四时戳恒取采集值。touch_atime 会把 current_time()
 	 * 烙进 inode 活字段（§1.8 点名的伪造源），node 是唯一非合成来源。
 	 * V2 的 delta 是真文件树，活文件另行定义活时间戳；冻结只限 base。 */
@@ -214,9 +222,11 @@ static int isolview_permission(struct user_namespace *mnt_userns,
 	}
 	/* lazy-bind：捕获件首次查权限时绑真件，不置 FWD_LIVE——内容照旧
 	 * 冻结。权限面恒真值（1415 族同型病的结构性收口：generic_permission
-	 * 对非 generic 仲裁的真 fs 必翻车，FUSE/proc 同理）。delta 件真身在
-	 * delta 树不在 live 基址，不绑；无真件回落 unix。 */
-	if (node->obj->fwd_state == FWD_NONE && !delta_backed(node) &&
+	 * 对非 generic 仲裁的真 fs 必翻车，FUSE/proc 同理）。纯新建的 NODE_DELTA
+	 * 真身只在 delta 树不在 live 基址，不绑；T0 基底目录即使下挂 delta 子项
+	 * 升格为 NODE_BASE_DELTA（如 Android/data），权限仍须委托 live FUSE。 */
+	if (node->obj->fwd_state == FWD_NONE &&
+	    node->obj->state != NODE_DELTA &&
 	    info->live_root.dentry) {
 		if (fwd_bind_live(info, node) == 0) {
 			/* 升格 PERM：并发下 LIVE 优先，不得降级 */

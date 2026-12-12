@@ -44,9 +44,10 @@ enum node_state {
 #define FWD_LIVE	1
 #define FWD_PERM	2
 #define FWD_DEAD	3
-#define FWD_ALIAS	4	/* 查找别名：内容活（同 LIVE 委托面）
-				 * 但非 dirent——枚举隐身（casefold 名变体，
-				 * 真机 ls 父目录不示，D8 ZWSP 实证） */
+#define FWD_ALIAS	4	/* 视图树归一别名（casefold/ZWSP 变体）：
+				 * 权限经自身 raw 名 fwd 委托 live fs（如 FUSE
+				 * 放行 Android/\u{200B}data），内容/目录枚举/子查找
+				 * 恒归视图树规范节点 canon（防逃逸、不进父 ls） */
 
 /* 伺服标签权威源（单源口：xattr.c iso_label_take 唯一写点）。
  * backing 件 xattr 是 delta 自己的域标签（mt_delta_file），另一层，
@@ -173,11 +174,11 @@ static inline bool fwd_is_live(const struct iso_object *obj)
 	return obj->fwd_state == FWD_LIVE;
 }
 
-/* 内容活判据（LIVE ∨ ALIAS）：getattr/iterate/dir_release/fwd_get
- * 内容委托口唯一门槛——两态同享活委托面，差别只在 node_exists（ALIAS 不入枚举）。 */
+/* 内容活判据（仅 FWD_LIVE）：FWD_ALIAS 的内容/枚举归视图树规范节点，
+ * 仅权限经自身 fwd 委托（彻底收口宿主枚举逃逸与 D9 private_data 二型风险）。 */
 static inline bool fwd_content_live(const struct iso_object *obj)
 {
-	return obj->fwd_state == FWD_LIVE || obj->fwd_state == FWD_ALIAS;
+	return obj->fwd_state == FWD_LIVE;
 }
 
 static inline bool fwd_is_bound(const struct iso_object *obj)
@@ -316,6 +317,14 @@ void isolview_tree_free(struct isolview_info *info);
 struct iso_node *iso_node_find(struct iso_node *dir, const char *name);
 struct iso_node *iso_name_collides(struct isolview_info *info,
 			      struct iso_node *dir, const char *name);
+/* FWD_ALIAS 规范节点动态解析：无裸指针，经父树按归一名实时定位，防 canon 删改 UAF */
+static inline struct iso_node *iso_alias_canon(struct isolview_info *info,
+					       struct iso_node *alias)
+{
+	if (!alias || !alias->parent)
+		return NULL;
+	return iso_name_collides(info, alias->parent, alias->name);
+}
 char *iso_node_rel_dup(struct iso_node *node);
 /* fs/internal.h 的导出面（namei.c EXPORT_SYMBOL）：相对 dentry-mnt 解析 */
 extern int vfs_path_lookup(struct dentry *, struct vfsmount *, const char *,
