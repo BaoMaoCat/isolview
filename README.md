@@ -57,6 +57,14 @@ isolview/
 
 ---
 
+## 内核开发历史
+
+[kernel-history 分支](https://github.com/BaoMaoCat/isolview/tree/kernel-history)保留了精简仓库的 [21 个提交](https://github.com/BaoMaoCat/isolview/commits/kernel-history/)，可逐次查看隔离文件系统、内核控制接口和集成补丁的演进。该分支与 `main` 的提交历史独立，仅包含隔离相关源码、配置和集成补丁，不含完整内核树。
+
+构建当前版本请使用 `main` 的[完整补丁与构建说明](patches/README.md)。
+
+---
+
 ## 文档导航
 
 - [Android 管理端构建、运行与授权](android-app/README.md)
