@@ -1,0 +1,40 @@
+2026-12-13T10:12:09.3914043+08:00 s1_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:10.5742096+08:00 s1_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:11.7085683+08:00 s2_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:12.4870212+08:00 s2_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:13.8595192+08:00 s3_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:15.0590219+08:00 s3_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:16.1587244+08:00 s4_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:16.8563159+08:00 s4_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:18.4023827+08:00 s5_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:19.7681431+08:00 s5_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:20.6693280+08:00 s6_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:21.4183942+08:00 s6_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:23.1021268+08:00 s7_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:24.6665425+08:00 s7_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:25.5798179+08:00 s8_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:26.2740475+08:00 s8_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:28.1360160+08:00 s9_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:29.8902666+08:00 s9_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0
+2026-12-13T10:12:30.8257190+08:00 s10_0.csv view=0 CPU=4 own_marker=1 other_marker=0 40
+2026-12-13T10:12:31.5318131+08:00 s10_1.csv view=1 CPU=4 own_marker=1 other_marker=0 40
+  temperature: 213
+Thermal Status: 0

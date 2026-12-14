@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0
+# IsolView: Android kernel-level filesystem view isolation
+# Copyright (C) 2026 BaoMaoCat
+config ISOLVIEW
+	tristate "isolview identity superblock"
+	help
+	  isolview serves the container filesystem view from a captured
+	  node table (base) plus a per-container delta tree: the tree is
+	  the whitelist, metadata is capture values, content is delegated
+	  to erofs.  Each instance covers a subtree of one mount.
+	  Say M to build isolview as a module or Y to build it into the
+	  kernel. If unsure, say N.

@@ -1,0 +1,20 @@
+.gradle/
+.kotlin/
+.idea/
+local.properties
+**/build/
+*.iml
+*.jks
+*.keystore
+
+# Local builds and signing material
+deliverables/
+*.apk
+*.aab
+*.p12
+*.pfx
+*.pem
+*.key
+*.dpapi
+keystore.properties
+signing.properties

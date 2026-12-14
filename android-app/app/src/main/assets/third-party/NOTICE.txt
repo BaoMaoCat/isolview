@@ -1,0 +1,26 @@
+IsolView — third-party attributions for the liquid-glass dock
+
+Backdrop 2.0.1 (AndroidLiquidGlass), by Kyant
+https://github.com/Kyant0/AndroidLiquidGlass
+
+Shapes 1.2.1, by Kyant (transitive dependency of Backdrop)
+https://github.com/Kyant0/Shapes
+
+These libraries are distributed under the Apache License, Version 2.0.
+See Apache-2.0.txt in this directory for the full license text.
+
+Adapted source files from the AndroidLiquidGlass catalog
+Copyright 2025 Kyant
+Licensed under the Apache License, Version 2.0.
+
+The following files were modified for IsolView integration. Paths are
+relative to app/src/main/java/com/isolview/manager/glass/ in the app source.
+
+  components/LiquidBottomTab.kt
+  components/LiquidBottomTabs.kt
+  utils/DampedDragAnimation.kt
+  utils/DragGestureInspector.kt
+  utils/InteractiveHighlight.kt
+
+The original copyright, license and modification notices are retained
+in the individual files.

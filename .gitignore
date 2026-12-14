@@ -1,0 +1,9 @@
+# Local raw benchmark run directories
+docs/benchmarks/*/run-*/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

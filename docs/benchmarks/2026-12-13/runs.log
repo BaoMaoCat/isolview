@@ -1,0 +1,32 @@
+2026-12-13T10:11:14.6431556+08:00 r1_0.csv view=0 CPU=4 own_marker=1 other_marker=0 36
+2026-12-13T10:11:15.2830693+08:00 r1_1.csv view=1 CPU=4 own_marker=1 other_marker=0 36
+  temperature: 212
+Thermal Status: 0
+2026-12-13T10:11:16.2422386+08:00 r2_1.csv view=1 CPU=4 own_marker=1 other_marker=0 36
+2026-12-13T10:11:16.9230765+08:00 r2_0.csv view=0 CPU=4 own_marker=1 other_marker=0 36
+  temperature: 212
+Thermal Status: 0
+2026-12-13T10:11:17.6507476+08:00 r3_0.csv view=0 CPU=4 own_marker=1 other_marker=0 36
+2026-12-13T10:11:18.1410896+08:00 r3_1.csv view=1 CPU=4 own_marker=1 other_marker=0 36
+  temperature: 212
+Thermal Status: 0
+2026-12-13T10:11:19.0036986+08:00 r4_1.csv view=1 CPU=4 own_marker=1 other_marker=0 36
+2026-12-13T10:11:19.7076867+08:00 r4_0.csv view=0 CPU=4 own_marker=1 other_marker=0 36
+  temperature: 212
+Thermal Status: 0
+2026-12-13T10:11:20.4090134+08:00 r5_0.csv view=0 CPU=4 own_marker=1 other_marker=0 36
+2026-12-13T10:11:20.9616672+08:00 r5_1.csv view=1 CPU=4 own_marker=1 other_marker=0 36
+  temperature: 212
+Thermal Status: 0
+2026-12-13T10:11:21.9054683+08:00 r6_1.csv view=1 CPU=4 own_marker=1 other_marker=0 36
+2026-12-13T10:11:22.6986182+08:00 r6_0.csv view=0 CPU=4 own_marker=1 other_marker=0 36
+  temperature: 212
+Thermal Status: 0
+2026-12-13T10:11:23.4848221+08:00 r7_0.csv view=0 CPU=4 own_marker=1 other_marker=0 36
+2026-12-13T10:11:23.9749147+08:00 r7_1.csv view=1 CPU=4 own_marker=1 other_marker=0 36
+  temperature: 212
+Thermal Status: 0
+2026-12-13T10:11:25.0590639+08:00 r8_1.csv view=1 CPU=4 own_marker=1 other_marker=0 36
+2026-12-13T10:11:25.9289048+08:00 r8_0.csv view=0 CPU=4 own_marker=1 other_marker=0 36
+  temperature: 212
+Thermal Status: 0

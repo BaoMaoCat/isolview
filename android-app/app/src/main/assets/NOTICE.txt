@@ -1,0 +1,10 @@
+IsolView Android
+Copyright (C) 2026 BaoMaoCat
+SPDX-License-Identifier: AGPL-3.0-only
+
+This program is free software under version 3 of the GNU Affero General
+Public License and comes without any warranty. See AGPL-3.0-only.txt.
+Source: https://github.com/BaoMaoCat/isolview/tree/main/android-app
+
+Third-party components retain their own licenses. See third-party/NOTICE.txt,
+third-party/Apache-2.0.txt and the notices packaged with the dependencies.

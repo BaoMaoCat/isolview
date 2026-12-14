@@ -1,0 +1,34 @@
+IsolView Android
+Copyright (C) 2026 BaoMaoCat
+
+IsolView's own Android source and tests are licensed under the GNU Affero
+General Public License, version 3 only (AGPL-3.0-only). See LICENSE.
+
+Kyant — AndroidLiquidGlass and Shapes (Apache-2.0)
+--------------------------------------------------
+Backdrop 2.0.1 and Shapes 1.2.1 (transitive dependency of Backdrop)
+https://github.com/Kyant0/AndroidLiquidGlass
+https://github.com/Kyant0/Shapes
+
+Copyright 2025 Kyant
+The following AndroidLiquidGlass catalog files were modified for IsolView
+integration. They retain their Apache-2.0 notices under
+app/src/main/java/com/isolview/manager/glass/:
+
+  components/LiquidBottomTab.kt
+  components/LiquidBottomTabs.kt
+  utils/DampedDragAnimation.kt
+  utils/DragGestureInspector.kt
+  utils/InteractiveHighlight.kt
+
+Gradle Wrapper
+--------------
+Copyright the original Gradle authors. The wrapper scripts and wrapper JAR
+are distributed under Apache-2.0. See the original notices in the scripts.
+https://github.com/gradle/gradle
+
+The Apache License, Version 2.0 is included at
+app/src/main/assets/third-party/Apache-2.0.txt.
+Kotlin, AndroidX and other dependencies retain their respective licenses.
+See app/build.gradle.kts for the dependencies and the notices supplied in
+the individual artifacts.

@@ -1,0 +1,10 @@
+gradle.beforeProject { p ->
+    p.pluginManager.withPlugin("com.android.application") {
+        p.extensions.getByName("androidComponents").finalizeDsl { dsl ->
+            def release = dsl.buildTypes.getByName("release")
+            release.debuggable = false
+            release.minifyEnabled = true
+            release.proguardFiles(dsl.getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+}
