@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ *
  * isolview xattr: SELinux 标签通道（任务书 §1.6 R2）。
  * security.selinux 读 node->obj->label（采集值）；配合 S16 注入的
  * fs_use_xattr behaviour，LSM 以此为 inode 上下文。值含尾 NUL

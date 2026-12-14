@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ *
  * isolview node tree: parse the captured node table (#ISOL_ENTRIES v2,
  * include/linux/isolation_table.h) and materialise the whitelist as an
  * in-memory rb-tree.  tree == whitelist (D-7): a path not in the tree
@@ -1561,6 +1564,7 @@ int isolview_serve_load(struct isolview_info *info, const char *path)
 	}
 	buf[size] = '\0';
 	fput(f);
+	f = NULL;
 
 	p = buf;
 	while (*p) {
@@ -1612,6 +1616,8 @@ int isolview_serve_load(struct isolview_info *info, const char *path)
 		p = nl ? nl + 1 : p + strlen(p);
 	}
 out:
+	if (f)
+		fput(f);
 	kvfree(buf);
 	if (ret)
 		isolview_serve_free(info);

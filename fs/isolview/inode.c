@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ *
  * isolview inode: lazy instantiation (kernfs_get_inode shape,
  * fs/kernfs/inode.c:250) and capture-value painting (D-3).
  *

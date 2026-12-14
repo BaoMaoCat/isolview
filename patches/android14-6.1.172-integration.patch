@@ -90,7 +90,7 @@ index bde28918ec5229b122ae86f55750f5299530a13b..43fb859aba84f7c742ea9451a56e24ce
  
  	init_dent_inode(dir, inode, fname, page);
 diff --git a/fs/namespace.c b/fs/namespace.c
-index 4d910be7cc9a3bc2e126e8a58fc88c0eda7e825f..d0a7306781e1667dbc406efd7a5bfb4a14acf6e3 100644
+index 4d910be7cc9a3bc2e126e8a58fc88c0eda7e825f..216b3cd59f477c59176d2fb71f28e249257ab07f 100644
 --- a/fs/namespace.c
 +++ b/fs/namespace.c
 @@ -12,8 +12,12 @@
@@ -210,7 +210,7 @@ index 4d910be7cc9a3bc2e126e8a58fc88c0eda7e825f..d0a7306781e1667dbc406efd7a5bfb4a
  	return p->show(m, &r->mnt);
  }
  
-@@ -4730,6 +4817,54 @@ static int mntns_install(struct nsset *nsset, struct ns_common *ns)
+@@ -4730,6 +4817,48 @@ static int mntns_install(struct nsset *nsset, struct ns_common *ns)
  	return 0;
  }
  
@@ -234,14 +234,8 @@ index 4d910be7cc9a3bc2e126e8a58fc88c0eda7e825f..d0a7306781e1667dbc406efd7a5bfb4a
 +	if (!new_ns || !new_ns->mnt_ns)
 +		return -EINVAL;
 +	mnt_ns = new_ns->mnt_ns;
-+
 +	if (is_anon_ns(mnt_ns))
 +		return -EINVAL;
-+
-+	/*
-+	 * fs must not be shared: re-rooting a shared fs_struct would
-+	 * redirect other tasks (e.g. zygote) as well.
-+	 */
 +	if (fs->users != 1)
 +		return -EINVAL;
 +

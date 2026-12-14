@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ *
  * kernel/isolation.c - application isolation trigger (in-tree hook point)
  *
  * Called from __sys_setresuid() after commit_creds(). Detects zygote
@@ -1335,6 +1338,7 @@ static int isolation_status_show(struct seq_file *m, void *v)
 		mutex_unlock(&isolation_views_lock);
 
 		seq_printf(m, "views %d\n", v_cnt);
+		seq_printf(m, "isolview_active %d\n", isolview_active_instances());
 		for (i = 0; i < v_cnt; i++) {
 			seq_printf(m, "V %u %d %d\n", snap[i].inum,
 				   snap[i].registered, snap[i].mnt_refs);

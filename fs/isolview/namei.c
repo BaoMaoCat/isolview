@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ *
  * isolview namei: lookup + readdir + write semantics (V2 五件套).
  *
  * lookup（§1.1 查找序）：delta 命中 → delta 真值；
@@ -208,10 +211,10 @@ static struct dentry *fwd_lookup(struct dentry *dentry, struct path *base,
 	 * 双线程同过 else 的 mntget 泄漏窗关闭。已绑时放掉本次查找
 	 * 的引用，旧绑定保留；未绑才接（real 的 dget 引用转移 + mntget）。 */
 	spin_lock(&node->obj->bind_lock);
-	if (node->obj->fwd_state == FWD_LIVE) {
+	if (node->obj->fwd_state == FWD_LIVE || node->obj->fwd.dentry) {
 		spin_unlock(&node->obj->bind_lock);
+		/* Only the dentry is owned. The mount is borrowed from base. */
 		dput(real.dentry);
-		mntput(real.mnt);
 	} else {
 		node->obj->fwd = real;
 		mntget(real.mnt);

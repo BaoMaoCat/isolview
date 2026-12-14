@@ -1,4 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ */
 #ifndef _FS_ISOLVIEW_H
 #define _FS_ISOLVIEW_H
 

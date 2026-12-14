@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ *
  * isolview superblock: fs_context mount, one instance per real mount
  * (D-12).  Instance identity (s_dev / s_id / statfs) comes from the M
  * row of its node table -- never synthesised (D-3).  show_options
@@ -246,6 +249,14 @@ static void isolview_info_release(struct isolview_info *info)
 	kfree(info);
 }
 
+/* Count from setup through teardown, independently of registry unlink. */
+static atomic_t active_instances = ATOMIC_INIT(0);
+
+int isolview_active_instances(void)
+{
+	return atomic_read(&active_instances);
+}
+
 static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	/* sget_fc() moves fc->s_fs_info to sb->s_fs_info and clears fc
@@ -268,6 +279,7 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 		isolview_opts_free(o);
 		return -ENOMEM;
 	}
+	atomic_inc(&active_instances);
 	atomic64_set(&info->new_ino, 0);
 	spin_lock_init(&info->tree_lock);
 	INIT_LIST_HEAD(&info->nodes);
@@ -442,6 +454,7 @@ out_err:
 	sb->s_fs_info = NULL;
 	isolview_opts_free(o);
 	isolview_info_release(info);
+	atomic_dec(&active_instances);
 	return ret;
 }
 static int isolview_get_tree(struct fs_context *fc)
@@ -502,6 +515,9 @@ static void isolview_kill_sb(struct super_block *sb)
 	if (info)
 		sb->s_dev = info->anon_dev;
 	kill_anon_super(sb);
+	/* Failed fills already dropped their count in out_err. */
+	if (info)
+		atomic_dec(&active_instances);
 }
 
 static struct file_system_type isolview_fs_type = {

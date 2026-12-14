@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ *
  * isolview delta (V2): per-container writable layer = REAL directory
  * tree (ovl-upper 形态, D-5).  copy-up writes a temp sibling then
  * vfs_rename into place (ovl_copy_up 形态, 任务书 §1.11).
@@ -8,7 +11,7 @@
  */
 #include <linux/fs.h>
 #include <linux/namei.h>
-#include <linux/init_task.h>	/* init_cred（本树挂此头） */
+#include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/slab.h>
 #include <linux/uio.h>
@@ -249,8 +252,10 @@ static int delta_child(struct isolview_info *info, const char *rel,
 }
 
 static int delta_mkdir_at(struct path *root, const char *root_abs,
-			  const char *abspath, bool plumbing)
+			  const char *abspath, bool plumbing,
+			  const struct cred *mounter_cred)
 {
+	const struct cred *old = NULL;
 	char *parent;
 	struct path pp;
 	struct dentry *nd;
@@ -278,23 +283,20 @@ static int delta_mkdir_at(struct path *root, const char *root_abs,
 		return ret;
 	}
 	inode_lock(pp.dentry->d_inode);
+	/* plumbing=共享管线段（auto 祖先）：统一使用挂载者凭证 mounter_cred
+	 * （info->cred，与 ovl creator_cred 同构：uid=0 且持挂载域 SELinux
+	 * 上下文，避免切 init_cred 触发 u:r:kernel:s0 对 mt_delta_file 的拒判）。
+	 * root 属主 + 01777 sticky——成员不可改权（防首写者 chmod 锁死兄弟 app）、
+	 * sticky 防互删；leaf=mkdir 目标自身不动（创建者+0755，显式私有目录语义）。
+	 * umask 会啃位（app 0077：01777→01700）故 mkdir 后强制回属性；
+	 * EEXIST=存量不回改（装配垫板管存量）。 */
+	if (plumbing && mounter_cred)
+		old = override_creds(mounter_cred);
 	nd = lookup_one_len(slash + 1, pp.dentry, strlen(slash + 1));
 	kfree(parent);	/* d_alloc 已拷名，lookup 后方可释放 */
 	if (IS_ERR(nd)) {
 		ret = PTR_ERR(nd);
 	} else {
-		/* plumbing=共享管线段（auto 祖先）：root 属主 + 01777
-		 * sticky——成员不可改权（防首写者 chmod 锁死兄弟 app）、
-		 * sticky 防互删；与真 /data/data 的 system 属主同构。
-		 * leaf=mkdir 目标自身不动（创建者+0755，显式私有目录
-		 * 语义）。umask 会啃位（app 0077：01777→01700）故 mkdir
-		 * 后强制回属性；EEXIST=存量不回改（装配垫板管存量）。
-		 * 属性强制失败只降级不致命。身份 uid 口径同 copy-up：
-		 * getattr 层画，此处置 root 只锁 backing DAC。 */
-		const struct cred *old = NULL;
-
-		if (plumbing)
-			old = override_creds(&init_cred);
 		ret = vfs_mkdir(&init_user_ns, pp.dentry->d_inode, nd,
 				plumbing ? 01777 : 0755);
 		if (ret == -EEXIST) {
@@ -312,10 +314,10 @@ static int delta_mkdir_at(struct path *root, const char *root_abs,
 				pr_warn("isolview: delta plumbing attr force fail\n");
 			inode_unlock(nd->d_inode);
 		}
-		if (old)
-			revert_creds(old);
 		dput(nd);
 	}
+	if (old)
+		revert_creds(old);
 	inode_unlock(pp.dentry->d_inode);
 	path_put(&pp);
 	return ret;
@@ -376,7 +378,7 @@ static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node,
 		} else if (ret == -ENOENT) {
 			ret = delta_mkdir_at(&info->delta_root,
 				     info->delta_root_str, acc,
-					     !self || cut);
+					     !self || cut, info->cred);
 			if (ret)
 				break;
 		} else {
@@ -1085,7 +1087,7 @@ static int delta_scan_dir(struct isolview_info *info, struct iso_node *dirn,
 	if (!w)
 		return -ENOMEM;
 	w->dirn = dirn;
-	w->real_dir = real_dir;
+	w->real_dir = dget(real_dir); /* queue owns a separate ref */
 	list_add_tail(&w->link, &work);
 
 	while (!list_empty(&work)) {
@@ -1109,7 +1111,7 @@ static int delta_scan_dir(struct isolview_info *info, struct iso_node *dirn,
  * 每段 parent ≥ 锚，逃逸守卫全程有效；不重建锚前缀链（前缀链是
  * 锚存在的必要条件，重走反而把守卫锚定问题踩成空串怪相）。 */
 static int delta_mkdir_p_rel(struct path *anchor, const char *anchor_abs,
-			     const char *rel)
+			     const char *rel, const struct cred *mounter_cred)
 {
 	char *acc, *cur;
 	int ret = 0;
@@ -1125,7 +1127,8 @@ static int delta_mkdir_p_rel(struct path *anchor, const char *anchor_abs,
 
 		if (cut)
 			*cut = '\0';
-		ret = delta_mkdir_at(anchor, anchor_abs, acc, true);
+		ret = delta_mkdir_at(anchor, anchor_abs, acc, true,
+				     mounter_cred);
 		if (ret || !cut)
 			break;
 		*cut = '/';
@@ -1154,7 +1157,7 @@ int delta_scan_root(struct isolview_info *info)
 			return ret;
 		ret = delta_mkdir_p_rel(&anchor, info->delta_abs,
 					info->delta_root_str +
-					strlen(info->delta_abs));
+					strlen(info->delta_abs), info->cred);
 		path_put(&anchor);
 		if (ret)
 			return ret;

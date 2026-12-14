@@ -1,4 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * IsolView: Android kernel-level filesystem view isolation
+ * Copyright (C) 2026 BaoMaoCat
+ */
 #ifndef _LINUX_ISOLATION_H
 #define _LINUX_ISOLATION_H
 
@@ -30,6 +34,7 @@ struct isolview_inst_info {
 	const char *servelist;
 };
 
+int isolview_active_instances(void);
 int isolview_iter_instances(struct mnt_namespace *ns,
 			    int (*fn)(const struct isolview_inst_info *inst,
 				      void *ctx),
