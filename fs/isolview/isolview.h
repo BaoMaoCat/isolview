@@ -127,7 +127,8 @@ struct iso_object {
 	char			*target;/* symlink target or NULL */
 	char			*label;		/* 伺服 SELinux 上下文（§1.6 R2） */
 	u8			label_src;	/* ISO_LABEL_* 权威源 */
-	struct inode		*inode;	/* lazy, NULL until materialised */
+	struct inode		*inode;	/* current generation, under bind_lock */
+	u32			inode_count; /* all generations, under tree_lock */
 	struct path		fwd;		/* FORWARD：真 fs 对象（dentry+mnt） */
 	u8			fwd_state;	/* FWD_* */
 	u8			casefold;	/* 0=unknown 1=no 2=yes（live IS_CASEFOLDED） */
@@ -422,8 +423,8 @@ int delta_symlink(struct isolview_info *info, struct iso_node *node,
 int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
 		  umode_t mode);
 int delta_rename(struct isolview_info *info, struct iso_node *bind,
-		 const char *src_rel, struct iso_node *dst_parent,
-		 const char *new_name, unsigned int flags);
+		 char *src_rel, struct iso_node *dst_parent,
+		 const char *dst_rel, unsigned int flags);
 int delta_materialize(struct isolview_info *info, struct iso_node *node);
 /* 标死留活件（#20 B 形态）：只记 NODE_GONE（名死），**保留 delta_d 绑定**
  * 伺服僵尸 fd（fstat/ftruncate/xattr 经绑定走真件）。灭失点在

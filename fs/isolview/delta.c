@@ -323,6 +323,25 @@ static int delta_mkdir_at(struct path *root, const char *root_abs,
 	return ret;
 }
 
+/* A single rooted walk checks all existing parent components. Reject
+ * symlinks and mount crossings here; the normal walk handles exceptions.
+ */
+static bool delta_existing_dir(struct isolview_info *info, const char *rel,
+			       struct path *dir)
+{
+	struct path *root = &info->delta_root;
+
+	if (!*rel || strlen(info->delta_root_str) + 1 + strlen(rel) >= DELTA_PATH_MAX)
+		return false;
+	if (vfs_path_lookup(root->dentry, root->mnt, rel,
+			    LOOKUP_DIRECTORY | LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV, dir))
+		return false;
+	if (d_can_lookup(dir->dentry) && delta_contained(root->dentry, dir->dentry))
+		return true;
+	path_put(dir);
+	return false;
+}
+
 /*
  * @self=false: 祖先链目录就位（文件 copy-up 用）
  * @self=true:  含 @node 自身（mkdir 用）
@@ -335,21 +354,28 @@ static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node,
 	if (!info->delta_abs)
 		return -ENODEV;
 	work = iso_node_rel_dup(node);
-	acc = kmalloc(DELTA_PATH_MAX, GFP_KERNEL);
-	if (!work || !acc) {
-		kfree(work);
-		kfree(acc);
+	if (!work)
 		return -ENOMEM;
-	}
 	if (!self) {
+		struct path parent;
 		char *cut = strrchr(work, '/');
 
 		if (!cut) {
 			kfree(work);
-			kfree(acc);
 			return 0;
 		}
 		*cut = '\0';
+
+		if (delta_existing_dir(info, work, &parent)) {
+			path_put(&parent);
+			kfree(work);
+			return 0;
+		}
+	}
+	acc = kmalloc(DELTA_PATH_MAX, GFP_KERNEL);
+	if (!acc) {
+		kfree(work);
+		return -ENOMEM;
 	}
 	n = snprintf(acc, DELTA_PATH_MAX, "%s", info->delta_root_str);
 	if (n < 0 || n >= DELTA_PATH_MAX) {
@@ -647,18 +673,39 @@ out_mnt:
 	return ret;
 }
 
+/* src_rel is a private, writable snapshot. Only share a parent when
+ * both paths have exactly the same prefix, including during rollback.
+ */
+static bool delta_rename_parent(struct isolview_info *info, char *src_rel,
+				const char *dst_rel, struct path *parent)
+{
+	char *slash = strrchr(src_rel, '/');
+	const char *dst = strrchr(dst_rel, '/');
+	size_t limit = DELTA_PATH_MAX - 1;
+	bool found;
+
+	if (!slash || !dst || slash - src_rel != dst - dst_rel ||
+	    memcmp(src_rel, dst_rel, slash - src_rel))
+		return false;
+	if (strlen(info->delta_root_str) + max(strlen(src_rel), strlen(dst_rel)) >= limit)
+		return false;
+	*slash = '\0';
+	found = delta_existing_dir(info, src_rel, parent);
+	*slash = '/';
+	return found;
+}
+
 /* rename inside delta；base 源先 copy-up。
  * F5 单 node 语义：delta 件搬到 (dst_parent, new_name)，绑定回 bind
  * （调用方随后 rekey，同 node 承接名字——同 ino 延续）。src_rel 显式
  * 传入（正向=源 node 现 rel；补偿回滚=已搬去的目标 rel）。 */
 static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
-			     const char *src_rel, struct iso_node *dst_parent,
-			     const char *new_name, unsigned int flags)
+			     char *src_rel, struct iso_node *dst_parent,
+			     const char *dst_rel, unsigned int flags)
 {
 	struct path op, np;
 	struct dentry *od, *nd;
-	struct renamedata rd;
-	char *trel;
+	struct renamedata rd = {};
 	int ret;
 
 	if (!info->delta_abs)
@@ -675,6 +722,31 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 		if (ret)
 			return ret;
 	}
+	if (!flags && delta_rename_parent(info, src_rel, dst_rel, &op)) {
+		const char *from = strrchr(src_rel, '/') + 1;
+		const char *to = strrchr(dst_rel, '/') + 1;
+
+		lock_rename(op.dentry, op.dentry);
+		od = lookup_one_len(from, op.dentry, strlen(from));
+		if (IS_ERR(od)) {
+			ret = PTR_ERR(od);
+			od = NULL;
+			goto unlock_parent;
+		}
+		if (d_is_negative(od)) {
+			ret = -ENOENT;
+			goto unlock_parent;
+		}
+		nd = lookup_one_len(to, op.dentry, strlen(to));
+		if (IS_ERR(nd)) {
+			ret = PTR_ERR(nd);
+			goto unlock_parent;
+		}
+		np = op;
+		path_get(&np);
+		goto rename_locked;
+	}
+
 	ret = delta_mkdir_p(info, dst_parent, true);
 	if (ret)
 		return ret;
@@ -690,14 +762,7 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 		path_put(&op);
 		return -ENOENT;
 	}
-	trel = iso_rel_join(dst_parent, new_name);
-	if (!trel) {
-		dput(od);
-		path_put(&op);
-		return -ENOMEM;
-	}
-	ret = delta_child(info, trel, &np, &nd);
-	kfree(trel);
+	ret = delta_child(info, dst_rel, &np, &nd);
 	if (ret) {
 		dput(od);
 		path_put(&op);
@@ -705,6 +770,7 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 	}
 
 	lock_rename(np.dentry, op.dentry);
+rename_locked:
 	rd.old_mnt_userns = &init_user_ns;
 	rd.old_dir = op.dentry->d_inode;
 	rd.old_dentry = od;
@@ -724,6 +790,12 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 	dput(nd);
 	dput(od);
 	path_put(&np);
+	path_put(&op);
+	return ret;
+
+unlock_parent:
+	unlock_rename(op.dentry, op.dentry);
+	dput(od);
 	path_put(&op);
 	return ret;
 }
@@ -803,6 +875,7 @@ static void __delta_bind(struct isolview_info *info, struct iso_node *node,
 			 struct dentry *d, bool revive)
 {
 	struct iso_object *obj = node->obj;
+	struct inode *inode;
 	struct dentry *old;
 
 	/* 调用方契约：d 必正且从 delta_root 可达（与解析收口同谓词同
@@ -843,21 +916,23 @@ static void __delta_bind(struct isolview_info *info, struct iso_node *node,
 		obj->state = NODE_BASE_DELTA;
 	else if (obj->state != NODE_BASE_DELTA)
 		obj->state = NODE_DELTA;
+	inode = obj->inode ? igrab(obj->inode) : NULL;
 	spin_unlock(&obj->bind_lock);
 	if (old)
 		dput(old);
 	/* copy-up 场景：inode 已存在，冲旧页再切映射（方案 B）。
 	 * 锁外做——filemap_invalidate_lock 可睡；write-once 保证映射
 	 * 源 dentry 不被提前释放（换绑被拒）。 */
-	if (obj->inode) {
-		struct address_space *old = obj->inode->i_mapping;
+	if (inode) {
+		struct address_space *mapping = inode->i_mapping;
 
-		if (old != d->d_inode->i_mapping) {
-			filemap_invalidate_lock(old);
-			invalidate_inode_pages2(old);
-			obj->inode->i_mapping = d->d_inode->i_mapping;
-			filemap_invalidate_unlock(old);
+		if (mapping != d->d_inode->i_mapping) {
+			filemap_invalidate_lock(mapping);
+			invalidate_inode_pages2(mapping);
+			inode->i_mapping = d->d_inode->i_mapping;
+			filemap_invalidate_unlock(mapping);
 		}
+		iput(inode);
 	}
 }
 
@@ -865,10 +940,22 @@ void node_kill(struct iso_node *node)
 {
 	/* 僵尸标记（#20）：名死绑定活。多一名时体不死——统一决策见
 	 * iso_name_dead（此口仅剩末名 GONE，nlinks 守卫防误伤余名）。 */
-	spin_lock(&node->obj->bind_lock);
-	if (node->obj->nlinks <= 1)
-		node->obj->state = NODE_GONE;
-	spin_unlock(&node->obj->bind_lock);
+	struct iso_object *obj = node->obj;
+	struct inode *inode = NULL;
+
+	spin_lock(&obj->bind_lock);
+	if (obj->nlinks <= 1) {
+		obj->state = NODE_GONE;
+		if (obj->inode)
+			inode = igrab(obj->inode);
+	}
+	spin_unlock(&obj->bind_lock);
+
+	/* Let VFS evict on the final put, including delayed fd/mmap users. */
+	if (inode) {
+		d_mark_dontcache(inode);
+		iput(inode);
+	}
 }
 
 void delta_refresh(struct isolview_info *info, struct iso_node *node)
@@ -1321,11 +1408,11 @@ int delta_materialize(struct isolview_info *info, struct iso_node *node)
 }
 
 int delta_rename(struct isolview_info *info, struct iso_node *bind,
-		 const char *src_rel, struct iso_node *dst_parent,
-		 const char *new_name, unsigned int flags)
+		 char *src_rel, struct iso_node *dst_parent,
+		 const char *dst_rel, unsigned int flags)
 {
 	const struct cred *old = override_creds(info->cred);
-	int ret = delta_rename_impl(info, bind, src_rel, dst_parent, new_name, flags);
+	int ret = delta_rename_impl(info, bind, src_rel, dst_parent, dst_rel, flags);
 
 	revert_creds(old);
 	return ret;

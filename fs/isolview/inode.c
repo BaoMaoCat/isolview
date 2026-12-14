@@ -16,6 +16,7 @@
  */
 #include <linux/fs.h>
 #include <linux/fileattr.h>
+#include <linux/hash.h>
 #include <linux/kdev_t.h>
 #include <linux/namei.h>
 #include <linux/sched.h>
@@ -89,8 +90,10 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 		}
 	}
 
-	generic_fillattr(mnt_userns,
-			 node->obj->inode ? node->obj->inode : inode, stat);
+	/* A canonical inode reached through an alias may be evicted. */
+	spin_lock(&node->obj->bind_lock);
+	generic_fillattr(mnt_userns, node->obj->inode ?: inode, stat);
+	spin_unlock(&node->obj->bind_lock);
 	/* D-3 冻结语义：四时戳恒取采集值。touch_atime 会把 current_time()
 	 * 烙进 inode 活字段（§1.8 点名的伪造源），node 是唯一非合成来源。
 	 * V2 的 delta 是真文件树，活文件另行定义活时间戳；冻结只限 base。 */
@@ -168,10 +171,12 @@ static int isolview_setattr(struct user_namespace *mnt_userns,
  * 合成 ino 件身份随 0009 分层同步——getattr 走 generic_fillattr 读 inode）。 */
 void isolview_inode_sync(struct iso_node *node)
 {
-	struct inode *inode = node->obj->inode;
+	struct inode *inode;
 
+	spin_lock(&node->obj->bind_lock);
+	inode = node->obj->inode;
 	if (!inode)
-		return;
+		goto out;
 	inode->i_size = node->obj->size;
 	inode->i_blocks = node->obj->blocks;
 	inode->i_mode = node->obj->mode;
@@ -182,6 +187,8 @@ void isolview_inode_sync(struct iso_node *node)
 		i_uid_write(inode, node->obj->uid);
 		i_gid_write(inode, node->obj->gid);
 	}
+out:
+	spin_unlock(&node->obj->bind_lock);
 }
 
 /* FWD_LIVE 的权限判定委托真 inode：真机 /proc/<pid> 走 proc_pid_permission
@@ -585,7 +592,7 @@ const struct dentry_operations isolview_dentry_ops = {
 };
 
 /*
- * iget key is the identity object (M3), never the captured ino: st_ino is
+ * iget matches object and generation, never ino alone: st_ino is
  * unique only within one real filesystem and a view spans many (/proc /sys
  * /dev /apex /data_mirror ... all carry ino=1; 11492 colliding ino groups
  * in root.mnt).  iget_locked() matches on i_ino (fs/inode.c:find_inode_fast),
@@ -601,23 +608,24 @@ const struct dentry_operations isolview_dentry_ops = {
  * (put_super frees the tree after shrink/evict, see isolview_put_super),
  * so pointer identity is stable.
  */
+struct isolview_iget_key {
+	struct iso_object *obj;
+	unsigned long ino;
+};
+
 static int isolview_iget_test(struct inode *inode, void *data)
 {
-	struct iso_node *node = data;
+	const struct isolview_iget_key *key = data;
 
-	/* 000B：ino 代际比对——复生发新号，陈代 inode（僵尸 fd 持）拒配，
-	 * iget5 自然发新件（真机同构：重建同名=新 inode）。与 D4 face
-	 * 变体的元组 test 同构。 */
-	return inode->i_private == node->obj &&
-	       inode->i_ino == node->obj->ino;
+	return inode->i_private == key->obj && inode->i_ino == key->ino;
 }
 
 static int isolview_iget_set(struct inode *inode, void *data)
 {
-	struct iso_node *node = ((struct iso_node *)data)->obj->home;
+	const struct isolview_iget_key *key = data;
 
-	inode->i_ino = node->obj->ino;
-	inode->i_private = node->obj;
+	inode->i_ino = key->ino;
+	inode->i_private = key->obj;
 	return 0;
 }
 
@@ -626,15 +634,38 @@ static int isolview_iget_set(struct inode *inode, void *data)
  * 都可能踩到陈尸）。 */
 void isolview_evict_inode(struct inode *inode)
 {
-	struct iso_node *node = iso_inode_node(inode);
+	struct iso_object *obj = iso_inode_obj(inode);
+	struct dentry *dead = NULL;
+	struct isolview_info *info;
 
-	if (node && node->obj->inode == inode)
-		node->obj->inode = NULL;
+	if (obj) {
+		spin_lock(&obj->bind_lock);
+		/* An old fd must never detach a newly created generation. */
+		if (obj->inode == inode) {
+			obj->inode = NULL;
+			if (obj->state == NODE_GONE) {
+				dead = obj->delta_d;
+				obj->delta_d = NULL;
+			}
+		}
+		spin_unlock(&obj->bind_lock);
+	}
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
-	/* D4：face 变体生命周期=inode——evict 即释放（pid 翻转不积累） */
-	if (node && node->obj->face_inst)
-		iso_face_node_free(node);
+	if (dead)
+		dput(dead);
+	if (!obj)
+		return;
+	if (obj->face_inst) {
+		iso_face_node_free(obj->home);
+		return;
+	}
+
+	/* iso_name_dead() may free obj as soon as we release tree_lock. */
+	info = obj->info;
+	spin_lock(&info->tree_lock);
+	obj->inode_count--;
+	spin_unlock(&info->tree_lock);
 }
 
 /* maps(/proc/self/maps) 读 i_sb->s_dev（sb 级），看不见 getattr 涂装。
@@ -663,7 +694,17 @@ static void isolview_inode_fill(struct inode *inode, struct iso_node *node)
 	inode->i_ctime = node->obj->ctime;
 	if (S_ISCHR(node->obj->mode) || S_ISBLK(node->obj->mode))
 		inode->i_rdev = MKDEV(node->obj->rdev_major, node->obj->rdev_minor);
-	node->obj->inode = inode;
+	if (!node->obj->face_inst) {
+		struct isolview_info *info = node->obj->info;
+
+		spin_lock(&info->tree_lock);
+		node->obj->inode_count++;
+		spin_unlock(&info->tree_lock);
+	}
+	spin_lock(&node->obj->bind_lock);
+	if (node->obj->ino == inode->i_ino)
+		node->obj->inode = inode;
+	spin_unlock(&node->obj->bind_lock);
 
 	if (S_ISDIR(node->obj->mode)) {
 		inode->i_op = &isolview_dir_inode_ops;
@@ -701,16 +742,26 @@ static void isolview_inode_fill(struct inode *inode, struct iso_node *node)
 
 struct inode *isolview_iget(struct super_block *sb, struct iso_node *node)
 {
+	struct isolview_iget_key key = { .obj = node->obj };
 	struct inode *inode;
+	unsigned long hashval;
 
-	if (!node->obj->ino) {
+	spin_lock(&key.obj->bind_lock);
+	if (!key.obj->ino) {
 		struct isolview_info *info = sb->s_fs_info;
 
-		node->obj->ino = ISO_INO_SYNTH_BASE +
-			    atomic64_inc_return(&info->new_ino);
+		key.obj->ino = ISO_INO_SYNTH_BASE +
+			       atomic64_inc_return(&info->new_ino);
 	}
-	inode = iget5_locked(sb, (unsigned long)node->obj, isolview_iget_test,
-			     isolview_iget_set, node);
+	/* Recreating a name reuses the object but assigns a new ino.
+	 * Spread old generations across buckets, using the same snapshot
+	 * for the hash, comparison and insertion.
+	 */
+	key.ino = key.obj->ino;
+	spin_unlock(&key.obj->bind_lock);
+	hashval = (unsigned long)key.obj ^ hash_64(key.ino, 32);
+	inode = iget5_locked(sb, hashval, isolview_iget_test,
+			     isolview_iget_set, &key);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
 	if (!(inode->i_state & I_NEW))

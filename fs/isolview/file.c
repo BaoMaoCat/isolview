@@ -206,8 +206,8 @@ int isolview_quota_target(const struct path *path, struct path *target)
 	if (!info->real_root.dentry)
 		return -ENOENT;
 	rel = iso_node_rel_dup(node);
-	if (IS_ERR(rel))
-		return PTR_ERR(rel);
+	if (!rel)
+		return -ENOMEM;
 	if (!rel[0]) {
 		*target = info->real_root;
 		path_get(target);

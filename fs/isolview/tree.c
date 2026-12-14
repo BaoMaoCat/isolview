@@ -229,11 +229,6 @@ struct iso_node *iso_node_find(struct iso_node *dir, const char *name)
 
 	/* 懒探测 casefold（可睡眠，锁外） */
 	iso_dir_probe_casefold(info, dir);
-#ifdef CONFIG_UNICODE
-	/* 预载 unicode_map（可睡眠，锁外） */
-	if (dir->obj->casefold == 2)
-		isolview_get_utf8();
-#endif
 	/* M2：children 随身份体共享，别名目录直查即中，委托消亡。
 	 * M5fix-1：rb 遍历与 insert/drop 的 rb 变异同锁（共享 dir 锁下
 	 * 并发 lookup 可同树读写，dir 锁消不掉）。 */
@@ -243,29 +238,63 @@ struct iso_node *iso_node_find(struct iso_node *dir, const char *name)
 	return node;
 }
 
-/* M4：(parent, name) 的路径串 = parent_rel ⊕ ["/"] name（根父无斜杠）。
- * rel 按需构造（显式 rel 债与 rename 级联消亡）。调用方 kfree；失败 NULL。
- * 唯一公式在此——rel_dup 经此单点展开，计数/填充双式对账结构消亡。 */
-char *iso_rel_join(struct iso_node *parent, const char *name)
+/*
+ * Snapshot a relative path under tree_lock so rekey cannot change a
+ * component while it is copied. Build backwards, allocating outside the
+ * lock once for common paths. A supplied leaf is relative to node.
+ */
+static char *iso_rel_snapshot(struct iso_node *node, const char *leaf)
 {
-	char *prel, *out;
+	struct isolview_info *info = node->obj->info;
+	size_t capacity = 128;
 
-	if (!parent->parent)
-		return kstrdup(name, GFP_KERNEL);
-	prel = iso_node_rel_dup(parent);
-	if (!prel)
-		return NULL;
-	out = kasprintf(GFP_KERNEL, "%s/%s", prel, name);
-	kfree(prel);
-	return out;
+	for (;;) {
+		struct iso_node *it = node;
+		const char *part = leaf;
+		char *buf, *p;
+
+		buf = kmalloc(capacity, GFP_KERNEL);
+		if (!buf)
+			return NULL;
+		p = buf + capacity - 1;
+		*p = '\0';
+		spin_lock(&info->tree_lock);
+		while (part || it->parent) {
+			size_t len;
+
+			if (!part) {
+				part = it->name;
+				it = it->parent;
+			}
+			len = strlen(part);
+			if (len + !!it->parent > p - buf)
+				break;
+			p -= len;
+			memcpy(p, part, len);
+			if (it->parent)
+				*--p = '/';
+			part = NULL;
+		}
+		spin_unlock(&info->tree_lock);
+		if (!part) {
+			memmove(buf, p, buf + capacity - p);
+			return buf;
+		}
+		kfree(buf);
+		if (capacity > KMALLOC_MAX_SIZE / 2)
+			return NULL;
+		capacity *= 2;
+	}
 }
 
-/* scope-relative path of @node，根返回 ""。 */
+char *iso_rel_join(struct iso_node *parent, const char *name)
+{
+	return iso_rel_snapshot(parent, name);
+}
+
 char *iso_node_rel_dup(struct iso_node *node)
 {
-	if (!node->parent)
-		return kstrdup("", GFP_KERNEL);
-	return iso_rel_join(node->parent, node->name);
+	return iso_rel_snapshot(node, NULL);
 }
 
 /* 身份体摘链：持 tree_lock（链变异锁内，M5fix-1）。 */
@@ -411,7 +440,7 @@ int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 }
 
 /* F5 rename 覆盖目标 / 半成品回滚：摘树让位。早释条件 = nlinks==1（无别名）
- * 且 inode 未物化且无子树；否则标死留活（unlinked-but-open / 非空防御 /
+ * 且所有代际 inode 均已回收且无子树；否则标死留活（unlinked-but-open / 非空防御 /
  * 别名存活——home 不早释，A2 共享体搁浅 UAF 候选关闭）。标死件挂 node
  * 平铺链，umount 平铺收必达（旧树遍历收不到 rb_erase 后的僵尸边，
  * 「umount 收尸」自此与实现相符）。 */
@@ -449,12 +478,12 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 		return;
 	}
 	/* 末名 */
-	if (!obj->inode && RB_EMPTY_ROOT(&obj->children)) {
+	if (!obj->inode_count && RB_EMPTY_ROOT(&obj->children)) {
 		rb_erase(&node->rb, &node->parent->obj->children);
 		iso_node_free(node);
 		iso_obj_unchain(obj);
 		free_obj = true;
-	} else if (obj->delta_d) {
+	} else if (READ_ONCE(obj->delta_d) || READ_ONCE(obj->state) == NODE_GONE) {
 		/* 僵尸（#20）：名死绑定活，delta_d 留给 fd 伺服。
 		 * GONE 写走 node_kill（bind_lock 口径），不在此裸写 state。 */
 		if (!keep_in_tree) {

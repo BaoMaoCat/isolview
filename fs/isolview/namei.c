@@ -811,18 +811,15 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 	}
 
 	new_rel = iso_rel_join(np, tgt_name);
-	if (!new_rel)
-		return -ENOMEM;
-	/* src_rel 须 rekey 前取旧路径（M4 惰性 rel 按需构造） */
 	old_rel = iso_node_rel_dup(src);
-	if (!old_rel) {
-		kfree(new_rel);
-		return -ENOMEM;
+	if (!new_rel || !old_rel) {
+		ret = -ENOMEM;
+		goto out_rel;
 	}
 
 	/* F5 单 node 语义：delta 搬家先做（树不动，失败干净返回），
 	 * 绑定回 src；名字由 rekey 承接——同 ino 延续，与 d_move 对齐 */
-	ret = delta_rename(info, src, old_rel, np, tgt_name, flags);
+	ret = delta_rename(info, src, old_rel, np, new_rel, flags);
 	if (ret)
 		goto out_rel;
 
@@ -879,7 +876,7 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 	ret = iso_node_rekey(src, np, tgt_name);
 	if (ret) {
 		/* rekey 失败（ENOMEM）：delta 已搬，补偿搬回旧名 */
-		if (delta_rename(info, src, new_rel, op, old_name, 0))
+		if (delta_rename(info, src, new_rel, op, old_rel, 0))
 			pr_warn("isolview: rekey failed: %d, delta moved\n",
 				ret);
 		goto out_rel;
