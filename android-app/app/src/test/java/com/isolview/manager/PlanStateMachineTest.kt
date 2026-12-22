@@ -15,7 +15,7 @@ class PlanStateMachineTest {
     )
 
     private val matchedStatusV2SixCol = """
-        #ISOL_STATUS v2
+        #ISOL_STATUS v3
         cfg_bytes 8081
         cfg_targets 3
         cfg_baseline 158
@@ -24,10 +24,10 @@ class PlanStateMachineTest {
         uts_version${' '}
         views 1
         V 4026536894 1 4
-        I 0:718 /storage	/mnt/base	/data/isolation/delta/mt_default	/data/local/tmp/cap/storage.mnt.fixed	/storage${'\t'}
-        I 0:717 /proc	/mnt/base	/data/isolation/delta/mt_default	/data/local/tmp/cap/proc.mnt.slim.fixed	/mnt/.rp	/data/local/tmp/cap/serve_list.txt
-        I 0:716 /data	/mnt/base	/data/isolation/delta/mt_default	/data/local/tmp/cap/data.mnt.fixed	/data${'\t'}
-        I 0:715 /	/mnt/base	/data/isolation/delta/mt_default	/data/local/tmp/cap/root.mnt.fixed	/mnt/.live	/data/local/tmp/cap/serve_list.txt
+        I 0:718 /storage	/mnt/base	/data/isolation/delta/mt_default	/data/local/tmp/cap/storage.mnt.fixed	/storage${'\t'}${'\t'}${'\t'}${'\t'}
+        I 0:717 /proc	/mnt/base	/data/isolation/delta/mt_default	/data/local/tmp/cap/proc.mnt.slim.fixed	/mnt/.rp	/data/local/tmp/cap/serve_list.txt${'\t'}${'\t'}${'\t'}
+        I 0:716 /data	/mnt/base	/data/isolation/delta/mt_default	/data/local/tmp/cap/data.mnt.fixed	/data${'\t'}${'\t'}${'\t'}${'\t'}
+        I 0:715 /	/mnt/base	/data/isolation/delta/mt_default	/data/local/tmp/cap/root.mnt.fixed	/mnt/.live	/data/local/tmp/cap/serve_list.txt${'\t'}${'\t'}${'\t'}
         bind 3
         C 10046 4026536894 1 4
         C 10346 4026536894 1 4
@@ -72,7 +72,7 @@ class PlanStateMachineTest {
     @Test
     fun reportsUnmountedWhenViewsIsZeroEvenAfterReboot() {
         val statusText = """
-            #ISOL_STATUS v2
+            #ISOL_STATUS v3
             cfg_bytes 0
             cfg_targets 0
             cfg_baseline 0

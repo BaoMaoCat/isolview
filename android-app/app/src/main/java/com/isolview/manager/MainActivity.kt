@@ -134,7 +134,8 @@ private enum class Tab(val label: String, val icon: Glyph) {
 
 private enum class Glyph { Home, Cube, Grid, Pulse, Arrow, Add }
 
-private data class EditorSession(val plan: AssemblyPlan, val isNew: Boolean)
+private data class EditorSession(val plan: AssemblyPlan, val isNew: Boolean, val duplicate: Boolean = false)
+private data class InitialPlans(val store: AssemblyPlanStore, val plans: List<AssemblyPlan>, val selected: String?)
 
 // A readback or an app toggle must never restart a navigation transition.
 private data class Page(val detailId: String?, val editor: EditorSession?) {
@@ -146,7 +147,7 @@ private data class Page(val detailId: String?, val editor: EditorSession?) {
 }
 
 // Exiting content can still be visible behind the incoming page during a crossfade.
-private fun Modifier.activePage(active: Boolean): Modifier = if (active) this else
+internal fun Modifier.activePage(active: Boolean): Modifier = if (active) this else
     clearAndSetSemantics {}.pointerInput(Unit) {
         awaitPointerEventScope {
             while (true) {
@@ -160,13 +161,25 @@ private fun IsolView(lifecycle: Lifecycle) {
     MaterialTheme(colorScheme = LayoutColors) {
         val context = LocalContext.current
         val packageManager = context.packageManager
-        val planStore = remember(context) { AssemblyPlanStore(context) }
-
-        var plans by remember { mutableStateOf(planStore.loadAll()) }
+        val loaded by produceState<Result<InitialPlans>?>(null, context) {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    val store = AssemblyPlanStore(context)
+                    InitialPlans(store, store.loadAll(), store.getSelectedId())
+                }
+            }
+        }
+        val initial = loaded?.getOrNull()
+        if (initial == null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(loaded?.exceptionOrNull()?.message ?: "正在读取视图…")
+            }
+            return@MaterialTheme
+        }
+        val planStore = initial.store
+        var plans by remember { mutableStateOf(initial.plans) }
         var selectedPlanId by rememberSaveable {
-            val savedId = planStore.getSelectedId()
-            val initial = plans.firstOrNull { it.id == savedId } ?: plans.first()
-            mutableStateOf(initial.id)
+            mutableStateOf(plans.firstOrNull { it.id == initial.selected }?.id ?: plans.first().id)
         }
         val selectedPlan = remember(plans, selectedPlanId) {
             plans.firstOrNull { it.id == selectedPlanId } ?: plans.first()
@@ -224,10 +237,13 @@ private fun IsolView(lifecycle: Lifecycle) {
             }
         }
 
-        fun persistPlanLocally(plan: AssemblyPlan, bannerMessage: String) {
-            val saved = planStore.save(plan)
-            planStore.setSelectedId(saved.id)
-            plans = planStore.loadAll()
+        suspend fun persistPlanLocally(plan: AssemblyPlan, bannerMessage: String) {
+            val (saved, refreshed) = withContext(Dispatchers.IO) {
+                val stored = planStore.save(plan)
+                planStore.setSelectedId(stored.id)
+                stored to planStore.loadAll()
+            }
+            plans = refreshed
             if (saved.id != selectedPlanId) executionReport = null
             selectedPlanId = saved.id
             showDetails = tab == Tab.Views
@@ -246,7 +262,10 @@ private fun IsolView(lifecycle: Lifecycle) {
             scope.launch {
                 try {
                     deviceAccess.withLock {
-                        val (_, latestSnapshot) = PlanExecutor.executeMount(targetPlan) { progress ->
+                        val (_, latestSnapshot) = PlanExecutor.executeMount(targetPlan, persistPrepared = { prepared ->
+                            val stored = withContext(Dispatchers.IO) { planStore.save(prepared) }
+                            plans = plans.map { if (it.id == stored.id) stored else it }
+                        }) { progress ->
                             executionReport = progress
                         }
                         data = latestSnapshot
@@ -277,9 +296,30 @@ private fun IsolView(lifecycle: Lifecycle) {
             }
         }
 
+        val knownDeviceUids = pmFallbackUids +
+            (data?.packageUids as? DeviceRead.Available)?.data.orEmpty()
+
+        val uidOwners = remember(plans, data, knownDeviceUids) {
+            buildMap<Long, String> {
+                plans.forEach { plan ->
+                    plan.policy.targets.forEach { target ->
+                        knownDeviceUids[target.packageName]?.let { put(it, plan.id) }
+                    }
+                }
+                val snapshot = data
+                val owners = snapshot?.holders.orEmpty().entries.associate { it.value to it.key }
+                if (snapshot?.namedViews != null) {
+                    (snapshot.status as? DeviceRead.Available)?.data?.bindings?.forEach {
+                        put(it.uid, owners[it.view.namespaceInode] ?: "其他运行视图")
+                    }
+                }
+            }
+        }
+
         if (confirmUmount) {
             UmountConfirmDialog(
                 plan = selectedPlan,
+                namedMode = data?.namedViews != null,
                 onDismiss = { confirmUmount = false },
                 onConfirm = ::runUmount,
             )
@@ -290,10 +330,20 @@ private fun IsolView(lifecycle: Lifecycle) {
                 initialPlan = target,
                 onDismiss = { jsonDialogPlan = null },
                 onSaveImported = { imported ->
-                    persistPlanLocally(
-                        imported,
-                        "视图「${imported.name}」JSON 已保存到本地（未写入内核）。",
-                    )
+                    scope.launch {
+                        try {
+                            require(imported.id == target.id || plans.none { it.id == imported.id }) {
+                                "不能通过导入覆盖其他已有视图"
+                            }
+                            validateOwnership(imported, plans, knownDeviceUids, uidOwners)
+                            persistPlanLocally(imported, "视图「${imported.name}」已保存，重新装配后生效。")
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            jsonDialogPlan = null
+                            saveBanner = "保存失败，${e.message}"
+                        }
+                    }
                 },
             )
         }
@@ -310,16 +360,18 @@ private fun IsolView(lifecycle: Lifecycle) {
                         colors = ButtonDefaults.buttonColors(containerColor = Rose),
                         onClick = {
                             confirmDeletePlan = null
-                            planStore.delete(target.id)
-                            val remaining = planStore.loadAll()
-                            plans = remaining
-                            showDetails = false
-                            executionReport = null
-                            val next = remaining.first()
-                            selectedPlanId = next.id
-                            planStore.setSelectedId(next.id)
-                            saveBanner = null
-                            triggerUnifiedReadback()
+                            scope.launch {
+                                val remaining = withContext(Dispatchers.IO) {
+                                    planStore.delete(target.id)
+                                    planStore.loadAll().also { planStore.setSelectedId(it.first().id) }
+                                }
+                                plans = remaining
+                                showDetails = false
+                                executionReport = null
+                                selectedPlanId = remaining.first().id
+                                saveBanner = null
+                                triggerUnifiedReadback()
+                            }
                         },
                     ) { Text("删除") }
                 },
@@ -328,9 +380,6 @@ private fun IsolView(lifecycle: Lifecycle) {
                 },
             )
         }
-
-        val knownDeviceUids = pmFallbackUids +
-            (data?.packageUids as? DeviceRead.Available)?.data.orEmpty()
 
         fun selectTab(target: Tab) {
             if (showDetails || editorSession != null) return
@@ -388,14 +437,21 @@ private fun IsolView(lifecycle: Lifecycle) {
                             isNewPlan = activeEditor.isNew,
                             existingIds = plans.map { it.id }.toSet(),
                             devicePackageUids = knownDeviceUids,
+                            uidOwners = uidOwners,
                             modifier = pageModifier,
                             bottomPadding = insets.calculateBottomPadding(),
                             onCancel = { editorSession = null },
-                            onSave = { updated ->
-                                persistPlanLocally(
+                            onSave = { updated, draft, ovDrafts, ovChanged, nodeDrafts ->
+                                validateOwnership(updated, plans, knownDeviceUids, uidOwners)
+                                val prepared = BaselineRepository.prepare(
                                     updated,
-                                    "视图「${updated.name}」已保存到本地文件（未写入内核）。",
+                                    draft,
+                                    activeEditor.duplicate,
+                                    overrideDrafts = ovDrafts,
+                                    overridesChanged = ovChanged,
+                                    nodeDrafts = nodeDrafts,
                                 )
+                                persistPlanLocally(prepared, "视图「${prepared.name}」已保存，重新装配后生效。")
                             },
                         )
                     } else if (shown.detailId != null) {
@@ -406,6 +462,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                                     selectedPlan = selectedPlan,
                                     evaluation = evaluation,
                                     viewMountPoints = data?.hostFacts?.viewMountPoints.orEmpty(),
+                                    viewTelemetry = data?.hostFacts?.viewTelemetry.orEmpty(),
                                     report = executionReport,
                                     busy = busy,
                                     saveBanner = saveBanner,
@@ -413,7 +470,8 @@ private fun IsolView(lifecycle: Lifecycle) {
                                     onDuplicatePlan = { src ->
                                         val nextId = AssemblyPlanIds.nextId(plans.map { it.id }.toSet(), "${src.id}_copy")
                                         editorSession = EditorSession(
-                                            plan = src.copy(id = nextId, name = "${src.name} (副本)"),
+                                            plan = src.duplicateAs(nextId),
+                                            duplicate = true,
                                             isNew = true,
                                         )
                                     },
@@ -421,7 +479,12 @@ private fun IsolView(lifecycle: Lifecycle) {
                                         editorSession = EditorSession(plan = target, isNew = false)
                                     },
                                     onOpenJsonDialog = { target -> jsonDialogPlan = target },
-                                    onDeletePlan = { target -> confirmDeletePlan = target },
+                                    onDeletePlan = { target ->
+                                        if (data?.holders?.containsKey(target.id) == true ||
+                                            data?.namedViews?.containsKey(target.id) == true
+                                        ) saveBanner = "请先解除当前视图装配，再删除配置。"
+                                        else confirmDeletePlan = target
+                                    },
                                     onRefreshReadback = ::triggerUnifiedReadback,
                                     onRequestMount = ::runMount,
                                     onRequestUmount = { confirmUmount = true },
@@ -480,7 +543,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                                                     if (pager.isScrollInProgress || pager.currentPage != Tab.Views.ordinal) return@SavedViewCard
                                                     if (selectedPlanId != plan.id) {
                                                         selectedPlanId = plan.id
-                                                        planStore.setSelectedId(plan.id)
+                                                        scope.launch(Dispatchers.IO) { planStore.setSelectedId(plan.id) }
                                                         executionReport = null
                                                         saveBanner = null
                                                     }
@@ -585,7 +648,7 @@ private fun SavedViewCard(
         }
         HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = Border)
         Text(
-            "${plan.policy.targets.size} 个应用   ·   ${plan.mounts.instances.size} 个挂载点",
+            "${plan.policy.targets.size} 个应用   ·   ${plan.mounts.physicalInstances.size} 个挂载点   ·   ${if (plan.mounts.mntinfo.startsWith("/data/isolation/profiles/${plan.id}/")) "独立基线" else "文件基线"}",
             Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
             color = Muted, fontSize = 13.sp,
         )
@@ -791,7 +854,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.diagnosticsPage(snaps
                     Fact("已注册视图", status.views.count { it.registered }.toString())
                     Fact("有挂载引用的视图", status.views.count { it.mountRefs > 0 }.toString())
                     Fact("绑定落点 (bind)", status.bindings.size.toString())
-                    Fact("策略与绑定差额", status.unboundTargetCount.toString())
+                    if (snapshot.namedViews == null) {
+                        Fact("策略与绑定差额", status.unboundTargetCount.toString())
+                    } else {
+                        Fact("命名视图定义", snapshot.namedViews.size.toString())
+                        Fact("已核实的持有进程", snapshot.holders.size.toString())
+                    }
                     Fact("配置字节数 (cfg_bytes)", status.configBytes.toString())
                     Fact("基线记录数 (cfg_baseline)", status.configBaseline.toString())
                     Fact("UTS", if (status.utsAvailable) "已配置" else "未配置")

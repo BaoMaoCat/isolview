@@ -23,6 +23,10 @@ internal data class PlanInstance(
     val nodes: String,
     val live: String,
     val useServelist: Boolean,
+    // Editor metadata only. The kernel receives the materialized nodes path.
+    val nodeEdits: List<String> = emptyList(),
+    val addedNodes: List<String> = emptyList(),
+    val nodeRecipe: NodeRecipe? = null,
 )
 
 internal data class LiveBind(
@@ -44,13 +48,64 @@ internal data class PlanBase(
     val expectedMd5: String,
 )
 
+internal data class FileOverride(
+    val targetPath: String,
+    val sourcePath: String,
+)
+
+internal data class PlanDynConfig(
+    val enabled: Boolean = false,
+    val memTotalMb: Int = 0,
+    val uptimeOffSec: Int = 0,
+    val battCap: Int = 0,
+    val tempOffMc: Int = 0,
+    val gpuBias: Int = 0,
+) {
+    fun toStatusSpec(): String =
+        if (!enabled) "" else "1,$memTotalMb,$uptimeOffSec,$battCap,$tempOffMc,$gpuBias"
+}
+
+internal data class PlanSpaceConfig(
+    val enabled: Boolean = false,
+    val totalMb: Int = 0,
+    val baseMb: Int = 0,
+    val rsvMb: Int = 128,
+    val enforce: Boolean = false,
+    val clampPhys: Boolean = false,
+) {
+    fun toStatusSpec(): String =
+        if (!enabled || totalMb <= 0) "" else "1,$totalMb,$baseMb,$rsvMb,${if (enforce) 1 else 0},${if (clampPhys) 1 else 0}"
+}
+
 internal data class PlanMounts(
     val mntinfo: String,
     val servelist: String,
     val instances: List<PlanInstance>,
     val liveBinds: List<LiveBind>,
     val storageFaces: List<String>,
-)
+    val overrides: List<FileOverride> = emptyList(),
+    val mergeStatic: Boolean = false,
+    val mergeProcSys: Boolean = false,
+    val mergeDataStorage: Boolean = false,
+    val replaceApkBind: Boolean = false,
+    val replaceSystemPassthrough: Boolean = false,
+    val ptHides: List<String> = emptyList(),
+    val bootId: String = "",
+    val dyn: PlanDynConfig = PlanDynConfig(),
+    val space: PlanSpaceConfig = PlanSpaceConfig(),
+    val virtualBaseImage: String = "",
+    val virtualBaseMountPoint: String = "",
+) {
+    val mergedScopes get() = when {
+        !mergeStatic -> emptyList()
+        mergeDataStorage -> AssemblyPlanDefaults.partitionScopes + listOf("/proc", "/sys", "/data", "/storage")
+        mergeProcSys -> AssemblyPlanDefaults.partitionScopes + listOf("/proc", "/sys")
+        else -> AssemblyPlanDefaults.partitionScopes
+    }
+    val staticRegions get() = if (mergeStatic) instances.filter { it.scope in AssemblyPlanDefaults.partitionScopes } else emptyList()
+    val rootRegions get() = if (mergeStatic) instances.filter { it.scope in mergedScopes } else emptyList()
+    val physicalInstances get() = instances.filterNot { it.scope in mergedScopes }
+}
 
 internal data class PlanDelta(
     val directory: String,
@@ -119,6 +174,17 @@ internal data class AssemblyPlan(
                 )
             },
             storageFaces = mounts.storageFaces.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+            overrides = mounts.overrides
+                .map { FileOverride(normalizePosixPath(it.targetPath), normalizePosixPath(it.sourcePath)) }
+                .filter { it.targetPath.isNotEmpty() }
+                .distinctBy { it.targetPath },
+            ptHides = mounts.ptHides
+                .map { normalizePosixPath(it) }
+                .filter { it.isNotEmpty() }
+                .distinct(),
+            virtualBaseImage = normalizePosixPath(mounts.virtualBaseImage),
+            virtualBaseMountPoint = normalizePosixPath(mounts.virtualBaseMountPoint),
+            bootId = mounts.bootId.trim().lowercase(),
         ),
         delta = delta.copy(
             directory = normalizePosixPath(delta.directory),
@@ -158,7 +224,50 @@ internal object AssemblyPlanIds {
 }
 
 internal object AssemblyPlanDefaults {
-    fun standardInstances(): List<PlanInstance> = listOf(
+    const val snapshotDir = "/data/local/tmp/static-16937301"
+    val snapshotBase = PlanBase("$snapshotDir/base.erofs", "/mnt/base-16937301", "")
+    val partitionScopes = listOf("/system", "/vendor", "/product", "/system_ext", "/vendor_dlkm", "/system_dlkm")
+    private val partitionInstances = partitionScopes.map { path ->
+        PlanInstance(path, path, "$snapshotDir/cap$path.mnt.fixed", path, false)
+    }
+    private val sysInstance = PlanInstance("/sys", "/sys", "$snapshotDir/dynamic/sys.mnt.fixed", "/sys", true)
+    // Preserve the essential pseudo-fs submounts; static /sys nodes live in virtual.erofs.
+    private val sysBinds = listOf(
+        "/sys/fs/cgroup", "/sys/fs/selinux", "/sys/kernel/tracing",
+    ).map { LiveBind("bind", it, it) }
+
+    private fun withSysBinds(binds: List<LiveBind>): List<LiveBind> {
+        val kept = binds.filterNot { it.destination == "/sys" && it.source == "/sys" }
+        return sysBinds.filter { spec -> kept.none { it.destination == spec.destination } } + kept
+    }
+
+    private val partitionBinds = listOf(
+        LiveBind("rbind", "/vendor", "/vendor"),
+        LiveBind("bind", "/system", "/system"),
+    )
+
+    fun standardInstances() = coreInstances().map { instance ->
+        val folder = if (instance.scope == "/") "cap" else "dynamic"
+        instance.copy(nodes = "$snapshotDir/$folder/${instance.nodes.substringAfterLast('/')}")
+    } + partitionInstances + sysInstance
+
+    fun withPartitionSnapshots(instances: List<PlanInstance>, binds: List<LiveBind>): Pair<List<PlanInstance>, List<LiveBind>> {
+        val standard = standardInstances().associateBy { it.scope }
+        val updated = instances.map { instance ->
+            val spec = standard[instance.scope]
+            if (spec != null && instance.nodes == "/data/local/tmp/cap/${spec.nodes.substringAfterLast('/')}") {
+                instance.copy(nodes = spec.nodes)
+            } else instance
+        }
+        val missing = (partitionInstances + sysInstance).filter { spec ->
+            instances.none { it.scope == spec.scope || it.targetSubpath == spec.targetSubpath }
+        }
+        return (updated + missing) to withSysBinds(binds.filterNot {
+            it.source == it.destination && it.destination in partitionScopes
+        })
+    }
+
+    private fun coreInstances(): List<PlanInstance> = listOf(
         PlanInstance(
             scope = "/",
             targetSubpath = "",
@@ -189,15 +298,20 @@ internal object AssemblyPlanDefaults {
         ),
     )
 
-    // §2 & §7.1: 12 live_binds (strictly excludes /data/local/tmp, /data/adb, /data/isolation, and delta.dir)
+    fun standardLiveBinds(instances: List<PlanInstance> = standardInstances()): List<LiveBind> {
+        val binds = legacyLiveBinds().filterNot { bind ->
+            bind in partitionBinds && instances.any { it.targetSubpath == bind.destination }
+        }
+        return if (instances.any { it.targetSubpath == "/sys" }) withSysBinds(binds) else binds
+    }
+
     @SuppressLint("SdCardPath")
-    fun standardLiveBinds(): List<LiveBind> = listOf(
+    private fun legacyLiveBinds(): List<LiveBind> = listOf(
         LiveBind("rbind", "/data/app", "/data/app"),
         LiveBind("rbind", "/sys", "/sys"),
         LiveBind("rbind", "/dev", "/dev"),
         LiveBind("rbind", "/apex", "/apex"),
-        LiveBind("rbind", "/vendor", "/vendor"),
-        LiveBind("bind", "/system", "/system"),
+        *partitionBinds.toTypedArray(),
         LiveBind("bind", "/linkerconfig", "/linkerconfig"),
         LiveBind("bind", "/data/fonts", "/data/fonts"),
         LiveBind("bind", "/mnt/.rp/sys/kernel/random/boot_id", "/proc/sys/kernel/random/boot_id"),
@@ -210,6 +324,7 @@ internal object AssemblyPlanDefaults {
 
     fun defaultDeltaDir(profileId: String): String = "/data/isolation/delta/${AssemblyPlanIds.sanitize(profileId)}"
 
+    // Keep the original four-instance MT profile available for legacy configurations.
     fun createMtDefault(now: String = currentTimestamp()): AssemblyPlan = AssemblyPlan(
         schemaVersion = 1,
         id = "mt_default",
@@ -233,8 +348,8 @@ internal object AssemblyPlanDefaults {
         mounts = PlanMounts(
             mntinfo = "/data/local/tmp/cap/mountinfo",
             servelist = "/data/local/tmp/cap/serve_list.txt",
-            instances = standardInstances(),
-            liveBinds = standardLiveBinds(),
+            instances = coreInstances(),
+            liveBinds = legacyLiveBinds(),
             storageFaces = standardStorageFaces(),
         ),
         delta = PlanDelta(
@@ -247,11 +362,18 @@ internal object AssemblyPlanDefaults {
         ),
     )
 
+    fun createStandard(now: String = currentTimestamp()): AssemblyPlan {
+        val plan = createMtDefault(now)
+        return plan.copy(base = snapshotBase, mounts = plan.mounts.copy(
+            instances = standardInstances(), liveBinds = standardLiveBinds(),
+        ))
+    }
+
     fun createBlank(
         id: String = "plan_default",
         name: String = "新建视图",
         now: String = currentTimestamp(),
-    ): AssemblyPlan = createMtDefault(now).copy(
+    ): AssemblyPlan = createStandard(now).copy(
         id = id,
         name = name,
         policy = PlanPolicy(
@@ -272,6 +394,7 @@ internal object AssemblyPlanDefaults {
 internal object AssemblyPlanValidator {
     private val pkgPattern = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
     private val md5Pattern = Regex("^[0-9a-fA-F]{32}$")
+    private val uuidPattern = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
     // §7.3: ART IsKernelVersionAtLeast requires major.minor.patch...
     private val kernelReleasePattern = Regex("^\\d+\\.\\d+\\.\\d+.*$")
     private val unsafePathChars = charArrayOf('\n', '\r', '\u0000', '\t')
@@ -328,7 +451,9 @@ internal object AssemblyPlanValidator {
                 errors += "UTS release 须符合内核版本格式 major.minor.patch...（如 6.1.172-...），否则会触发 ART 崩溃"
             }
             if (rel.length >= 65 || '\n' in rel || '\r' in rel) errors += "UTS release 须少于 65 字符且单行"
+            if (',' in rel) errors += "UTS release 不能包含逗号（mount -o 选项分隔符）"
             if (ver.length >= 65 || '\n' in ver || '\r' in ver) errors += "UTS version 须少于 65 字符且单行"
+            if (',' in ver) errors += "UTS version 不能包含逗号（mount -o 选项分隔符）"
         }
         if (plan.policy.projectIds.size > 64) {
             errors += "项目隐藏 ID (proj_hide_ids) 最多支持 64 项"
@@ -345,6 +470,107 @@ internal object AssemblyPlanValidator {
         if (plan.mounts.instances.any { it.useServelist } || plan.mounts.servelist.isNotBlank()) {
             checkAbsPath(plan.mounts.servelist, "servelist 路径", errors, forbidComma = true)
         }
+        if (plan.mounts.replaceApkBind && !plan.mounts.mergeDataStorage) {
+            errors += "内核动态透传 /data/app 需要先启用单根模式（合并 /data 和 /storage）"
+        }
+        if (plan.mounts.replaceSystemPassthrough && !plan.mounts.mergeDataStorage) {
+            errors += "内核透传 /linkerconfig、/data/fonts、/apex 需要先启用单根模式（合并 /data 和 /storage）"
+        }
+        if (plan.mounts.ptHides.size > 64) {
+            errors += "透传隐藏路径 (pt_hides) 最多支持 64 项"
+        }
+        if (plan.mounts.ptHides.isNotEmpty() && !plan.mounts.replaceSystemPassthrough) {
+            errors += "使用 pt_hides 路径隐藏需要先启用内核系统透传 (replace_system_passthrough)"
+        }
+        val ptRoots = PlanScriptBuilder.systemPassthroughRoots(plan.mounts.liveBinds)
+        for (hide in plan.mounts.ptHides) {
+            checkAbsPath(hide, "透传隐藏路径 (pt_hides)", errors, forbidComma = true)
+            if ("//" in hide || hide.split('/').any { it == "." || it == ".." }) {
+                errors += "透传隐藏路径包含空段、. 或 ..：$hide"
+            }
+            if (ptRoots.none { root -> hide.startsWith("$root/") }) {
+                errors += "透传隐藏路径必须位于已启用的透传根目录下：$hide"
+            }
+        }
+        if (plan.mounts.bootId.isNotBlank()) {
+            val cleanBootId = plan.mounts.bootId.trim().lowercase()
+            if (!uuidPattern.matches(cleanBootId)) {
+                errors += "boot_id 须为标准 UUID（xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）"
+            }
+            if (!plan.mounts.replaceSystemPassthrough || "/dev" !in ptRoots) {
+                errors += "启用单源 boot_id 需要先启用内核系统透传并包含 /dev，以确保 /dev/ashmem<boot_id> 联动生效"
+            }
+            if (plan.mounts.overrides.any { it.targetPath == "/proc/sys/kernel/random/boot_id" }) {
+                errors += "已启用内核单源 boot_id，请移除静态文件覆写中的 /proc/sys/kernel/random/boot_id 以免冲突"
+            }
+        }
+        if (plan.mounts.dyn.enabled) {
+            val d = plan.mounts.dyn
+            if (!plan.mounts.mergeProcSys) {
+                errors += "启用动态文件偏置 (dyn) 需要先将 /proc 和 /sys 合入根实例"
+            }
+            if (d.memTotalMb !in 0..262144) {
+                errors += "动态内存总量 (dyn_mem_mb) 须在 0–262144 MiB 之间"
+            }
+            if (d.battCap !in 0..100) {
+                errors += "动态电量目标 (dyn_batt_cap) 须在 0–100 之间（0 表示不覆写）"
+            }
+            if (d.gpuBias !in 0..100) {
+                errors += "GPU 负载偏置 (dyn_gpu_bias) 须在 0–100 之间"
+            }
+        }
+        if (plan.mounts.space.enabled) {
+            val s = plan.mounts.space
+            if (!plan.mounts.mergeDataStorage) {
+                errors += "启用虚拟存储池 (space) 需要先启用单根模式（合并 /data 和 /storage）"
+            }
+            if (s.totalMb !in 1..16777216) {
+                errors += "虚拟存储池总容量 (space_mb) 须在 1–16777216 MiB 之间"
+            }
+            if (s.baseMb !in 0..16777216) {
+                errors += "虚拟存储池基础已用 (space_base_mb) 须在 0–16777216 MiB 之间"
+            }
+            if (s.rsvMb !in 0..1048576) {
+                errors += "虚拟存储池保留空间 (space_rsv_mb) 须在 0–1048576 MiB 之间"
+            }
+            if (s.baseMb > s.totalMb) {
+                errors += "虚拟存储池基础已用 (space_base_mb) 不能超过总容量 (space_mb)"
+            }
+            if (s.rsvMb > s.totalMb) {
+                errors += "虚拟存储池保留空间 (space_rsv_mb) 不能超过总容量 (space_mb)"
+            }
+        }
+        if (plan.mounts.mergeDataStorage) {
+            if (!plan.mounts.mergeStatic || !plan.mounts.mergeProcSys) {
+                errors += "合并 /data 和 /storage 前需先合并静态分区及 /proc、/sys"
+            }
+            val remaining = plan.mounts.physicalInstances.associate { it.scope to it.targetSubpath }
+            if (remaining != mapOf("/" to "")) {
+                errors += "单根模式要求仅保留根 / 一个挂载点"
+            }
+        } else if (plan.mounts.mergeProcSys) {
+            if (!plan.mounts.mergeStatic) errors += "合并 /proc 和 /sys 前需先合并静态分区"
+            val remaining = plan.mounts.physicalInstances.associate { it.scope to it.targetSubpath }
+            if (remaining != mapOf("/" to "", "/data" to "/data", "/storage" to "/storage")) {
+                errors += "三实例模式要求保留根、/data 和 /storage 三个挂载点"
+            }
+        }
+        if (plan.mounts.mergeStatic) {
+            val instances = plan.mounts.instances
+            if (instances.distinctBy { it.scope }.size != instances.size ||
+                instances.distinctBy { it.targetSubpath }.size != instances.size) {
+                errors += "合并时各区域的 scope 和挂载目标必须唯一"
+            }
+            for (scope in plan.mounts.mergedScopes) {
+                val region = instances.singleOrNull { it.scope == scope }
+                val live = if (scope == "/proc") "/mnt/.rp" else scope
+                if (region == null || region.targetSubpath != scope || region.live != live) {
+                    errors += "合并 $scope 要求目标为 $scope，live 为 $live"
+                } else if (':' in region.nodes) {
+                    errors += "$scope 的节点表路径不能含冒号"
+                }
+            }
+        }
         if (plan.mounts.instances.isEmpty()) {
             errors += "至少需要配置 1 个 isolview 挂载实例（需包含根 / 实例）"
         } else {
@@ -357,6 +583,12 @@ internal object AssemblyPlanValidator {
                 checkAbsPath(inst.scope, "$label scope", errors, forbidComma = true)
                 if (inst.targetSubpath.isNotEmpty()) {
                     checkAbsPath(inst.targetSubpath, "$label target_subpath", errors)
+                }
+                if ((inst.targetSubpath in AssemblyPlanDefaults.partitionScopes || inst.targetSubpath == "/sys" ||
+                    (plan.mounts.mergeProcSys && inst.targetSubpath == "/proc") ||
+                    (plan.mounts.mergeDataStorage && (inst.targetSubpath == "/data" || inst.targetSubpath == "/storage"))) &&
+                    plan.mounts.liveBinds.any { it.destination == inst.targetSubpath }) {
+                    errors += "$label 与同路径的活体绑定冲突，请移除重复挂载"
                 }
                 checkAbsPath(inst.nodes, "$label nodes 表", errors, forbidComma = true)
                 if (inst.live.isNotBlank()) {
@@ -447,6 +679,14 @@ internal object AssemblyPlanCodec {
             "mounts" to linkedMapOf<String, Any?>(
                 "mntinfo" to clean.mounts.mntinfo,
                 "servelist" to clean.mounts.servelist,
+                "merge_static" to clean.mounts.mergeStatic,
+                "merge_proc_sys" to clean.mounts.mergeProcSys,
+                "merge_data_storage" to clean.mounts.mergeDataStorage,
+                "replace_apk_bind" to clean.mounts.replaceApkBind,
+                "replace_system_passthrough" to clean.mounts.replaceSystemPassthrough,
+                "virtual_base_image" to clean.mounts.virtualBaseImage,
+                "virtual_base_mount_point" to clean.mounts.virtualBaseMountPoint,
+                "pt_hides" to clean.mounts.ptHides,
                 "instances" to clean.mounts.instances.map { inst ->
                     linkedMapOf<String, Any?>(
                         "scope" to inst.scope,
@@ -454,7 +694,21 @@ internal object AssemblyPlanCodec {
                         "nodes" to inst.nodes,
                         "live" to inst.live,
                         "use_servelist" to inst.useServelist,
-                    )
+                    ).apply {
+                        if (inst.nodeEdits.isNotEmpty()) put("node_edits", inst.nodeEdits)
+                        if (inst.addedNodes.isNotEmpty()) put("added_nodes", inst.addedNodes)
+                        inst.nodeRecipe?.let { recipe ->
+                            put("node_recipe", linkedMapOf(
+                                "source" to recipe.source,
+                                "source_sha256" to recipe.sourceHash,
+                                "copy_sha256" to recipe.copyHash,
+                                "rules_sha256" to recipe.rulesHash,
+                                "rules" to recipe.rules.map { rule ->
+                                    linkedMapOf("path" to rule.path, "values" to rule.values.mapKeys { it.key.toString() })
+                                },
+                            ))
+                        }
+                    }
                 },
                 "live_binds" to clean.mounts.liveBinds.map { bind ->
                     linkedMapOf<String, Any?>(
@@ -464,6 +718,29 @@ internal object AssemblyPlanCodec {
                     )
                 },
                 "target_storage_faces" to clean.mounts.storageFaces,
+                "overrides" to clean.mounts.overrides.map { ov ->
+                    linkedMapOf<String, Any?>(
+                        "target_path" to ov.targetPath,
+                        "source_path" to ov.sourcePath,
+                    )
+                },
+                "boot_id" to clean.mounts.bootId,
+                "dyn" to linkedMapOf<String, Any?>(
+                    "enabled" to clean.mounts.dyn.enabled,
+                    "mem_total_mb" to clean.mounts.dyn.memTotalMb,
+                    "uptime_off_sec" to clean.mounts.dyn.uptimeOffSec,
+                    "batt_cap" to clean.mounts.dyn.battCap,
+                    "temp_off_mc" to clean.mounts.dyn.tempOffMc,
+                    "gpu_bias" to clean.mounts.dyn.gpuBias,
+                ),
+                "space" to linkedMapOf<String, Any?>(
+                    "enabled" to clean.mounts.space.enabled,
+                    "total_mb" to clean.mounts.space.totalMb,
+                    "base_mb" to clean.mounts.space.baseMb,
+                    "rsv_mb" to clean.mounts.space.rsvMb,
+                    "enforce" to clean.mounts.space.enforce,
+                    "clamp_phys" to clean.mounts.space.clampPhys,
+                ),
             ),
             "delta" to linkedMapOf<String, Any?>(
                 "dir" to clean.delta.directory,
@@ -517,6 +794,14 @@ internal object AssemblyPlanCodec {
             mounts = PlanMounts(
                 mntinfo = mounts.str("mntinfo"),
                 servelist = mounts.optStr("servelist", ""),
+                mergeStatic = mounts.optBool("merge_static", false),
+                mergeProcSys = mounts.optBool("merge_proc_sys", false),
+                mergeDataStorage = mounts.optBool("merge_data_storage", false),
+                replaceApkBind = mounts.optBool("replace_apk_bind", false),
+                replaceSystemPassthrough = mounts.optBool("replace_system_passthrough", false),
+                virtualBaseImage = mounts.optStr("virtual_base_image", ""),
+                virtualBaseMountPoint = mounts.optStr("virtual_base_mount_point", ""),
+                ptHides = mounts.optArr("pt_hides").map { it as? String ?: error("pt_hides 项须为字符串") },
                 instances = mounts.arr("instances").map { item ->
                     val o = item.asObj("instances[]")
                     PlanInstance(
@@ -525,6 +810,20 @@ internal object AssemblyPlanCodec {
                         nodes = o.str("nodes"),
                         live = o.optStr("live", ""),
                         useServelist = o.optBool("use_servelist", false),
+                        nodeEdits = o.optArr("node_edits").map { it as? String ?: error("无效的节点路径") },
+                        nodeRecipe = o.optObj("node_recipe")?.let { recipe ->
+                            NodeRecipe(
+                                recipe.str("source"), recipe.optStr("source_sha256", ""),
+                                recipe.optStr("copy_sha256", ""), recipe.optStr("rules_sha256", ""),
+                                recipe.arr("rules").map { entry ->
+                                    val rule = entry.asObj("rules[]")
+                                    NodeRule(rule.str("path"), rule.obj("values").map { (k, v) ->
+                                        k.toInt() to (v as? String ?: error("无效节点属性"))
+                                    }.toMap())
+                                },
+                            )
+                        },
+                        addedNodes = o.optArr("added_nodes").map { it as? String ?: error("无效的新增节点路径") },
                     )
                 },
                 liveBinds = mounts.arr("live_binds").map { item ->
@@ -538,6 +837,34 @@ internal object AssemblyPlanCodec {
                 storageFaces = mounts.optArr("target_storage_faces").map {
                     it as? String ?: error("target_storage_faces 项须为字符串")
                 }.ifEmpty { AssemblyPlanDefaults.standardStorageFaces() },
+                overrides = mounts.optArr("overrides").map { item ->
+                    val o = item.asObj("overrides[]")
+                    FileOverride(
+                        targetPath = o.str("target_path"),
+                        sourcePath = o.str("source_path"),
+                    )
+                },
+                bootId = mounts.optStr("boot_id", ""),
+                dyn = mounts.optObj("dyn")?.let { d ->
+                    PlanDynConfig(
+                        enabled = d.optBool("enabled", false),
+                        memTotalMb = d.optInt("mem_total_mb", 0),
+                        uptimeOffSec = d.optInt("uptime_off_sec", 0),
+                        battCap = d.optInt("batt_cap", 0),
+                        tempOffMc = d.optInt("temp_off_mc", 0),
+                        gpuBias = d.optInt("gpu_bias", 0),
+                    )
+                } ?: PlanDynConfig(),
+                space = mounts.optObj("space")?.let { s ->
+                    PlanSpaceConfig(
+                        enabled = s.optBool("enabled", false),
+                        totalMb = s.optInt("total_mb", 0),
+                        baseMb = s.optInt("base_mb", 0),
+                        rsvMb = s.optInt("rsv_mb", 128),
+                        enforce = s.optBool("enforce", false),
+                        clampPhys = s.optBool("clamp_phys", false),
+                    )
+                } ?: PlanSpaceConfig(),
             ),
             delta = PlanDelta(
                 directory = delta.str("dir"),
@@ -630,7 +957,7 @@ internal class AssemblyPlanDirectoryRepository(private val profilesDir: File) {
                 }
             }
         }
-        val seeded = AssemblyPlanDefaults.createMtDefault()
+        val seeded = AssemblyPlanDefaults.createStandard()
         save(seeded)
         setSelectedId(seeded.id)
         return listOf(seeded)
@@ -926,5 +1253,32 @@ internal object SimpleJson {
             require(src.startsWith(lit, pos)) { "位置 $pos 期望 $lit" }
             pos += lit.length
         }
+    }
+}
+
+internal fun AssemblyPlan.duplicateAs(newId: String): AssemblyPlan = copy(
+    id = newId,
+    name = "$name (副本)",
+    policy = policy.copy(targets = emptyList()),
+    delta = delta.copy(directory = AssemblyPlanDefaults.defaultDeltaDir(newId)),
+)
+
+internal fun validateOwnership(
+    plan: AssemblyPlan,
+    plans: List<AssemblyPlan>,
+    uids: Map<String, Long>,
+    owners: Map<Long, String>,
+) {
+    val others = plans.filterNot { it.id == plan.id }
+    for (other in others) {
+        require(!AssemblyPlanValidator.pathsOverlap(plan.delta.directory, other.delta.directory)) {
+            "写层与视图「${other.name}」重叠，请选择独立目录"
+        }
+    }
+    for (target in plan.policy.targets) {
+        val uid = uids[target.packageName]
+        val owner = uid?.let(owners::get)
+        require(owner == null || owner == plan.id) { "UID $uid 已归属 $owner" }
+        require(others.none { target in it.policy.targets }) { "应用 ${target.packageName} 已归属其他视图" }
     }
 }

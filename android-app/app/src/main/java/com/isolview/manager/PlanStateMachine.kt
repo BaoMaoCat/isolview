@@ -122,7 +122,9 @@ internal object PlanStateMachine {
                     targets = targets,
                 )
             }
-            is DeviceRead.Available -> evaluateStatus(
+            is DeviceRead.Available -> if (snapshot.namedViews != null) {
+                evaluateNamed(cleanPlan, snapshot, statusRead.data, mergedPkgUids)
+            } else evaluateStatus(
                 plan = cleanPlan,
                 status = statusRead.data,
                 pkgUids = mergedPkgUids,
@@ -131,14 +133,76 @@ internal object PlanStateMachine {
         }
     }
 
+    private fun evaluateNamed(
+        plan: AssemblyPlan,
+        snapshot: DeviceSnapshot,
+        status: IsolationStatus,
+        uids: Map<String, Long>,
+    ): PlanRuntimeEvaluation {
+        val definition = snapshot.namedViews?.get(plan.id)
+        val inode = snapshot.holders[plan.id]
+        val targets = plan.policy.targets.map { ResolvedTargetPackage(it.packageName, uids[it.packageName], emptySet()) }
+        if (definition == null && inode == null) {
+            val occupied = status.instancesByView.values.flatten().any {
+                AssemblyPlanValidator.pathsOverlap(it.delta, plan.delta.directory)
+            }
+            return if (occupied) {
+                PlanRuntimeEvaluation.Unavailable("写层已被其他视图或旧版装配占用，请先核对运行状态", targets)
+            } else PlanRuntimeEvaluation.Unmounted(targets)
+        }
+        val view = status.views.singleOrNull { it.namespaceInode == inode }
+        if (definition == null || view == null) {
+            return PlanRuntimeEvaluation.MountedDrift(
+                inode, status.views.size,
+                listOf(PlanDriftItem("装配记录", "未能同时核实视图定义和持有进程，已阻止重复装配")),
+                targets,
+            )
+        }
+        val bindings = status.bindings.filter { it.view.namespaceInode == inode }
+        // Named instances inherit the shared service list. Global policy fields
+        // belong to the legacy deployment and cannot identify this runtime.
+        val hasList = plan.mounts.instances.any { it.useServelist } || plan.mounts.overrides.isNotEmpty()
+        val effective = plan.copy(mounts = plan.mounts.copy(
+            instances = plan.mounts.instances.map { it.copy(useServelist = hasList) },
+        ))
+        val local = status.copy(
+            views = listOf(view),
+            bindings = bindings,
+            configTargets = definition.apps,
+            instancesByView = status.instancesByView.filterKeys { it == inode },
+        )
+        val facts = snapshot.hostFacts.copy(baseBackingFiles = snapshot.viewBaseFiles[inode].orEmpty())
+        val result = evaluateStatus(effective, local, uids, facts, named = true)
+        val issues = mutableListOf<PlanDriftItem>()
+        if (snapshot.mountedBaselines[plan.id] != plan.mounts.mntinfo) {
+            issues += PlanDriftItem("视图挂载表", "挂载表路径已更改或无法核实，请解除装配后重新装配")
+        }
+        if (definition.delta != plan.delta.directory || definition.base != plan.base.mountPoint) {
+            issues += PlanDriftItem("视图定义", "运行中的基础目录或写层与本地方案不一致")
+        }
+        if (view.mountRefs != plan.mounts.physicalInstances.size.toLong() || definition.refs.toLong() != view.mountRefs + 1L) {
+            issues += PlanDriftItem("挂载引用", "实例数量与视图引用不一致，请刷新后重试")
+        }
+        if (issues.isEmpty()) return result
+        return PlanRuntimeEvaluation.MountedDrift(
+            inode, status.views.size,
+            issues + (result as? PlanRuntimeEvaluation.MountedDrift)?.drifts.orEmpty(), result.targets,
+        )
+    }
+
+    // #134 links named UIDs directly to the mount-backed runtime.
+    // Only legacy single-target resolution requires an explicit registration.
+    private fun IsolationView.activeFor(named: Boolean) = if (named) mountRefs > 0 else registered
+
     private fun evaluateStatus(
         plan: AssemblyPlan,
         status: IsolationStatus,
         pkgUids: Map<String, Long>,
         hostFacts: HostRuntimeFacts,
+        named: Boolean = false,
     ): PlanRuntimeEvaluation {
         val boundInodesByUid: Map<Long, Set<Long>> = status.bindings
-            .filter { it.view.registered }
+            .filter { it.view.activeFor(named) }
             .groupBy({ it.uid }, { it.view.namespaceInode })
             .mapValues { (_, inodes) -> inodes.toSet() }
 
@@ -161,16 +225,16 @@ internal object PlanStateMachine {
         val expectedInstances6 = expectedInstances(plan)
         val expectedUids = resolvedTargets.mapNotNull { it.uid }.toSet()
         val missingPackages = resolvedTargets.filter { it.uid == null }.map { it.packageName }
-        val registeredViews = status.views.filter { it.registered }
+        val registeredViews = status.views.filter { it.activeFor(named) }
 
-        val utsMatches = if (plan.policy.uts.enabled) {
+        val utsMatches = named || if (plan.policy.uts.enabled) {
             status.utsAvailable &&
                 status.utsRelease == plan.policy.uts.release &&
                 status.utsVersion == plan.policy.uts.version
         } else {
             !status.utsAvailable
         }
-        val projMatches = status.projectIds.toSet() == plan.policy.projectIds.toSet()
+        val projMatches = named || status.projectIds.toSet() == plan.policy.projectIds.toSet()
 
         // Host runtime checks (evaluated only when host facts were sampled for that path/view)
         val expectedBaseMp = normalizePosixPath(plan.base.mountPoint)
@@ -193,29 +257,25 @@ internal object PlanStateMachine {
         ) {
             for (view in registeredViews) {
                 val rawRows = status.instancesByView[view.namespaceInode].orEmpty()
-                val compareExtended = rawRows.all { it.hasExtendedFields }
-                val actualInstances = actualInstancesFor(rawRows, compareExtended)
-                val expectedForCompare = if (compareExtended) {
-                    expectedInstances6
-                } else {
-                    expectedInstances6.map { it.copy(nodes = "", live = "", servelist = "") }.sorted()
-                }
+                val actualInstances = actualInstancesFor(rawRows)
                 val boundToView = status.bindings
-                    .filter { it.view.namespaceInode == view.namespaceInode && it.view.registered }
+                    .filter { it.view.namespaceInode == view.namespaceInode && it.view.activeFor(named) }
                     .map { it.uid }
                     .toSet()
                 val allBindingsLandOnView = status.bindings.all { it.view.namespaceInode == view.namespaceInode }
                 val liveBindsMatch = checkViewLiveBinds(plan, hostFacts, view.namespaceInode).isEmpty()
+                val rootOptsMatch = rootOptionDrifts(plan, rawRows).isEmpty()
 
-                if (actualInstances == expectedForCompare &&
+                if (matchesRegions(plan, view, rawRows) && actualInstances == expectedInstances6 &&
                     boundToView == expectedUids &&
                     allBindingsLandOnView &&
-                    liveBindsMatch
+                    liveBindsMatch &&
+                    rootOptsMatch
                 ) {
                     return PlanRuntimeEvaluation.MountedMatched(
                         viewInode = view.namespaceInode,
-                        instanceCount = actualInstances.size,
-                        totalPlannedInstances = expectedInstances6.size,
+                        instanceCount = if (plan.mounts.mergeStatic) view.mountRefs.toInt() else actualInstances.size,
+                        totalPlannedInstances = plan.mounts.physicalInstances.size,
                         activeTargetCount = resolvedTargets.size,
                         totalPlannedTargets = plan.policy.targets.size,
                         targets = resolvedTargets,
@@ -229,6 +289,7 @@ internal object PlanStateMachine {
             plan = plan,
             status = status,
             candidate = candidate,
+            named = named,
             expectedInstances6 = expectedInstances6,
             resolvedTargets = resolvedTargets,
             expectedUids = expectedUids,
@@ -261,7 +322,7 @@ internal object PlanStateMachine {
     private fun checkViewLiveBinds(plan: AssemblyPlan, facts: HostRuntimeFacts, inode: Long): List<PlanDriftItem> {
         val mountedPoints = facts.viewMountPoints[inode] ?: return emptyList()
         val issues = mutableListOf<PlanDriftItem>()
-        val expected = plan.mounts.liveBinds.mapTo(linkedSetOf()) { normalizePosixPath(it.destination) }
+        val expected = PlanScriptBuilder.effectiveLiveBinds(plan.mounts).mapTo(linkedSetOf()) { normalizePosixPath(it.destination) }
         val missingDsts = expected - mountedPoints
         if (missingDsts.isNotEmpty()) {
             issues += PlanDriftItem(
@@ -272,10 +333,11 @@ internal object PlanStateMachine {
         val extras = facts.directViewMounts[inode].orEmpty() - expected
         if (extras.isNotEmpty()) {
             // Storage binds are optional when the package's source directory does not exist.
+            // Selective /dev submounts are created when /dev is delegated via pt=/dev:dev+reval.
             val faces = plan.mounts.storageFaces.ifEmpty { AssemblyPlanDefaults.standardStorageFaces() }
             val automatic = faces.flatMap { face ->
                 plan.policy.targets.map { "/storage/emulated/0/Android/$face/${it.packageName}" }
-            }.toSet()
+            }.toSet() + PlanScriptBuilder.selectiveDevSubDestinations(plan.mounts) + "/storage/emulated"
             val stale = extras - automatic
             if (stale.isNotEmpty()) {
                 issues += PlanDriftItem(
@@ -302,9 +364,12 @@ internal object PlanStateMachine {
     }
 
     private fun expectedInstances(plan: AssemblyPlan) = plan.mounts.instances.map { inst ->
+        val virtual = plan.mounts.virtualBaseImage.isNotBlank() &&
+            plan.mounts.virtualBaseMountPoint.isNotBlank() &&
+            inst.scope in listOf("/proc", "/sys") && inst in plan.mounts.rootRegions
         InstanceTuple(
             scope = normalizePosixPath(inst.scope),
-            base = normalizePosixPath(plan.base.mountPoint),
+            base = normalizePosixPath(if (virtual) plan.mounts.virtualBaseMountPoint else plan.base.mountPoint),
             delta = normalizePosixPath(plan.delta.directory),
             nodes = normalizePosixPath(inst.nodes),
             live = normalizePosixPath(inst.live),
@@ -319,25 +384,56 @@ internal object PlanStateMachine {
         return status.views.singleOrNull { view ->
             if (!view.registered || view.mountRefs <= 0L) return@singleOrNull false
             val rows = status.instancesByView[view.namespaceInode].orEmpty()
-            val extended = rows.all { it.hasExtendedFields }
-            val comparable = if (extended) expected else expected.map {
-                it.copy(nodes = "", live = "", servelist = "")
-            }.sorted()
-            actualInstancesFor(rows, extended) == comparable
+            matchesRegions(plan, view, rows) &&
+                actualInstancesFor(rows) == expected &&
+                rootOptionDrifts(plan.normalized(), rows).isEmpty()
         }?.namespaceInode
     }
 
-    private fun actualInstancesFor(
-        rows: List<IsolationMountInstance>,
-        includeExtended: Boolean,
-    ): List<InstanceTuple> = rows.map { inst ->
+    private fun rootOptionDrifts(plan: AssemblyPlan, rawRows: List<IsolationMountInstance>): List<PlanDriftItem> {
+        val root = rawRows.singleOrNull { normalizePosixPath(it.scope) == "/" } ?: return emptyList()
+        val drifts = mutableListOf<PlanDriftItem>()
+        val expectedBootId = plan.mounts.bootId
+        if (root.bootId != expectedBootId) {
+            drifts += PlanDriftItem(
+                category = "单源 boot_id",
+                detail = "运行视图为 ${root.bootId.ifEmpty { "未启用" }}，本视图为 ${expectedBootId.ifEmpty { "未启用" }}",
+            )
+        }
+        val expectedDyn = plan.mounts.dyn.toStatusSpec()
+        if (root.dynSpec != expectedDyn) {
+            drifts += PlanDriftItem(
+                category = "动态文件偏置 (dyn)",
+                detail = "运行视图为 ${root.dynSpec.ifEmpty { "未启用" }}，本视图为 ${expectedDyn.ifEmpty { "未启用" }}",
+            )
+        }
+        val expectedSpace = plan.mounts.space.toStatusSpec()
+        if (root.spaceSpec != expectedSpace) {
+            drifts += PlanDriftItem(
+                category = "虚拟存储池 (space)",
+                detail = "运行视图为 ${root.spaceSpec.ifEmpty { "未启用" }}，本视图为 ${expectedSpace.ifEmpty { "未启用" }}",
+            )
+        }
+        return drifts
+    }
+
+    private fun matchesRegions(plan: AssemblyPlan, view: IsolationView, rows: List<IsolationMountInstance>): Boolean {
+        if (!plan.mounts.mergeStatic) return true
+        val root = rows.singleOrNull { it.scope == "/" } ?: return false
+        val merged = plan.mounts.mergedScopes + "/"
+        return view.mountRefs == plan.mounts.physicalInstances.size.toLong() &&
+            rows.map { it.device }.distinct().size.toLong() == view.mountRefs &&
+            rows.all { (it.scope in merged) == (it.device == root.device) }
+    }
+
+    private fun actualInstancesFor(rows: List<IsolationMountInstance>): List<InstanceTuple> = rows.map { inst ->
         InstanceTuple(
             scope = normalizePosixPath(inst.scope),
             base = normalizePosixPath(inst.base),
             delta = normalizePosixPath(inst.delta),
-            nodes = if (includeExtended) normalizePosixPath(inst.nodes) else "",
-            live = if (includeExtended) normalizePosixPath(inst.live) else "",
-            servelist = if (includeExtended) normalizePosixPath(inst.servelist) else "",
+            nodes = normalizePosixPath(inst.nodes),
+            live = normalizePosixPath(inst.live),
+            servelist = normalizePosixPath(inst.servelist),
         )
     }.sorted()
 
@@ -365,6 +461,7 @@ internal object PlanStateMachine {
         plan: AssemblyPlan,
         status: IsolationStatus,
         candidate: IsolationView?,
+        named: Boolean,
         expectedInstances6: List<InstanceTuple>,
         resolvedTargets: List<ResolvedTargetPackage>,
         expectedUids: Set<Long>,
@@ -376,30 +473,28 @@ internal object PlanStateMachine {
     ): List<PlanDriftItem> {
         val drifts = mutableListOf<PlanDriftItem>()
 
-        if (candidate == null || !candidate.registered) {
+        if (candidate == null || !candidate.activeFor(named)) {
             drifts += PlanDriftItem(
                 category = "视图注册",
                 detail = "内核当前仅有 ${status.views.size} 个未注册挂载视图，尚无已注册视图",
             )
         } else {
             val rawRows = status.instancesByView[candidate.namespaceInode].orEmpty()
-            val hasExt = rawRows.all { it.hasExtendedFields }
-            val actual = actualInstancesFor(rawRows, hasExt)
-            val expected = if (hasExt) {
-                expectedInstances6
-            } else {
-                expectedInstances6.map { it.copy(nodes = "", live = "", servelist = "") }.sorted()
+            if (!matchesRegions(plan, candidate, rawRows)) {
+                drifts += PlanDriftItem("合并区域", "区域归属或挂载引用与方案不一致")
             }
+            val actual = actualInstancesFor(rawRows)
+            val expected = expectedInstances6
             if (actual != expected) {
                 val actualBases = actual.map { it.base }.filter { it.isNotEmpty() }.distinct()
                 val actualDeltas = actual.map { it.delta }.filter { it.isNotEmpty() }.distinct()
-                val expectedBase = normalizePosixPath(plan.base.mountPoint)
+                val expectedBases = expected.map { it.base }.distinct()
                 val expectedDelta = normalizePosixPath(plan.delta.directory)
 
-                if (actualBases.isNotEmpty() && actualBases != listOf(expectedBase)) {
+                if (actualBases.isNotEmpty() && actualBases.toSet() != expectedBases.toSet()) {
                     drifts += PlanDriftItem(
                         category = "基础镜像挂载点",
-                        detail = "运行视图为 ${actualBases.joinToString(", ")}，本视图为 $expectedBase",
+                        detail = "运行视图为 ${actualBases.joinToString(", ")}，本视图为 ${expectedBases.joinToString(", ")}",
                     )
                 }
                 if (actualDeltas.isNotEmpty() && actualDeltas != listOf(expectedDelta)) {
@@ -415,7 +510,7 @@ internal object PlanStateMachine {
                         category = "挂载实例范围",
                         detail = "运行视图挂载 ${actual.size} 个 $actualScopes，本视图期望 ${expected.size} 个 $expectedScopes",
                     )
-                } else if (hasExt) {
+                } else {
                     val actualByScope = actual.associateBy { it.scope }
                     for (exp in expected) {
                         val act = actualByScope[exp.scope] ?: continue
@@ -441,6 +536,7 @@ internal object PlanStateMachine {
                 }
             }
 
+            drifts += rootOptionDrifts(plan, rawRows)
             drifts += checkViewLiveBinds(plan, hostFacts, candidate.namespaceInode)
         }
 
@@ -476,10 +572,10 @@ internal object PlanStateMachine {
             )
         }
 
-        val targetInode = candidate?.takeIf { it.registered }?.namespaceInode
+        val targetInode = candidate?.takeIf { it.activeFor(named) }?.namespaceInode
         val boundToCandidate = if (targetInode != null) {
             status.bindings
-                .filter { it.view.namespaceInode == targetInode && it.view.registered }
+                .filter { it.view.namespaceInode == targetInode && it.view.activeFor(named) }
                 .map { it.uid }
                 .toSet()
         } else {

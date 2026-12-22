@@ -19,11 +19,26 @@ internal sealed interface DeviceRead<out T> {
     data class Unavailable(val reason: String) : DeviceRead<Nothing>
 }
 
+internal data class ViewTelemetry(
+    val memTotalKb: Long = 0L,
+    val memFreeKb: Long = 0L,
+    val memAvailKb: Long = 0L,
+    val anonKb: Long = 0L,
+    val cpu0Khz: Long = 0L,
+    val cpu4Khz: Long = 0L,
+    val cpu8Khz: Long = 0L,
+    val gpuKhz: Long = 0L,
+    val storageTotalKb: Long = 0L,
+    val storageAvailKb: Long = 0L,
+    val utsRelease: String = "",
+)
+
 internal data class HostRuntimeFacts(
     val baseBackingFiles: Map<String, String> = emptyMap(),
     val deltaSelinuxContexts: Map<String, String> = emptyMap(),
     val viewMountPoints: Map<Long, Set<String>> = emptyMap(),
     val directViewMounts: Map<Long, Set<String>> = emptyMap(),
+    val viewTelemetry: Map<Long, ViewTelemetry> = emptyMap(),
 )
 
 internal data class DeviceSnapshot(
@@ -31,6 +46,10 @@ internal data class DeviceSnapshot(
     val config: DeviceRead<IsolationConfig>,
     val packageUids: DeviceRead<Map<String, Long>> = DeviceRead.Available(emptyMap()),
     val hostFacts: HostRuntimeFacts = HostRuntimeFacts(),
+    val namedViews: Map<String, NamedView>? = null,
+    val holders: Map<String, Long> = emptyMap(),
+    val mountedBaselines: Map<String, String> = emptyMap(),
+    val viewBaseFiles: Map<Long, Map<String, String>> = emptyMap(),
 )
 
 internal data class StreamingCommandResult(
@@ -50,7 +69,10 @@ internal object RootDeviceSource {
         }
         when (raw) {
             is DeviceRead.Unavailable -> DeviceSnapshot(raw, raw, raw)
-            is DeviceRead.Available -> parseCombinedSnapshot(raw.data)
+            is DeviceRead.Available -> if (extractSection(raw.data, "VIEWS") == null) {
+                val missing = DeviceRead.Unavailable("设备快照不完整，无法确认内核能力")
+                DeviceSnapshot(missing, missing, missing)
+            } else parseCombinedSnapshot(raw.data)
         }
     }
 
@@ -106,8 +128,36 @@ internal object RootDeviceSource {
             HostRuntimeFacts()
         }
 
+        val views = extractSection(output, "VIEWS")
+        val definitions = when (views?.exitCode) {
+            null, 2 -> null
+            0 -> runCatching { IsolationProtocol.parseViews(views.body) }.getOrNull()
+            else -> null
+        }
+        val unreadable = views != null && views.exitCode != 2 && definitions == null
+        val holders = mutableMapOf<String, Long>()
+        val baselines = mutableMapOf<String, String>()
+        val baseFiles = mutableMapOf<Long, MutableMap<String, String>>()
+        for (line in runtimeSec?.body.orEmpty().lineSequence()) {
+            val f = line.split('\t')
+            when (f[0]) {
+                "HOLDER" -> {
+                    if (f.size < 3 || !AssemblyPlanIds.isValid(f[1])) continue
+                    holders[f[1]] = f[2].toLongOrNull() ?: continue
+                    f.getOrNull(3)?.takeIf(String::isNotBlank)?.let { baselines[f[1]] = it }
+                }
+                "VBASE" -> if (f.size == 4) {
+                    val ns = f[1].toLongOrNull() ?: continue
+                    baseFiles.getOrPut(ns) { mutableMapOf() }[unescapeMountPath(f[2])] = f[3]
+                }
+            }
+        }
         return DeviceSnapshot(
-            status = statusRead,
+            status = if (unreadable) DeviceRead.Unavailable("无法读取命名视图，已阻止装配操作") else statusRead,
+            namedViews = definitions,
+            holders = holders,
+            mountedBaselines = baselines,
+            viewBaseFiles = baseFiles,
             config = configRead,
             packageUids = packagesRead,
             hostFacts = facts,
@@ -136,7 +186,10 @@ internal object RootDeviceSource {
         val deltaContexts = LinkedHashMap<String, String>()
         val viewMounts = LinkedHashMap<Long, MutableSet<String>>()
         val isolviewIds = mutableMapOf<Long, MutableSet<String>>()
-        val children = mutableMapOf<Long, MutableList<Pair<String, String>>>()
+        val telemetry = LinkedHashMap<Long, ViewTelemetry>()
+        data class Mount(val id: String, val parent: String, val path: String)
+        val children = mutableMapOf<Long, MutableList<Mount>>()
+        val named = mutableSetOf<Long>()
         for (line in text.lineSequence()) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
@@ -148,6 +201,7 @@ internal object RootDeviceSource {
                 "DCTX" -> if (cols.size >= 3 && cols[1].isNotEmpty() && cols[2].isNotEmpty() && cols[2] != "?") {
                     deltaContexts[normalizePosixPath(cols[1])] = cols[2].trim()
                 }
+                "HOLDER" -> cols.getOrNull(2)?.toLongOrNull()?.let { named.add(it) }
                 "VMNT" -> if (cols.size >= 3) {
                     val inum = cols[1].toLongOrNull()
                     val mp = unescapeMountPath(cols[2])
@@ -156,11 +210,45 @@ internal object RootDeviceSource {
                         viewMounts.getOrPut(inum) { LinkedHashSet() } += path
                         when (cols.getOrNull(5)) {
                             "1" -> isolviewIds.getOrPut(inum) { mutableSetOf() } += cols[3]
-                            "0" -> children.getOrPut(inum) { mutableListOf() } += cols[4] to path
+                            "0" -> children.getOrPut(inum) { mutableListOf() } += Mount(cols[3], cols[4], path)
                         }
                     }
                 }
+                "VTELEM" -> if (cols.size >= 12) {
+                    val inum = cols[1].toLongOrNull() ?: continue
+                    telemetry[inum] = ViewTelemetry(
+                        memTotalKb = cols[2].toLongOrNull() ?: 0L,
+                        memFreeKb = cols[3].toLongOrNull() ?: 0L,
+                        memAvailKb = cols[4].toLongOrNull() ?: 0L,
+                        anonKb = cols[5].toLongOrNull() ?: 0L,
+                        cpu0Khz = cols[6].toLongOrNull() ?: 0L,
+                        cpu4Khz = cols[7].toLongOrNull() ?: 0L,
+                        cpu8Khz = cols[8].toLongOrNull() ?: 0L,
+                        gpuKhz = cols[9].toLongOrNull() ?: 0L,
+                        storageTotalKb = cols[10].toLongOrNull() ?: 0L,
+                        storageAvailKb = cols[11].toLongOrNull() ?: 0L,
+                        utsRelease = cols.getOrNull(12).orEmpty().trim(),
+                    )
+                }
             }
+        }
+        // The holder retains the underlying host root, including any older
+        // mounts below /data. Traverse only edges descending from isolview.
+        for (ns in named) {
+            val roots = isolviewIds[ns] ?: continue
+            val byParent = children[ns].orEmpty().groupBy { it.parent }
+            val queue = ArrayDeque(roots)
+            val seen = roots.toMutableSet()
+            val paths = linkedSetOf<String>()
+            while (queue.isNotEmpty()) {
+                for (child in byParent[queue.removeFirst()].orEmpty()) {
+                    if (seen.add(child.id)) {
+                        paths += child.path
+                        queue.addLast(child.id)
+                    }
+                }
+            }
+            viewMounts[ns] = paths
         }
         return HostRuntimeFacts(
             baseBackingFiles = baseFiles,
@@ -169,8 +257,9 @@ internal object RootDeviceSource {
             // Holder mountinfo also contains the old host tree and recursive submounts.
             // Resolve parents after parsing so mountinfo ordering does not matter.
             directViewMounts = isolviewIds.mapValues { (inum, ids) ->
-                children[inum].orEmpty().filter { it.first in ids }.mapTo(linkedSetOf()) { it.second }
+                children[inum].orEmpty().filter { it.parent in ids }.mapTo(linkedSetOf()) { it.path }
             },
+            viewTelemetry = telemetry,
         )
     }
 
@@ -251,7 +340,7 @@ internal object RootDeviceSource {
         script: String,
         timeoutSeconds: Long = 120L,
         onLine: (String) -> Unit,
-    ): StreamingCommandResult = coroutineScope {
+    ): StreamingCommandResult = withContext(Dispatchers.IO) {
         val process = try {
             ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
         } catch (_: IOException) {
@@ -277,7 +366,7 @@ internal object RootDeviceSource {
             if (!finished) {
                 process.destroyForcibly()
                 runCatching { readerJob.await() }
-                return@coroutineScope StreamingCommandResult(exitCode = -1, timedOut = true)
+                return@withContext StreamingCommandResult(exitCode = -1, timedOut = true)
             }
             readerJob.await()
             StreamingCommandResult(exitCode = process.exitValue(), timedOut = false)
@@ -300,14 +389,21 @@ internal object RootDeviceSource {
         DeviceRead.Unavailable("$source：系统拒绝执行读取命令")
     }
 
-    private suspend fun command(script: String, exitMessages: Map<Int, String> = emptyMap()): String = coroutineScope {
+    internal suspend fun command(
+        script: String,
+        exitMessages: Map<Int, String> = emptyMap(),
+        stdin: ByteArray? = null,
+        maxOutput: Int = 2 * 1024 * 1024,
+    ): String = coroutineScope {
         val process = try {
             ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
         } catch (_: IOException) {
             throw IOException("无法启动 su，请检查 Root 管理器")
         }
         try {
-            process.outputStream.close()
+            val writer = async(Dispatchers.IO) {
+                process.outputStream.use { stream -> if (stdin != null) stream.write(stdin) }
+            }
             val output = async(Dispatchers.IO) {
                 process.inputStream.use { input ->
                     val result = ByteArrayOutputStream()
@@ -315,7 +411,7 @@ internal object RootDeviceSource {
                     while (true) {
                         val count = input.read(buffer)
                         if (count < 0) break
-                        if (result.size() + count > 2 * 1024 * 1024) throw IOException("设备输出超过 2 MiB")
+                        if (result.size() + count > maxOutput) throw IOException("设备输出超过读取上限")
                         result.write(buffer, 0, count)
                     }
                     result.toString(Charsets.UTF_8.name())
@@ -329,6 +425,7 @@ internal object RootDeviceSource {
                 val detail = text.trim().take(180)
                 throw IOException("读取失败（退出码 ${process.exitValue()}）${if (detail.isEmpty()) "" else "：$detail"}")
             }
+            writer.await()
             text
         } finally {
             process.destroyForcibly()
@@ -360,6 +457,14 @@ internal object RootDeviceSource {
         "else",
         "  printf '@@END:PKGS:1@@\\n'",
         "fi",
+        "printf '@@SEC:VIEWS@@\\n'",
+        "if [ ! -e /proc/isolation/views ]; then",
+        "  printf '@@END:VIEWS:2@@\\n'",
+        "elif cat /proc/isolation/views; then",
+        "  printf '@@END:VIEWS:0@@\\n'",
+        "else",
+        "  printf '@@END:VIEWS:1@@\\n'",
+        "fi",
         "printf '@@SEC:RUNTIME@@\\n'",
         "if [ -r /proc/isolation/status ]; then",
         // 1. Delta SELinux contexts from active I rows
@@ -372,16 +477,31 @@ internal object RootDeviceSource {
         // 2. View VFS mountpoints + loop erofs backing file from live holder/app pid in view mnt ns
         "  _hpid=''",
         "  [ -r /data/local/tmp/.isolview_holder.pid ] && _hpid=\$(awk '{print \$1; exit}' /data/local/tmp/.isolview_holder.pid 2>/dev/null)",
+        "  _ns_index=''",
         "  for _vinum in \$(awk '\$1 == \"V\" { print \$2 }' /proc/isolation/status 2>/dev/null); do",
         "    _vpid=''",
-        "    if [ -n \"\$_hpid\" ] && [ \"\$(readlink \"/proc/\$_hpid/ns/mnt\" 2>/dev/null)\" = \"mnt:[\$_vinum]\" ]; then",
+        "    for _file in /data/isolation/holders/*.pid; do",
+        "      [ -f \"\$_file\" ] && [ ! -L \"\$_file\" ] || continue",
+        "      read -r _pid _nsid _start < \"\$_file\" || continue",
+        "      [ \"\$_nsid\" = \"\$_vinum\" ] || continue",
+        "      case \"\$_pid\" in ''|*[!0-9]*) continue ;; esac",
+        "      [ \"\$(readlink \"/proc/\$_pid/ns/mnt\" 2>/dev/null)\" = \"mnt:[\$_vinum]\" ] || continue",
+        "      [ -n \"\$_start\" ] && [ \"\$(awk '{print \$22}' \"/proc/\$_pid/stat\" 2>/dev/null)\" = \"\$_start\" ] || continue",
+        "      _id=\${_file##*/}; _vpid=\$_pid",
+        "      printf 'HOLDER\\t%s\\t%s\\t%s\\n' \"\${_id%.pid}\" \"\$_vinum\" \"\$(sed -n '5p' \"\$_file\")\"",
+        "      break",
+        "    done",
+        "    if [ -n \"\$_vpid\" ]; then :",
+        "    elif [ -n \"\$_hpid\" ] && [ \"\$(readlink \"/proc/\$_hpid/ns/mnt\" 2>/dev/null)\" = \"mnt:[\$_vinum]\" ]; then",
         "      _vpid=\"\$_hpid\"",
         "    else",
-        "      for _ns in /proc/[0-9]*/ns/mnt; do",
-        "        if [ \"\$(readlink \"\$_ns\" 2>/dev/null)\" = \"mnt:[\$_vinum]\" ]; then",
-        "          _t=\${_ns#/proc/}; _vpid=\${_t%/ns/mnt}; break",
-        "        fi",
-        "      done",
+        "      if [ -z \"\$_ns_index\" ]; then",
+        "        _ns_index=\$(stat -Lc '%i %n' /proc/[0-9]*/ns/mnt 2>/dev/null)",
+        "      fi",
+        "      _vpid=\$(printf '%s\\n' \"\$_ns_index\" | awk -v ns=\"\$_vinum\" '\$1==ns {split(\$2,p,\"/\"); print p[3];exit}')",
+        "      if [ -n \"\$_vpid\" ] && [ \"\$(readlink \"/proc/\$_vpid/ns/mnt\" 2>/dev/null)\" != \"mnt:[\$_vinum]\" ]; then",
+        "        _vpid=''",
+        "      fi",
         "    fi",
         "    if [ -n \"\$_vpid\" ] && [ -r \"/proc/\$_vpid/mountinfo\" ]; then",
         "      awk -v inum=\"\$_vinum\" '{ printf \"VMNT\\t%s\\t%s\\t%s\\t%s\\t%d\\n\", inum, \$5, \$1, \$2, (\$0 ~ / - isolview /) }' \"/proc/\$_vpid/mountinfo\" 2>/dev/null",
@@ -389,9 +509,22 @@ internal object RootDeviceSource {
         "        _bn=\${_src##*/}",
         "        if [ -r \"/sys/block/\$_bn/loop/backing_file\" ]; then",
         "          _bf=\$(cat \"/sys/block/\$_bn/loop/backing_file\" 2>/dev/null)",
-        "          [ -n \"\$_bf\" ] && printf 'BASE\\t%s\\t%s\\n' \"\$_mp\" \"\$_bf\"",
+        "          [ -n \"\$_bf\" ] && printf 'VBASE\\t%s\\t%s\\t%s\\n' \"\$_vinum\" \"\$_mp\" \"\$_bf\"",
         "        fi",
         "      done",
+        "      _vt=\$(nsenter -t \"\$_vpid\" -m -- sh -c '",
+        "        set -- \$(awk \"/^MemTotal:/{t=\\\$2} /^MemFree:/{f=\\\$2} /^MemAvailable:/{a=\\\$2} /^AnonPages:/{n=\\\$2} END{print t+0, f+0, a+0, n+0}\" /proc/meminfo 2>/dev/null)",
+        "        mt=\${1:-0}; mf=\${2:-0}; ma=\${3:-0}; an=\${4:-0}",
+        "        c0=\$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null || echo 0)",
+        "        c4=\$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || echo 0)",
+        "        c8=\$(cat /sys/devices/system/cpu/cpufreq/policy8/scaling_cur_freq 2>/dev/null || echo 0)",
+        "        gp=\$(cat /sys/devices/platform/1f000000.mali/cur_freq 2>/dev/null || echo 0)",
+        "        set -- \$(df -kP /data 2>/dev/null | awk \"NR==2{print \\\$2+0, \\\$4+0}\")",
+        "        st=\${1:-0}; sa=\${2:-0}",
+        "        ut=\$(uname -r 2>/dev/null || true)",
+        "        [ \"\$mt\" -gt 0 ] && printf \"%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\" \"\$mt\" \"\$mf\" \"\$ma\" \"\$an\" \"\$c0\" \"\$c4\" \"\$c8\" \"\$gp\" \"\$st\" \"\$sa\" \"\$ut\"",
+        "      ' 2>/dev/null || true)",
+        "      [ -n \"\$_vt\" ] && printf 'VTELEM\\t%s\\t%s\\n' \"\$_vinum\" \"\$_vt\"",
         "    fi",
         "  done",
         // Also check host /proc/self/mountinfo for erofs loop mounts if mounted on host

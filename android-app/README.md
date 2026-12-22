@@ -6,6 +6,8 @@
 
 ## 运行前须知
 
+当前命名视图装配要求提前部署 [isolview-storage](storage/README.md)。管理端检查可执行文件和 `/dev/fuse`，由 Root Shell 在新挂载树就绪后调用守护进程。Gradle 只构建管理端。旧版发行包与这里的命名视图装配流程不同。
+
 最低安装版本为 Android 8.0（API 26）。读取隔离状态和执行装配需要 Root 授权及匹配的内核接口。安装 APK 不会自动安装内核、加载 [SELinux 规则](../docs/integration.md#selinux)或准备 EROFS 镜像。
 
 请在专用测试设备上操作。执行装配或卸载视图会改变设备运行状态，并可能停止目标应用。仅验证界面时可查看首页、方案详情和诊断页，无需执行装配。
@@ -25,6 +27,8 @@
 同一应用 ID 的不同签名版本不能直接覆盖安装。切换签名前请先导出并备份方案，卸载应用会清除本地数据。
 
 ## 许可证
+
+`storage/` 下的项目自有 Rust 源码沿用本目录许可。随附的 fuser 及第三方依赖按各自许可分发，见 [NOTICE](NOTICE)。
 
 Copyright (C) 2026 BaoMaoCat
 

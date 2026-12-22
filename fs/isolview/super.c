@@ -3,12 +3,14 @@
  * IsolView: Android kernel-level filesystem view isolation
  * Copyright (C) 2026 BaoMaoCat
  *
- * isolview superblock: fs_context mount, one instance per real mount.
- * Instance identity (s_dev / s_id / statfs) comes from the M
- * row of its node table -- never synthesised.  show_options
+ * isolview superblock: fs_context mount, optional static, virtual, and storage regions per root
+ * (D-12).  Instance identity (s_dev / s_id / statfs) comes from the M
+ * row of its node table -- never synthesised (D-3).  show_options
  * reports active mount options; isolated views replay frozen mountinfo.
  */
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
+#include <linux/utsname.h>
 #include <linux/file.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
@@ -28,6 +30,9 @@
 #include "isolview.h"
 
 enum isolview_opt {
+	Opt_view,
+	Opt_region,
+	Opt_region_base,
 	Opt_nodes,
 	Opt_scope,
 	Opt_base,
@@ -36,9 +41,32 @@ enum isolview_opt {
 	Opt_mntinfo,
 	Opt_servelist,
 	Opt_casefold,
+	Opt_apk_pkg,
+	Opt_pt,
+	Opt_pt_hide,
+	Opt_pt_allow,
+	Opt_dyn,
+	Opt_dyn_mem_mb,
+	Opt_dyn_uptime_off,
+	Opt_dyn_batt_cap,
+	Opt_dyn_temp_off,
+	Opt_dyn_gpu_bias,
+	Opt_space_mb,
+	Opt_space_base_mb,
+	Opt_space_rsv_mb,
+	Opt_space_enforce,
+	Opt_space_clamp_phys,
+	Opt_boot_id,
+	Opt_uts_release,
+	Opt_uts_version,
+	Opt_gpu_node,
+	Opt_bat_node,
 };
 
 static const struct fs_parameter_spec isolview_fs_parameters[] = {
+	fsparam_string("region", Opt_region),
+	fsparam_string("region_base", Opt_region_base),
+	fsparam_string("view",	Opt_view),
 	fsparam_string("nodes",	Opt_nodes),
 	fsparam_string("scope",	Opt_scope),
 	fsparam_string("base",	Opt_base),
@@ -47,10 +75,45 @@ static const struct fs_parameter_spec isolview_fs_parameters[] = {
 	fsparam_string("mntinfo",	Opt_mntinfo),
 	fsparam_string("servelist",	Opt_servelist),
 	fsparam_u32("casefold",	Opt_casefold),
+	fsparam_string("apk_pkg",	Opt_apk_pkg),
+	fsparam_string("pt",	Opt_pt),
+	fsparam_string("pt_hide",	Opt_pt_hide),
+	fsparam_string("pt_allow",	Opt_pt_allow),
+	fsparam_u32("dyn",	Opt_dyn),
+	fsparam_u32("dyn_mem_mb",	Opt_dyn_mem_mb),
+	fsparam_s32("dyn_uptime_off",	Opt_dyn_uptime_off),
+	fsparam_u32("dyn_batt_cap",	Opt_dyn_batt_cap),
+	fsparam_s32("dyn_temp_off",	Opt_dyn_temp_off),
+	fsparam_u32("dyn_gpu_bias",	Opt_dyn_gpu_bias),
+	fsparam_u32("space_mb",		Opt_space_mb),
+	fsparam_u32("space_base_mb",	Opt_space_base_mb),
+	fsparam_u32("space_rsv_mb",	Opt_space_rsv_mb),
+	fsparam_u32("space_enforce",	Opt_space_enforce),
+	fsparam_u32("space_clamp_phys",	Opt_space_clamp_phys),
+	fsparam_string("boot_id",	Opt_boot_id),
+	fsparam_string("uts_release",	Opt_uts_release),
+	fsparam_string("uts_version",	Opt_uts_version),
+	fsparam_string("gpu_node",	Opt_gpu_node),
+	fsparam_string("bat_node",	Opt_bat_node),
 	{}
 };
 
+static const char * const region_scopes[] = {
+	"/system", "/vendor", "/product", "/system_ext",
+	"/vendor_dlkm", "/system_dlkm",
+	"/proc", "/sys",
+	"/data", "/storage",
+};
+
+/* Valid region counts: 6 static, +2 virtual (/proc,/sys), +2 storage (/data,/storage). */
+#define ISO_STATIC_COUNT	6
+#define ISO_PROC_SYS_COUNT	8
+
 struct isolview_opts {
+	char *regions[ARRAY_SIZE(region_scopes)];
+	char *region_bases[ARRAY_SIZE(region_scopes)];
+	unsigned int nr_regions;
+	char *view;
 	char *nodes;
 	char *scope;
 	char *base;
@@ -58,8 +121,112 @@ struct isolview_opts {
 	char *live;
 	char *mntinfo;
 	char *servelist;
-	u32 casefold;	/* 1 表示对整个实例启用 casefold。 */
+	u32 casefold;	/* 1 = 实例面恒归一（FUSE 面手动标记） */
+	char *apk_pkgs[ISO_APK_PKG_MAX];
+	unsigned int nr_apk_pkgs;
+	char *pt_paths[ISO_PT_RULE_MAX];
+	u32 pt_flags[ISO_PT_RULE_MAX];
+	unsigned int nr_pt_rules;
+	char *pt_hides[ISO_PT_HIDE_MAX];
+	unsigned int nr_pt_hides;
+	char *pt_allows[ISO_PT_ALLOW_MAX];
+	unsigned int nr_pt_allows;
+	struct iso_dyn_cfg dyn;
+	struct iso_space space;
+	char *boot_id;
+	char *uts_release;
+	char *uts_version;
+	char *gpu_node;
+	char *bat_node;
 };
+
+static bool isolview_regions_valid(const struct isolview_opts *o)
+{
+	unsigned int i;
+
+	if (!o->nr_regions)
+		return true;
+	if (strcmp(o->scope, "/") || o->casefold ||
+	    (o->nr_regions != ISO_STATIC_COUNT &&
+	     o->nr_regions != ISO_PROC_SYS_COUNT &&
+	     o->nr_regions != ARRAY_SIZE(region_scopes)))
+		return false;
+	for (i = 0; i < o->nr_regions; i++)
+		if (!o->regions[i])
+			return false;
+	return true;
+}
+
+/* region=/scope:/absolute/table, exactly once per selected scope. */
+static int isolview_parse_region(struct isolview_opts *o, char *value)
+{
+	char *path = strchr(value, ':');
+	int idx;
+
+	if (!path || path[1] != '/' || strchr(path + 1, ':'))
+		return -EINVAL;
+	*path++ = '\0';
+	idx = match_string(region_scopes, ARRAY_SIZE(region_scopes), value);
+	if (idx < 0 || o->regions[idx])
+		return -EINVAL;
+	o->regions[idx] = kstrdup(path, GFP_KERNEL);
+	if (!o->regions[idx])
+		return -ENOMEM;
+	o->nr_regions++;
+	return 0;
+}
+
+/* region_base=/scope:/absolute/erofs_mnt, optional per-region content base. */
+static int isolview_parse_region_base(struct isolview_opts *o, char *value)
+{
+	char *path = strchr(value, ':');
+	int idx;
+
+	if (!path || path[1] != '/' || strchr(path + 1, ':'))
+		return -EINVAL;
+	*path++ = '\0';
+	idx = match_string(region_scopes, ARRAY_SIZE(region_scopes), value);
+	if (idx < 0 || o->region_bases[idx])
+		return -EINVAL;
+	o->region_bases[idx] = kstrdup(path, GFP_KERNEL);
+	if (!o->region_bases[idx])
+		return -ENOMEM;
+	return 0;
+}
+
+static int isolview_parse_apk_pkg(struct isolview_opts *o, const char *value)
+{
+	size_t len = strlen(value), i;
+	bool has_dot = false;
+
+	if (!len || len >= 256 || value[0] == '.' || value[len - 1] == '.')
+		return -EINVAL;
+	if (o->nr_apk_pkgs >= ISO_APK_PKG_MAX)
+		return -EINVAL;
+	for (i = 0; i < len; i++) {
+		unsigned char c = value[i];
+
+		if (c == '.') {
+			if (i > 0 && value[i - 1] == '.')
+				return -EINVAL;
+			has_dot = true;
+		} else if (!((c >= 'a' && c <= 'z') ||
+			     (c >= 'A' && c <= 'Z') ||
+			     (c >= '0' && c <= '9') || c == '_')) {
+			return -EINVAL;
+		}
+	}
+	if (!has_dot)
+		return -EINVAL;
+	for (i = 0; i < o->nr_apk_pkgs; i++)
+		if (!strcmp(o->apk_pkgs[i], value))
+			return -EINVAL;
+	o->apk_pkgs[o->nr_apk_pkgs] = kstrdup(value, GFP_KERNEL);
+	if (!o->apk_pkgs[o->nr_apk_pkgs])
+		return -ENOMEM;
+	o->nr_apk_pkgs++;
+	return 0;
+}
 
 static int isolview_parse_param(struct fs_context *fc, struct fs_parameter *param)
 {
@@ -72,10 +239,71 @@ static int isolview_parse_param(struct fs_context *fc, struct fs_parameter *para
 	if (opt < 0)
 		return opt;
 
-	/* casefold=1 对整个实例生效。 */
+	/* casefold=1：实例面恒归一（FUSE 面手动标记，D8-B） */
 	if (opt == Opt_casefold) {
 		o->casefold = result.uint_32;
 		return 0;
+	}
+	switch (opt) {
+	case Opt_dyn:
+		o->dyn.enabled = !!result.uint_32;
+		return 0;
+	case Opt_dyn_mem_mb:
+		if (result.uint_32 > 262144)
+			return -EINVAL;
+		o->dyn.mem_total_mb = result.uint_32;
+		if (result.uint_32)
+			o->dyn.enabled = true;
+		return 0;
+	case Opt_dyn_uptime_off:
+		o->dyn.uptime_off_sec = result.int_32;
+		if (result.int_32)
+			o->dyn.enabled = true;
+		return 0;
+	case Opt_dyn_batt_cap:
+		if (result.uint_32 > 100)
+			return -EINVAL;
+		o->dyn.batt_cap = result.uint_32;
+		if (result.uint_32)
+			o->dyn.enabled = true;
+		return 0;
+	case Opt_dyn_temp_off:
+		o->dyn.temp_off_mc = result.int_32;
+		if (result.int_32)
+			o->dyn.enabled = true;
+		return 0;
+	case Opt_dyn_gpu_bias:
+		if (result.uint_32 > 100)
+			return -EINVAL;
+		o->dyn.gpu_bias = result.uint_32;
+		if (result.uint_32)
+			o->dyn.enabled = true;
+		return 0;
+	case Opt_space_mb:
+		if (result.uint_32 > 16777216U)
+			return -EINVAL;
+		o->space.total_mb = result.uint_32;
+		if (result.uint_32)
+			o->space.enabled = true;
+		return 0;
+	case Opt_space_base_mb:
+		if (result.uint_32 > 16777216U)
+			return -EINVAL;
+		o->space.base_mb = result.uint_32;
+		return 0;
+	case Opt_space_rsv_mb:
+		if (result.uint_32 > 1048576U)
+			return -EINVAL;
+		o->space.rsv_mb = result.uint_32;
+		return 0;
+	case Opt_space_enforce:
+		o->space.enforce = !!result.uint_32;
+		return 0;
+	case Opt_space_clamp_phys:
+		o->space.clamp_phys = !!result.uint_32;
+		return 0;
+	default:
+		break;
 	}
 
 	s = kstrdup(param->string, GFP_KERNEL);
@@ -83,6 +311,122 @@ static int isolview_parse_param(struct fs_context *fc, struct fs_parameter *para
 		return -ENOMEM;
 
 	switch (opt) {
+	case Opt_region:
+		opt = isolview_parse_region(o, s);
+		kfree(s);
+		return opt;
+	case Opt_region_base:
+		opt = isolview_parse_region_base(o, s);
+		kfree(s);
+		return opt;
+	case Opt_apk_pkg:
+		opt = isolview_parse_apk_pkg(o, s);
+		kfree(s);
+		return opt;
+	case Opt_pt: {
+		char *path;
+		u32 flags;
+		unsigned int i;
+
+		if (o->nr_pt_rules >= ISO_PT_RULE_MAX) {
+			kfree(s);
+			return -EINVAL;
+		}
+		opt = isolview_pt_parse_rule(s, &path, &flags);
+		kfree(s);
+		if (opt)
+			return opt;
+		for (i = 0; i < o->nr_pt_rules; i++) {
+			if (!strcmp(o->pt_paths[i], path)) {
+				kfree(path);
+				return -EINVAL;
+			}
+		}
+		o->pt_paths[o->nr_pt_rules] = path;
+		o->pt_flags[o->nr_pt_rules] = flags;
+		o->nr_pt_rules++;
+		return 0;
+	}
+	case Opt_pt_hide: {
+		unsigned int i;
+
+		if (o->nr_pt_hides >= ISO_PT_HIDE_MAX ||
+		    !isolview_pt_valid_path(s)) {
+			kfree(s);
+			return -EINVAL;
+		}
+		for (i = 0; i < o->nr_pt_hides; i++) {
+			if (!strcmp(o->pt_hides[i], s)) {
+				kfree(s);
+				return 0;
+			}
+		}
+		o->pt_hides[o->nr_pt_hides++] = s;
+		return 0;
+	}
+	case Opt_pt_allow: {
+		unsigned int i;
+
+		if (o->nr_pt_allows >= ISO_PT_ALLOW_MAX ||
+		    !isolview_pt_valid_path(s)) {
+			kfree(s);
+			return -EINVAL;
+		}
+		for (i = 0; i < o->nr_pt_allows; i++) {
+			if (!strcmp(o->pt_allows[i], s)) {
+				kfree(s);
+				return 0;
+			}
+		}
+		o->pt_allows[o->nr_pt_allows++] = s;
+		return 0;
+	}
+	case Opt_boot_id:
+		if (!isolview_valid_uuid(s)) {
+			kfree(s);
+			return -EINVAL;
+		}
+		kfree(o->boot_id);
+		o->boot_id = s;
+		break;
+	case Opt_uts_release:
+		if (!s[0] || strlen(s) >= 65 || strchr(s, '\n') || strchr(s, '\r')) {
+			kfree(s);
+			return -EINVAL;
+		}
+		kfree(o->uts_release);
+		o->uts_release = s;
+		break;
+	case Opt_uts_version:
+		if (!s[0] || strlen(s) >= 65 || strchr(s, '\n') || strchr(s, '\r')) {
+			kfree(s);
+			return -EINVAL;
+		}
+		kfree(o->uts_version);
+		o->uts_version = s;
+		break;
+	case Opt_gpu_node:
+		if (!s[0] || strlen(s) >= 64 || strchr(s, '/') || strstr(s, "..") ||
+		    strchr(s, '\n') || strchr(s, '\r')) {
+			kfree(s);
+			return -EINVAL;
+		}
+		kfree(o->gpu_node);
+		o->gpu_node = s;
+		break;
+	case Opt_bat_node:
+		if (!s[0] || strlen(s) >= 64 || strchr(s, '/') || strstr(s, "..") ||
+		    strchr(s, '\n') || strchr(s, '\r')) {
+			kfree(s);
+			return -EINVAL;
+		}
+		kfree(o->bat_node);
+		o->bat_node = s;
+		break;
+	case Opt_view:
+		kfree(o->view);
+		o->view = s;
+		break;
 	case Opt_nodes:
 		kfree(o->nodes);
 		o->nodes = s;
@@ -120,25 +464,54 @@ static int isolview_parse_param(struct fs_context *fc, struct fs_parameter *para
 
 static int isolview_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
-	struct isolview_info *info = dentry->d_sb->s_fs_info;
+	struct inode *inode = d_inode(dentry);
+	struct isolview_backend *be;
 	struct kstatfs live;
 
-	/* 挂载类型、文件系统 ID 和标志取自采集表的 M 行。 */
-	buf->f_type = info->mnt.f_type;
-	buf->f_fsid.val[0] = info->mnt.fsid[0];
-	buf->f_fsid.val[1] = info->mnt.fsid[1];
+	if (!inode || !iso_inode_obj(inode))
+		return -ESTALE;
+	be = iso_inode_obj(inode)->backend;
+
+	/* D-12/14 身份面：挂载身份恒 M 行采集值（type/fsid/flags 涂装） */
+	buf->f_type = be->mnt.f_type;
+	buf->f_fsid.val[0] = be->mnt.fsid[0];
+	buf->f_fsid.val[1] = be->mnt.fsid[1];
 	buf->f_namelen = ISOLVIEW_NAME_MAX;
-	buf->f_flags = info->mnt.f_flags;
+	buf->f_flags = be->mnt.f_flags;
+
+	/* F3: per-view internal virtual storage pool for /data and /storage. */
+	if (be->info->space.enabled && isolview_space_owns(be)) {
+		isolview_space_statfs(be->info, be, buf);
+		return 0;
+	}
+
+	/* Forward statfs for live passthrough rules (e.g. /dev -> tmpfs, /apex). */
+	{
+		struct iso_object *obj = iso_inode_obj(inode);
+		struct path fp;
+
+		if (obj->pt_rule && fwd_get(obj, &fp)) {
+			const struct cred *old = override_creds(be->info->cred);
+			int ret = vfs_statfs(&fp, buf);
+
+			revert_creds(old);
+			path_put(&fp);
+			if (!ret)
+				return 0;
+		}
+	}
 
 	/*
-	 * 容量和 inode 计数取自底层 statfs，查询失败时使用 M 行。
-	 * 将其他容器的增量块数加回 f_bfree 和 f_bavail，
-	 * 保留本容器及系统写入产生的变化。
+	 * 容量/状态面（b+L2，S7 语义回归）：真源直供 Bnow + 外容器加回——
+	 *   bfree_v = Bnow + Σ_加回清单(curspace/4096)
+	 * 单容器隔离：自身写入经 Bnow 显示、外容器写入加回后不可见、
+	 * 系统/框架噪声透出（真机同貌）。bavail 同步加回保持内洽；
+	 * f_files/f_ffree 真值（S8f 原案）。真源不可达降级 M 行采集值。
 	 */
-	if (info->statfs_root.dentry &&
-	    !vfs_statfs(&info->statfs_root, &live)) {
+	if (be->statfs_root.dentry &&
+	    !vfs_statfs(&be->statfs_root, &live)) {
 		long add = isolation_proj_foreign_delta_blocks(
-				info->statfs_root.dentry->d_sb);
+				be->statfs_root.dentry->d_sb);
 
 		if (add < 0)
 			add = 0;
@@ -152,45 +525,56 @@ static int isolview_statfs(struct dentry *dentry, struct kstatfs *buf)
 		return 0;
 	}
 
-	buf->f_bsize = info->mnt.f_bsize;
-	buf->f_blocks = info->mnt.f_blocks;
-	buf->f_bfree = info->mnt.f_bfree;
-	buf->f_bavail = info->mnt.f_bavail;
-	buf->f_files = info->mnt.f_files;
-	buf->f_ffree = info->mnt.f_ffree;
-	buf->f_frsize = info->mnt.f_bsize;
+	buf->f_bsize = be->mnt.f_bsize;
+	buf->f_blocks = be->mnt.f_blocks;
+	buf->f_bfree = be->mnt.f_bfree;
+	buf->f_bavail = be->mnt.f_bavail;
+	buf->f_files = be->mnt.f_files;
+	buf->f_ffree = be->mnt.f_ffree;
+	buf->f_frsize = be->mnt.f_bsize;
 	return 0;
 }
 
 static int isolview_show_options(struct seq_file *m, struct dentry *root)
 {
 	struct isolview_info *info = root->d_sb->s_fs_info;
+	struct isolview_backend *be;
 
 	if (!info)
 		return 0;
-	if (info->nodes_str)
-		seq_show_option(m, "nodes", info->nodes_str);
-	if (info->scope)
-		seq_show_option(m, "scope", info->scope);
-	if (info->delta_abs)
-		seq_show_option(m, "delta", info->delta_abs);
-	if (info->live_str)
-		seq_show_option(m, "live", info->live_str);
+	be = iso_primary(info);
+	if (be->nodes_str)
+		seq_show_option(m, "nodes", be->nodes_str);
+	if (be->scope)
+		seq_show_option(m, "scope", be->scope);
+	if (be->delta_abs)
+		seq_show_option(m, "delta", be->delta_abs);
+	if (be->live_str)
+		seq_show_option(m, "live", be->live_str);
 	if (info->servelist_str)
 		seq_show_option(m, "servelist", info->servelist_str);
-	if (info->casefold_default)
+	if (be->casefold_default)
 		seq_puts(m, ",casefold=1");
+	{
+		unsigned int i;
+
+		for (i = 0; i < info->nr_apk_pkgs; i++)
+			seq_show_option(m, "apk_pkg", info->apk_pkgs[i]);
+		for (i = 0; i < info->nr_pt_rules; i++)
+			seq_show_option(m, "pt", info->pt_rules[i].path);
+	}
 	return 0;
 }
 
 static void isolview_put_super(struct super_block *sb);
 
-/* 仅提供配额目标解析。未转发时因缺少 get_dqblk 返回 -ENOSYS。 */
+/* 配额归属转发（#12）：只挂 resolve 面；get_dqblk=NULL → 无转发回落
+ * ENOSYS（与无 qcop 同款）。判定树归内核，本层只答「真件在哪」 */
 static const struct quotactl_ops isolview_qops = {
 	.resolve_quota_target	= isolview_quota_target,
 };
 
-static const struct super_operations isolview_sops = {
+const struct super_operations isolview_sops = {
 	.statfs		= isolview_statfs,
 	.show_options	= isolview_show_options,
 	.evict_inode	= isolview_evict_inode,
@@ -199,8 +583,22 @@ static const struct super_operations isolview_sops = {
 
 static void isolview_opts_free(struct isolview_opts *o)
 {
+	unsigned int i;
+
 	if (!o)
 		return;
+	for (i = 0; i < ARRAY_SIZE(o->regions); i++) {
+		kfree(o->regions[i]);
+		kfree(o->region_bases[i]);
+	}
+	for (i = 0; i < o->nr_apk_pkgs; i++)
+		kfree(o->apk_pkgs[i]);
+	for (i = 0; i < o->nr_pt_rules; i++)
+		kfree(o->pt_paths[i]);
+	for (i = 0; i < o->nr_pt_hides; i++)
+		kfree(o->pt_hides[i]);
+	for (i = 0; i < o->nr_pt_allows; i++)
+		kfree(o->pt_allows[i]);
 	kfree(o->nodes);
 	kfree(o->scope);
 	kfree(o->base);
@@ -208,40 +606,119 @@ static void isolview_opts_free(struct isolview_opts *o)
 	kfree(o->live);
 	kfree(o->mntinfo);
 	kfree(o->servelist);
+	kfree(o->boot_id);
+	kfree(o->uts_release);
+	kfree(o->uts_version);
+	kfree(o->gpu_node);
+	kfree(o->bat_node);
+	kfree(o->view);
 	kfree(o);
 }
 
-/*
- * 挂载失败与 put_super 共用清理逻辑，包括 view_ns 和 live_root。
- * 结构体由 kzalloc 分配，可跳过未初始化的资源。
- */
+/* A partially initialized backend belongs to info as well. */
+static int isolview_backend_init(struct isolview_backend *be,
+				 struct isolview_info *info,
+				 const char *scope, const char *live,
+				 const char *nodes, const char *base,
+				 const char *delta)
+{
+	int ret;
+
+	be->info = info;
+	be->scope = kstrdup(scope, GFP_KERNEL);
+	if (!be->scope)
+		return -ENOMEM;
+	be->scope_len = strlen(be->scope);
+	be->nodes_str = kstrdup(nodes, GFP_KERNEL);
+	if (!be->nodes_str)
+		return -ENOMEM;
+	if (live) {
+		be->live_str = kstrdup(live, GFP_KERNEL);
+		if (!be->live_str)
+			return -ENOMEM;
+	}
+
+	/* Pin and validate the EROFS content source before importing rows. */
+	if (base) {
+		ret = kern_path(base, LOOKUP_FOLLOW, &be->base_root);
+		if (ret)
+			return ret;
+		if (be->base_root.dentry->d_sb->s_magic != EROFS_SUPER_MAGIC_V1)
+			return -EINVAL;
+	}
+
+	if (live) {
+		struct file *lf;
+
+		ret = kern_path(live, LOOKUP_FOLLOW, &be->live_root);
+		if (ret)
+			return ret;
+		/* Keep the original mount pinned across the root move. */
+		lf = filp_open(live, O_PATH, 0);
+		if (IS_ERR(lf))
+			pr_warn("isolview: filp_open(%s) failed rc=%ld\n",
+				live, PTR_ERR(lf));
+		else
+			be->live_root_file = lf;
+	}
+
+	if (delta) {
+		be->delta_abs = kstrdup(delta, GFP_KERNEL);
+		if (!be->delta_abs)
+			return -ENOMEM;
+		/* The root scope uses the delta directory itself. */
+		if (scope[1] != '\0')
+			be->delta_root_str = kasprintf(GFP_KERNEL, "%s%s",
+							be->delta_abs, scope);
+		else
+			be->delta_root_str = kstrdup(be->delta_abs, GFP_KERNEL);
+		if (!be->delta_root_str)
+			return -ENOMEM;
+	}
+	return 0;
+}
+
+static void isolview_backend_release(struct isolview_backend *be)
+{
+	if (be->delta_root.dentry)
+		path_put(&be->delta_root);
+	if (be->base_root.dentry)
+		path_put(&be->base_root);
+	if (be->statfs_root.dentry)
+		path_put(&be->statfs_root);
+	if (be->live_root.dentry)
+		path_put(&be->live_root);
+	if (be->live_root_file)
+		fput(be->live_root_file);
+	kfree(be->scope);
+	kfree(be->nodes_str);
+	kfree(be->live_str);
+	kfree(be->delta_abs);
+	kfree(be->delta_root_str);
+}
+
+/* Shared by fill_super failure and put_super. Drop nodes before their anchors. */
 static void isolview_info_release(struct isolview_info *info)
 {
+	unsigned int i;
+
 	if (info->view_ns)
-		isolation_view_mnt_ref(info->view_ns, -1);
-	isolview_devmap_free(info);
+		isolation_view_detach(info->view_ns, info->view_cookie);
 	isolview_faces_free(info);
 	isolview_tree_free(info);
 	if (info->cred)
 		put_cred(info->cred);
-	if (info->delta_root.dentry)
-		path_put(&info->delta_root);
-	if (info->base_root.dentry)
-		path_put(&info->base_root);
-	if (info->statfs_root.dentry)
-		path_put(&info->statfs_root);
+	for (i = 0; i < info->nr_backends; i++)
+		isolview_backend_release(&info->backends[i]);
 	if (info->real_root.dentry)
 		path_put(&info->real_root);
-	if (info->live_root.dentry)
-		path_put(&info->live_root);
-	if (info->live_root_file)
-		fput(info->live_root_file);
-	kfree(info->scope);
-	kfree(info->nodes_str);
-	kfree(info->live_str);
-	kfree(info->servelist_str);
-	kfree(info->delta_abs);
-	kfree(info->delta_root_str);
+	isolview_pt_release(info);
+	for (i = 0; i < info->nr_apk_pkgs; i++)
+		kfree(info->apk_pkgs[i]);
+	kfree(info->apk_pkgs);
+	isolview_dyn_exit(info);
+	isolview_snapshot_release(info);
+	isolation_view_res_put(info->res);
 	kfree(info);
 }
 
@@ -260,147 +737,232 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * ramfs_fill_super().  Take ownership immediately so kill_sb()
 	 * never sees the opts as an isolview_info on failure paths. */
 	struct isolview_opts *o = sb->s_fs_info;
+	struct mnt_namespace *ns = current->nsproxy ? current->nsproxy->mnt_ns : NULL;
 	struct isolview_info *info;
+	struct isolview_res *res;
+	struct isolview_backend *be;
+	const char *nodes, *base, *delta, *mntinfo, *servelist;
 	struct inode *root;
+	unsigned int i;
 	int ret;
 
 	sb->s_fs_info = NULL;
-	if (!o || !o->nodes || !o->scope) {
+	if (!ns || !o || !o->scope || o->scope[0] != '/') {
 		isolview_opts_free(o);
 		return -EINVAL;
 	}
 
-	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!isolview_regions_valid(o)) {
+		isolview_opts_free(o);
+		return -EINVAL;
+	}
+	info = kzalloc(struct_size(info, backends, 1 + o->nr_regions), GFP_KERNEL);
 	if (!info) {
 		isolview_opts_free(o);
 		return -ENOMEM;
 	}
+	info->nr_backends = 1 + o->nr_regions;
 	atomic_inc(&active_instances);
 	atomic64_set(&info->new_ino, 0);
 	spin_lock_init(&info->tree_lock);
 	INIT_LIST_HEAD(&info->nodes);
 	INIT_LIST_HEAD(&info->objects);
-	info->scope = kstrdup(o->scope, GFP_KERNEL);
-	if (!info->scope) {
-		ret = -ENOMEM;
-		goto out_err;
-	}
-	info->nodes_str = kstrdup(o->nodes, GFP_KERNEL);
-	if (!info->nodes_str) {
-		ret = -ENOMEM;
-		goto out_err;
-	}
-	if (o->live) {
-		info->live_str = kstrdup(o->live, GFP_KERNEL);
-		if (!info->live_str) {
-			ret = -ENOMEM;
+	/* Borrow immutable defaults until the mount owns its paths. */
+	nodes = o->nodes;
+	base = o->base;
+	delta = o->delta;
+	mntinfo = o->mntinfo;
+	servelist = o->servelist;
+	if (o->view) {
+		res = isolation_view_res_get(o->view);
+		if (IS_ERR(res)) {
+			ret = PTR_ERR(res);
 			goto out_err;
 		}
-	}
-	if (o->servelist) {
-		info->servelist_str = kstrdup(o->servelist, GFP_KERNEL);
-		if (!info->servelist_str) {
-			ret = -ENOMEM;
-			goto out_err;
-		}
-	}
-	info->casefold_default = o->casefold ? 1 : 0;
-
-	/*
-	 * base 指向已挂载的 EROFS。挂载时检查类型，
-	 * 实例存续期间持有路径引用，防止底层挂载被正常卸载。
-	 */
-	if (o->base) {
-		ret = kern_path(o->base, LOOKUP_FOLLOW, &info->base_root);
-		if (ret)
-			goto out_err;
-		if (info->base_root.dentry->d_sb->s_magic !=
-		    EROFS_SUPER_MAGIC_V1) {
+		info->res = res;
+		nodes = nodes ?: res->mntmap;
+		base = base ?: res->baseline;
+		delta = delta ?: res->delta;
+		if ((mntinfo && res->mntinfo && strcmp(mntinfo, res->mntinfo)) ||
+		    (servelist && res->servelist && strcmp(servelist, res->servelist))) {
 			ret = -EINVAL;
 			goto out_err;
 		}
+		mntinfo = mntinfo ?: res->mntinfo;
+		servelist = servelist ?: res->servelist;
 	}
+	if (!nodes) {
+		ret = -EINVAL;
+		goto out_err;
+	}
+	be = iso_primary(info);
+	be->casefold_default = !!o->casefold;
+	ret = isolview_backend_init(be, info, o->scope, o->live, nodes, base, delta);
+	if (ret)
+		goto out_err;
 
-	/* live 指向委托查询使用的底层挂载点。 */
-	if (o->live) {
-		ret = kern_path(o->live, LOOKUP_FOLLOW, &info->live_root);
+	for (i = 0; i < o->nr_regions; i++) {
+		const char *scope = region_scopes[i];
+		const char *live = !strcmp(scope, "/proc") ? "/mnt/.rp" : scope;
+		const char *rbase = o->region_bases[i] ? o->region_bases[i] : base;
+
+		ret = isolview_backend_init(&info->backends[i + 1], info,
+					    scope, live, o->regions[i], rbase, delta);
 		if (ret)
 			goto out_err;
-		/* 持有 live_root 挂载引用，避免移动挂载点时改变查找起点。 */
-		{
-			struct file *lf = filp_open(o->live, O_PATH, 0);
+	}
 
-			if (IS_ERR(lf)) {
-				pr_warn("isolview: filp_open(%s) failed rc=%ld\n",
-					o->live, PTR_ERR(lf));
-				info->live_root_file = NULL;
-			} else {
-				info->live_root_file = lf;
+	ret = isolview_snapshot_load(info, mntinfo, servelist);
+	if (ret)
+		goto out_err;
+	ret = isolview_tree_load(info);
+	if (ret)
+		goto out_err;
+
+	/* Transfer validated /data/app APK package whitelist. */
+	if (o->nr_apk_pkgs) {
+		info->apk_pkgs = kcalloc(o->nr_apk_pkgs, sizeof(char *), GFP_KERNEL);
+		if (!info->apk_pkgs) {
+			ret = -ENOMEM;
+			goto out_err;
+		}
+		for (i = 0; i < o->nr_apk_pkgs; i++) {
+			info->apk_pkgs[i] = o->apk_pkgs[i];
+			o->apk_pkgs[i] = NULL;
+		}
+		info->nr_apk_pkgs = o->nr_apk_pkgs;
+		o->nr_apk_pkgs = 0;
+	}
+
+	/* Transfer pt= rules; auto-register /data/app when apk_pkg= is used alone. */
+	{
+		bool need_apk_rule = info->nr_apk_pkgs > 0;
+		unsigned int total;
+
+		for (i = 0; i < o->nr_pt_rules; i++) {
+			if (!strcmp(o->pt_paths[i], "/data/app"))
+				need_apk_rule = false;
+		}
+		total = o->nr_pt_rules + (need_apk_rule ? 1 : 0);
+		if (total) {
+			info->pt_rules = kcalloc(total, sizeof(*info->pt_rules), GFP_KERNEL);
+			if (!info->pt_rules) {
+				ret = -ENOMEM;
+				goto out_err;
+			}
+			for (i = 0; i < o->nr_pt_rules; i++) {
+				info->pt_rules[i].path = o->pt_paths[i];
+				info->pt_rules[i].flags = o->pt_flags[i];
+				o->pt_paths[i] = NULL;
+			}
+			info->nr_pt_rules = o->nr_pt_rules;
+			o->nr_pt_rules = 0;
+			if (need_apk_rule) {
+				char *ap = kstrdup("/data/app", GFP_KERNEL);
+
+				if (!ap) {
+					ret = -ENOMEM;
+					goto out_err;
+				}
+				info->pt_rules[info->nr_pt_rules].path = ap;
+				info->pt_rules[info->nr_pt_rules].flags =
+					ISO_PT_RO | ISO_PT_CROSS_MNT |
+					ISO_PT_REAL_MMAP | ISO_PT_APK_WHITELIST;
+				info->nr_pt_rules++;
 			}
 		}
 	}
 
-	/* delta 指向增量目录树的根。 */
-	if (o->delta) {
-		info->delta_abs = kstrdup(o->delta, GFP_KERNEL);
-		if (!info->delta_abs) {
+	if (o->nr_pt_hides) {
+		info->pt_hides = kcalloc(o->nr_pt_hides, sizeof(char *), GFP_KERNEL);
+		if (!info->pt_hides) {
 			ret = -ENOMEM;
 			goto out_err;
 		}
-		/* 将带前导斜杠的 scope 追加到 delta_abs。 */
-		if (o->scope[1] != '\0')
-			info->delta_root_str = kasprintf(GFP_KERNEL, "%s%s",
-							info->delta_abs, o->scope);
-		else
-			info->delta_root_str = kstrdup(info->delta_abs,
-						       GFP_KERNEL);
-		if (!info->delta_root_str) {
+		for (i = 0; i < o->nr_pt_hides; i++) {
+			info->pt_hides[i] = o->pt_hides[i];
+			o->pt_hides[i] = NULL;
+		}
+		info->nr_pt_hides = o->nr_pt_hides;
+		o->nr_pt_hides = 0;
+	}
+
+	if (o->nr_pt_allows) {
+		info->pt_allows = kcalloc(o->nr_pt_allows, sizeof(char *), GFP_KERNEL);
+		if (!info->pt_allows) {
 			ret = -ENOMEM;
 			goto out_err;
 		}
+		for (i = 0; i < o->nr_pt_allows; i++) {
+			info->pt_allows[i] = o->pt_allows[i];
+			o->pt_allows[i] = NULL;
+		}
+		info->nr_pt_allows = o->nr_pt_allows;
+		o->nr_pt_allows = 0;
 	}
 
-	/* iso_paint 需要设备映射，必须先于建树完成。 */
-	if (o->mntinfo) {
-		ret = isolview_devmap_load(info, o->mntinfo);
-		if (ret)
-			goto out_err;
-	}
-
-	if (o->servelist) {
-		ret = isolview_serve_load(info, o->servelist);
-		if (ret)
-			goto out_err;
-	}
-	ret = isolview_tree_load(info, o->nodes);
-	if (!ret)
-		ret = isolview_serve_pass(info);	/* 将清单中的委托关系应用到节点。 */
-	isolview_serve_free(info);	/* 释放装载期清单。 */
-	if (ret)
-		goto out_err;
-
-	/*
-	 * 将采集的 ST_RDONLY 映射为超级块只读标志，
-	 * 使 VFS 在 mnt_want_write 阶段返回 -EROFS。
-	 */
-	if (info->mnt.f_flags & ST_RDONLY)
-		sb->s_flags |= SB_RDONLY;
-
-	/* 扫描增量目录时 dentry_open 需要使用此凭据。 */
+	/* cred & pt_init run before serve_pass so O overrides can target pt= subtrees. */
 	info->cred = get_current_cred();
-	/* 绑定增量目录中已存在的内容。 */
-	ret = delta_scan_root(info);
+	ret = isolview_pt_init(info);
 	if (ret)
 		goto out_err;
 
-	/*
-	 * 在视图覆盖底层路径前解析 scope 并持有挂载引用。
-	 * 解析失败时 statfs 使用 M 行的采集值。
-	 */
-	if (kern_path(info->scope, LOOKUP_FOLLOW, &info->statfs_root)) {
-		info->statfs_root.dentry = NULL;
-		info->statfs_root.mnt = NULL;
+	ret = isolview_serve_pass(info);	/* 清单物化，唯一盖章点 */
+	isolview_serve_free(info);
+	if (ret)
+		goto out_err;
+
+	strscpy(info->gpu_node, o->gpu_node ? o->gpu_node : "1f000000.mali",
+		sizeof(info->gpu_node));
+	strscpy(info->bat_node, o->bat_node ? o->bat_node : "google,battery",
+		sizeof(info->bat_node));
+
+	info->dyn = o->dyn;
+	ret = isolview_dyn_init(info);
+	if (ret)
+		goto out_err;
+
+	if (o->boot_id) {
+		strscpy(info->view_boot_id, o->boot_id,
+			sizeof(info->view_boot_id));
+		ret = isolview_boot_id_init(info);
+		if (ret)
+			goto out_err;
 	}
+	if (o->uts_release)
+		strscpy(info->uts_release, o->uts_release,
+			sizeof(info->uts_release));
+	if (o->uts_version)
+		strscpy(info->uts_version, o->uts_version,
+			sizeof(info->uts_version));
+
+	/* Only a uniformly read-only tree can use the superblock barrier.
+	 * Never clear a caller-supplied SB_RDONLY on a mixed mount.
+	 */
+	for (i = 0; i < info->nr_backends; i++) {
+		if (i <= ISO_STATIC_COUNT && info->nr_backends > 1 &&
+		    !(info->backends[i].mnt.f_flags & ST_RDONLY)) {
+			ret = -EINVAL;
+			goto out_err;
+		}
+		if (!(info->backends[i].mnt.f_flags & ST_RDONLY))
+			break;
+	}
+	if (i == info->nr_backends)
+		sb->s_flags |= SB_RDONLY;
+	/* 物化对账：扫 delta 目录绑定既有内容（挂载期禁旁路契约的起点） */
+	for (i = 0; i < info->nr_backends; i++) {
+		struct isolview_backend *region = &info->backends[i];
+
+		ret = delta_scan_root(region);
+		if (ret)
+			goto out_err;
+		if (kern_path(region->scope, LOOKUP_FOLLOW, &region->statfs_root))
+			region->statfs_root = (struct path){};
+	}
+
+	info->space = o->space;
+	isolview_space_init(info);
 
 	sb->s_magic = ISOLVIEW_MAGIC;
 	sb->s_op = &isolview_sops;
@@ -423,29 +985,30 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 		goto out_err;
 	}
 
-	/*
-	 * 所有可能失败的步骤完成后才将 s_dev 切换为采集值。
-	 * kill_sb 必须先恢复原匿名设备号，供 kill_anon_super 释放。
-	 */
+	/* D-12: instance identity is the captured mount identity.  The
+	 * anon dev handed out by get_anon_bdev must be given back under
+	 * its own number at kill_sb (kill_anon_super frees s_dev).
+	 * 涂装起为最后失败点之后——out_err 不涉 s_dev（kill_sb 入口还原）。 */
 	info->anon_dev = sb->s_dev;
-	sb->s_dev = MKDEV(info->mnt.dev_major, info->mnt.dev_minor);
-	strscpy(sb->s_id, info->mnt.s_id, sizeof(sb->s_id));
-	/* 在移动挂载点之前保存原根目录，失败时基础层配额转发返回 -ENOSYS。 */
+	sb->s_dev = MKDEV(be->mnt.dev_major, be->mnt.dev_minor);
+	strscpy(sb->s_id, be->mnt.s_id, sizeof(sb->s_id));
+	/* 真根捕获（#12）：T6 装配 mount 早于 mount --move，此刻 / 即真根。
+	 * 捕获失败则 base 件 quota 转发回落 ENOSYS */
 	if (kern_path("/", 0, &info->real_root))
 		info->real_root.dentry = NULL;
 	sb->s_qcop = &isolview_qops;
 	sb->s_quota_types = (1 << USRQUOTA) | (1 << GRPQUOTA) | (1 << PRJQUOTA);
-	/* Pin this ns as a view so identity replay
-	 * is live for readers here (registered or not).  Held ref is dropped
-	 * in put_super; the view entry pins mnt_ns meanwhile. */
-	info->view_ns = current->nsproxy ? current->nsproxy->mnt_ns : NULL;
-	if (info->view_ns)
-		isolation_view_mnt_ref(info->view_ns, 1);
+	/* Once s_root exists, vfs_get_super() tears down a failed mount
+	 * through kill_sb. Only a successful attach owns a matching detach.
+	 */
+	ret = isolation_view_attach(ns, info->res, &info->view_cookie);
+	if (!ret)
+		info->view_ns = ns;
 	isolview_opts_free(o);
-	return 0;
+	return ret;
 
 out_err:
-	/* 与 put_super 共用资源释放路径。 */
+	/* 失败路径与 put_super 共用同一 teardown——清理体无从漂移 */
 	sb->s_fs_info = NULL;
 	isolview_opts_free(o);
 	isolview_info_release(info);
@@ -459,7 +1022,7 @@ static int isolview_get_tree(struct fs_context *fc)
 
 static void isolview_free_fc(struct fs_context *fc)
 {
-	/* 挂载选项与 fill_super 共用释放逻辑。 */
+	/* 与 fill_super 同一 opts teardown（单一真相源，补漏 live/mntinfo/servelist） */
 	isolview_opts_free(fc->s_fs_info);
 }
 
@@ -480,17 +1043,20 @@ static int isolview_init_fs_context(struct fs_context *fc)
 	return 0;
 }
 
-/*
- * 由 kill_anon_super 执行卸载，put_super 在 inode 驱逐后释放私有数据，
- * 确保驱逐期间 i_private 仍有效。
- */
+/* teardown 模型对齐 ovl（fs/overlayfs/super.c）：
+ * - kill_anon_super（super.c:2214 形态）绕开 d_genocide 簿记环；
+ * - fs 私有数据由 put_super 在 shrink/evict 之后收（ovl_put_super 形态，
+ *   super.c:431），teardown 期 i_private 不悬垂（所有权表 §4#1）。 */
 static void isolview_put_super(struct super_block *sb)
 {
 	struct isolview_info *info = sb->s_fs_info;
 
 	if (info) {
 		sb->s_fs_info = NULL;
-		/* 设备号已在 kill_sb 入口恢复。 */
+		/* s_dev 还原已在 kill_sb 入口（kill_anon_super 先抓号）。
+		 * teardown 与 fill_super 失败路径共用 isolview_info_release（B）：
+		 * view_ns drop / devmap / faces / tree / cred / 五 path_put（含
+		 * 此前成功路径也漏的 live_root）/ 三 kfree。 */
 		isolview_info_release(info);
 	}
 }
@@ -500,13 +1066,14 @@ static void isolview_kill_sb(struct super_block *sb)
 	struct isolview_info *info = sb->s_fs_info;
 
 	/*
-	 * kill_anon_super 在关闭超级块之前读取 s_dev，
-	 * 必须先恢复分配时的匿名设备号。
+	 * kill_anon_super 先抓 dev=s_dev 再 shutdown（super.c:1130），
+	 * 还原必须在入口做：s_dev 此刻是采集值（D-12 涂装），放行会
+	 * free 错号（ida_free(20) WARN / 与他实例互踩）。
 	 */
 	if (info)
 		sb->s_dev = info->anon_dev;
 	kill_anon_super(sb);
-	/* Failed fills already dropped their count in out_err. */
+	/* Pre-root failures already dropped their count in out_err. */
 	if (info)
 		atomic_dec(&active_instances);
 }
@@ -519,7 +1086,7 @@ static struct file_system_type isolview_fs_type = {
 	.owner		= THIS_MODULE,
 };
 
-/* ========== instance readout iterator ==========
+/* ========== instance readout iterator (D件) ==========
  * Walk live isolview instances mounted into @ns and report each one's
  * mount-option identity (scope, base, delta) plus its anon dev.  Zero
  * ownership crossing: every field is the info's own, read while the
@@ -539,27 +1106,62 @@ static void isol_iter_one(struct super_block *sb, void *p)
 	struct isol_iter_arg *a = p;
 	struct isolview_info *info = sb->s_fs_info;
 	struct isolview_inst_info inst;
-	char *bbuf, *bstr = "";
+	struct isolview_backend *be;
+	char *bbuf, *bstr;
+	char dyn_buf[96], space_buf[96];
 
 	if (!info || info->view_ns != a->ns)
 		return;
-	bbuf = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (bbuf && info->base_root.dentry) {
-		char *r = d_path(&info->base_root, bbuf, PATH_MAX);
+	/* One I row per logical scope. Shared anon dev identifies one mount. */
+	for (be = info->backends; be < info->backends + info->nr_backends; be++) {
+		bstr = "";
+		bbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+		if (bbuf && be->base_root.dentry) {
+			char *r = d_path(&be->base_root, bbuf, PATH_MAX);
 
-		if (!IS_ERR(r))
-			bstr = r;
+			if (!IS_ERR(r))
+				bstr = r;
+		}
+		inst.sdev = info->anon_dev;
+		inst.scope = be->scope ? be->scope : "";
+		inst.base = bstr;
+		inst.delta = be->delta_abs ? be->delta_abs : "";
+		inst.nodes = be->nodes_str ? be->nodes_str : "";
+		inst.live = be->live_str ? be->live_str : "";
+		inst.servelist = info->servelist_str ? info->servelist_str : "";
+		if (be == info->backends) {
+			inst.boot_id = info->view_boot_id;
+			if (info->dyn.enabled)
+				snprintf(dyn_buf, sizeof(dyn_buf),
+					 "1,%u,%lld,%u,%d,%u",
+					 info->dyn.mem_total_mb,
+					 (long long)info->dyn.uptime_off_sec,
+					 info->dyn.batt_cap,
+					 info->dyn.temp_off_mc,
+					 info->dyn.gpu_bias);
+			else
+				dyn_buf[0] = '\0';
+			if (info->space.enabled)
+				snprintf(space_buf, sizeof(space_buf),
+					 "1,%u,%u,%u,%u,%u",
+					 info->space.total_mb,
+					 info->space.base_mb,
+					 info->space.rsv_mb,
+					 info->space.enforce ? 1U : 0U,
+					 info->space.clamp_phys ? 1U : 0U);
+			else
+				space_buf[0] = '\0';
+			inst.dyn = dyn_buf;
+			inst.space = space_buf;
+		} else {
+			inst.boot_id = "";
+			inst.dyn = "";
+			inst.space = "";
+		}
+		a->n++;
+		a->fn(&inst, a->ctx);
+		kfree(bbuf);
 	}
-	inst.sdev = info->anon_dev;
-	inst.scope = info->scope ? info->scope : "";
-	inst.base = bstr;
-	inst.delta = info->delta_abs ? info->delta_abs : "";
-	inst.nodes = info->nodes_str ? info->nodes_str : "";
-	inst.live = info->live_str ? info->live_str : "";
-	inst.servelist = info->servelist_str ? info->servelist_str : "";
-	a->n++;
-	a->fn(&inst, a->ctx);
-	kfree(bbuf);
 }
 
 int isolview_iter_instances(struct mnt_namespace *ns,
@@ -576,6 +1178,38 @@ int isolview_iter_instances(struct mnt_namespace *ns,
 }
 EXPORT_SYMBOL_GPL(isolview_iter_instances);
 
+struct isol_pkg_find {
+	const char *pkg;
+	struct mnt_namespace *ns;
+};
+
+static void isol_find_pkg_one(struct super_block *sb, void *arg)
+{
+	struct isol_pkg_find *f = arg;
+	struct isolview_info *info = sb->s_fs_info;
+	unsigned int i;
+
+	if (f->ns || !info || !info->view_ns)
+		return;
+	for (i = 0; i < info->nr_apk_pkgs; i++) {
+		if (info->apk_pkgs[i] && !strcmp(info->apk_pkgs[i], f->pkg)) {
+			f->ns = info->view_ns;
+			return;
+		}
+	}
+}
+
+struct mnt_namespace *isolview_find_ns_for_pkg(const char *pkg)
+{
+	struct isol_pkg_find f = { .pkg = pkg, .ns = NULL };
+
+	if (!pkg || !*pkg)
+		return NULL;
+	iterate_supers_type(&isolview_fs_type, isol_find_pkg_one, &f);
+	return f.ns;
+}
+EXPORT_SYMBOL_GPL(isolview_find_ns_for_pkg);
+
 static int __init isolview_init(void)
 {
 	return register_filesystem(&isolview_fs_type);
@@ -591,3 +1225,31 @@ module_exit(isolview_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("isolview identity superblock (base+delta single-source view)");
+
+bool isolview_uts_fill(struct new_utsname *name)
+{
+	struct path root;
+	struct super_block *sb;
+	struct isolview_info *info;
+	bool applied = false;
+
+	if (!current->fs || !name)
+		return false;
+	get_fs_root(current->fs, &root);
+	sb = root.mnt ? root.mnt->mnt_sb : NULL;
+	if (sb && sb->s_op == &isolview_sops) {
+		info = sb->s_fs_info;
+		if (info && (info->uts_release[0] || info->uts_version[0])) {
+			if (info->uts_release[0])
+				strscpy(name->release, info->uts_release,
+					sizeof(name->release));
+			if (info->uts_version[0])
+				strscpy(name->version, info->uts_version,
+					sizeof(name->version));
+			applied = true;
+		}
+	}
+	path_put(&root);
+	return applied;
+}
+EXPORT_SYMBOL_GPL(isolview_uts_fill);

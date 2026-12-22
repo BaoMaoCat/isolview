@@ -8,7 +8,7 @@
 
 ## 1. 正交委托状态（`fwd_state`）
 
-与本地生命周期（`NODE_BASE` / `NODE_DELTA` 等）正交，每个 `iso_object` 还维护一个宿主对象委托状态 `fwd_state`（[isolview.h](../fs/isolview/isolview.h#L43-L54)）：
+与本地生命周期（`NODE_BASE` / `NODE_DELTA` 等）正交，每个 `iso_object` 还维护一个宿主对象委托状态 `fwd_state`（[isolview.h](../fs/isolview/isolview.h)）：
 
 | 状态 | 绑定宿主对象 | 行为语义 |
 | --- | --- | --- |
@@ -34,7 +34,7 @@
 
 ## 3. 读者门控与身份面回放
 
-内核通过无锁、原子上下文安全的谓词 [isolation_view_reader()](../kernel/isolation.c#L1434-L1452) 判断当前进程是否位于任意已注册或已挂载的 `isolview` 挂载命名空间内：
+内核通过无锁、原子上下文安全的谓词 [isolation_view_reader()](../kernel/isolation.c) 判断当前进程是否位于任意已注册或已挂载的 `isolview` 挂载命名空间内：
 
 - **视图内读者**（目标应用，或通过 `nsenter` 进入视图命名空间的观测进程）：看到回放后的身份面。
 - **宿主侧读者**：继续看到宿主的真实状态，便于对照与运维。
@@ -44,9 +44,9 @@
 | 身份面 | 实现位置 | 视图内读者看到的值 |
 | --- | --- | --- |
 | `stat` / `st_dev` | `fs/stat.c`、`isolview_inode_dev()` | 由 `mntinfo=` 构建的 `devmap` 返回对应真实挂载点的采集设备号，而不是 `isolview` 匿名超级块设备号。 |
-| `statfs` | [super.c](../fs/isolview/super.c#L121-L165) | `f_type`、`f_fsid`、`f_flags` 恒取采集表 M 行；容量字段优先读宿主实时 `statfs` 并叠加 `/proc/isolation/proj` 登记的外部容器增量块数（使其他容器写入对本视图不可见），真源不可达时降级回 M 行采集值。 |
+| `statfs` | [super.c](../fs/isolview/super.c)、[space.c](../fs/isolview/space.c) | 启用容量池时使用视图容量配置，透传路径可委托后端。传统路径使用采集表与实时统计。 |
 | `mnt_id` | `fs/proc/fd.c`、`fs/stat.c`、`isolation_golden_mnt_id()` | 视图内读者看到 `devmap` 登记的采集 `mnt_id`，宿主读者看到真实 `mnt_id`。 |
-| `mounts` / `mountinfo` / `mountstats` | `servelist` `I` 行 | 均回放采集原文（早期 `mounts` 由 `mountinfo` 投影合成的方案已废除，现直接按真机 `/proc/self/mounts` 原文补采）。 |
+| `mounts` / `mountinfo` / `mountstats` | 视图基线与运行时挂载信息 | 结果取决于节点内容源与挂载映射，部分字段在装配或读取时生成。 |
 | `uname(2)` | `kernel/sys.c`、`isolation_uts_fill()` | 若已通过 `/proc/isolation/uts` 写入基准版本串，视图内读者获取冻结后的内核版本信息。 |
 | SELinux 标签 | `fs/isolview/xattr.c` | 按优先级来源管理（`ISO_LABEL_T0` 采集冻结 / `ISO_LABEL_BIRTH` 继承 / `ISO_LABEL_LIVE` 活体刷新 / `ISO_LABEL_SET` 显式 `setxattr`），不从 delta 底层文件自身的域标签反填。 |
 

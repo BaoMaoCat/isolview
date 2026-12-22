@@ -20,16 +20,17 @@
 
 目标应用如何进入隔离视图由 `kernel/isolation.c` 与 `kernel/isolation_container.c` 协同完成：
 
-1. **命名空间预装配（用户态完成）**：高权限用户在挂载命名空间内完成所有 `isolview` 实例挂载与必要绑定后，通过 `/proc/isolation/ns` 注册该命名空间。
-2. **策略配置**：通过 `/proc/isolation/config` 配置目标 UID 与命名空间的映射（支持 `<uid>` 单容器简写或 `<uid> <ns_inum>` 多容器映射）。
+1. 管理端在私有挂载命名空间内装配根实例、逻辑区域、应用私有挂载和独立外部存储。
+2. 命名视图通过 `/proc/isolation/views` 定义视图并绑定 UID。旧流程使用 `ns` 和 `config`。
 3. **触发切入**：`kernel/sys.c` 在 `__sys_setresuid()` 提交新凭证后调用 `isolation_handle_setid()`。内核仅对 Zygote 子进程生效，查表命中后调用 `isolation_switch_mntns()` 切换任务的 `mnt_ns` 并同步更新 `fs->root` / `fs->pwd`（不涉及在应用域执行 `mount` 系统调用，避免触发 SELinux mount 能力限制）。
 
-`/proc/isolation/` 目录在源码中提供 6 个控制与观测接口（[isolation.c](../kernel/isolation.c#L1482-L1511)）：
+`/proc/isolation/` 目录在源码中提供 7 个控制与观测接口（[isolation.c](../kernel/isolation.c)）：
 
 | 接口 | 权限 | 用途 |
 | --- | --- | --- |
 | `config` | `0600` | 读写目标 UID 与基准配置策略 |
 | `ns` | `0200` | 注册 / 注销已装配的视图 mount namespace |
+| `views` | `0600` | 命名视图的 define、bind、unbind、drop 与查询 |
 | `proj` | `0200` | 登记外部容器配额项目，用于 `statfs` 容量扣除/回补 |
 | `uts` | `0200` | 写入视图内 `uname(2)` 回放用的内核版本字符串 |
 | `status` | `0400` | 只读查看已注册视图、活跃 `isolview` 实例与挂载参数 |
@@ -41,14 +42,14 @@
 
 ### 3.1 路径边与身份体分离
 
-源码将目录树拆分为两层结构（[isolview.h](../fs/isolview/isolview.h#L98-L175)）：
+源码将目录树拆分为两层结构（[isolview.h](../fs/isolview/isolview.h)）：
 
 - **`struct iso_node`（路径边）**：表示父目录下的一个名字条目（红黑树子节点），不直接保存文件内容与生命周期状态。重命名时仅调整树边，无需递归重写子树路径字符串。
 - **`struct iso_object`（身份体）**：保存元数据（`ino`、`nid`、`mode`、`uid/gid`、时间戳、`dev`、SELinux 标签）、子节点红黑树、`state`、`delta_d` 绑定与 `fwd` 委托引用。硬链接或别名边共享同一个 `iso_object`，由 `home` 指向规范边，`inode->i_private` 绑定 `iso_object` 而非 `iso_node`，避免删除规范名时产生悬垂指针。
 
 ### 3.2 节点生命周期状态（`enum node_state`）
 
-每个 `iso_object` 通过单值状态机管理本地生命周期（[isolview.h](../fs/isolview/isolview.h#L35-L41)）：
+每个 `iso_object` 通过单值状态机管理本地生命周期（[isolview.h](../fs/isolview/isolview.h)）：
 
 | 状态 | 含义 |
 | --- | --- |
@@ -64,9 +65,9 @@
 
 ### 3.3 T0 快照只读边界（与 overlayfs 的关键区别）
 
-当前实现**并不是**通用的 overlayfs 写时拷贝（copy-up）语义，而是对 T0 快照施加了明确的不变约束（[isolview.h](../fs/isolview/isolview.h#L203-L221)）：
+当前实现**并不是**通用的 overlayfs 写时拷贝（copy-up）语义，而是对 T0 快照施加了明确的不变约束（[isolview.h](../fs/isolview/isolview.h)）：
 
-- **T0 内容文件只读（`t0_content_ro`）**：带有 EROFS 内容索引（`nid != 0`）的快照文件，在权限检查与物化阶段直接返回 `-EROFS`，不支持对既有快照内容文件直接覆写或 copy-up。
+- **T0 内容文件只读（`t0_content_ro`）**：具有 EROFS 索引、基线内容或动态内容来源的 T0 文件，在权限检查与物化阶段直接返回 `-EROFS`，不支持对既有快照内容文件直接覆写或 copy-up。
 - **T0 名称不可变（`t0_name_immutable`）**：状态为 `NODE_BASE` 或 `NODE_BASE_DELTA` 的既有条目，在 `unlink` / `rmdir` / `rename` / `link` 操作中返回 `-EROFS`。
 - **增量层承接范围**：在 T0 目录（`nid == 0`）下新建的文件、目录、符号链接与硬链接落入 `delta` 目录（`NODE_DELTA`，分配 `1ULL << 32` 以上的合成 `ino` 以隔离 32 位采集 `ino`）；这些 delta 对象支持正常的读写、改名、xattr、删除等操作。
 
@@ -74,10 +75,11 @@
 
 ## 4. 挂载选项与内核集成点
 
-`isolview` 使用 `fs_context` 解析 8 个挂载参数（[super.c](../fs/isolview/super.c#L41-L51)）：
+挂载参数由 [super.c](../fs/isolview/super.c) 解析。
 
 - **必需**：`nodes=`（采集节点表路径）、`scope=`（本实例负责的逻辑根路径，如 `/data` 或 `/`）。
-- **可选**：`base=`（已挂载的 EROFS 只读镜像根）、`delta=`（独立可写目录）、`live=`（活体委托根，如真实 procfs）、`mntinfo=`（用于构建 `devmap` 与 `golden mnt_id` 的采集 mountinfo）、`servelist=`（透传与身份面策略清单）、`casefold=1`（开启实例级大小写/零宽字符归一）。
+- **区域**：根实例可按顺序接入 6 个静态区域，再成对加入 /proc、/sys 和 /data、/storage。对应参数为 `region`、`region_base`。逻辑区域共享根实例的超级块。
+- **来源与策略**：`view` 指定视图名，`base`、`delta`、`live`、`mntinfo` 和 `servelist` 描述内容与元数据来源。`pt`、`pt_allow`、`pt_hide` 控制透传范围。容量和动态内容参数见 `space_*` 与 `dyn*`。外部存储另由 [Rust 守护进程](../android-app/storage/README.md) 装配。
 
 除了 `fs/isolview/` 和 `kernel/isolation*.c`，6.1.172 完整补丁还在既有内核子系统中接入了以下最小钩子：
 

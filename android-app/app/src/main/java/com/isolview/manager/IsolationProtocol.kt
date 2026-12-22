@@ -26,7 +26,9 @@ internal data class IsolationMountInstance(
     val nodes: String = "",
     val live: String = "",
     val servelist: String = "",
-    val hasExtendedFields: Boolean = false,
+    val bootId: String = "",
+    val dynSpec: String = "",
+    val spaceSpec: String = "",
 )
 
 internal data class IsolationView(val namespaceInode: Long, val registered: Boolean, val mountRefs: Long)
@@ -47,8 +49,23 @@ internal data class IsolationStatus(
     val unboundTargetCount get() = configTargets - bindings.size
 }
 
+internal data class NamedView(
+    val name: String, val base: String, val nodes: String, val delta: String,
+    val apps: Int, val refs: Int,
+)
+
 internal object IsolationProtocol {
-    const val STATUS_VERSION = "v2"
+    fun parseViews(text: String): Map<String, NamedView> = buildMap {
+        for (line in text.lineSequence().filter { it.isNotBlank() }) {
+            val f = line.split('\t')
+            require(f.size == 6 && f.take(4).none { it.isBlank() }) { "视图定义列数或内容错误" }
+            require(f[4].startsWith("apps=") && f[5].startsWith("refs="))
+            val row = NamedView(f[0], f[1], f[2], f[3], f[4].substring(5).toInt(), f[5].substring(5).toInt())
+            require(row.apps >= 0 && row.refs > 0 && put(row.name, row) == null) { "重复或无效的视图定义" }
+        }
+    }
+
+    const val STATUS_VERSION = "v3"
     private val whitespace = Regex("[ \\t]+")
     private const val BaselineMarker = "#BASELINE"
     private val baselineLine = Regex("(?m)^[ \\t]*#BASELINE[ \\t]*\\r?$")
@@ -167,27 +184,19 @@ internal object IsolationProtocol {
         require(parts.size == 2) { "Invalid mount instance device" }
         parts.forEach { number(it) }
         val paths = value.substringAfter(' ', "").split('\t')
-        require((paths.size == 6 || paths.size == 3) && paths[0].isNotEmpty()) { "Invalid mount instance paths" }
-        return if (paths.size == 6) {
-            IsolationMountInstance(
-                device = device,
-                scope = paths[0],
-                base = paths[1],
-                delta = paths[2],
-                nodes = paths[3],
-                live = paths[4],
-                servelist = paths[5],
-                hasExtendedFields = true,
-            )
-        } else {
-            IsolationMountInstance(
-                device = device,
-                scope = paths[0],
-                base = paths[1],
-                delta = paths[2],
-                hasExtendedFields = false,
-            )
-        }
+        require(paths.size == 9 && paths[0].isNotEmpty()) { "Invalid mount instance paths (expected 9 columns)" }
+        return IsolationMountInstance(
+            device = device,
+            scope = paths[0],
+            base = paths[1],
+            delta = paths[2],
+            nodes = paths[3],
+            live = paths[4],
+            servelist = paths[5],
+            bootId = paths[6],
+            dynSpec = paths[7],
+            spaceSpec = paths[8],
+        )
     }
 
     private fun parseView(columns: List<String>, start: Int): IsolationView {

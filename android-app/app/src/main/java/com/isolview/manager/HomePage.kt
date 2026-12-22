@@ -35,13 +35,13 @@ internal enum class HomeState(val title: String) {
 
 internal data class HomeStatus(val state: HomeState, val summary: String)
 
-internal fun homeStatus(read: DeviceRead<IsolationStatus>?): HomeStatus {
+internal fun homeStatus(read: DeviceRead<IsolationStatus>?, named: Collection<Long> = emptySet()): HomeStatus {
     val status = when (read) {
         null -> return HomeStatus(HomeState.Checking, "正在读取内核状态")
         is DeviceRead.Unavailable -> return HomeStatus(HomeState.Unavailable, "请前往诊断页查看详情")
         is DeviceRead.Available -> read.data
     }
-    val active = status.views.filter { it.registered && it.mountRefs > 0 }.map { it.namespaceInode }.toSet()
+    val active = status.views.filter { (it.registered || it.namespaceInode in named) && it.mountRefs > 0 }.map { it.namespaceInode }.toSet()
     if (active.isEmpty()) return HomeStatus(HomeState.Idle, "暂无运行中的视图")
     val bound = status.bindings.count { it.view.namespaceInode in active }
     return if (bound < status.configTargets) {
@@ -54,7 +54,7 @@ internal fun homeStatus(read: DeviceRead<IsolationStatus>?): HomeStatus {
 private val HomeShape = RoundedCornerShape(16.dp)
 
 internal fun LazyListScope.homeItems(snapshot: DeviceSnapshot?) {
-    item("home-status") { HomeStatusCard(homeStatus(snapshot?.status)) }
+    item("home-status") { HomeStatusCard(homeStatus(snapshot?.status, snapshot?.holders?.values.orEmpty())) }
     item("home-versions") {
         val context = LocalContext.current
         val version = remember(context) {

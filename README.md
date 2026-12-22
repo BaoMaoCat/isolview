@@ -2,6 +2,8 @@
 
 版权所有 (C) 2026 BaoMaoCat。
 
+> **当前源码基线为开发内核 #176 的文件视图部分，配套命名视图管理端和独立存储守护进程。** 已发布的 `v0.1.0-preview` 镜像、APK 和 run-101 数据对应旧版。请按[集成说明](docs/integration.md)成套构建和验证，勿将旧版二进制与当前源码混用。
+
 `isolview` 是一个面向 Android 内核（6.1 GKI）的文件系统视图隔离实验项目。它通过独立的挂载命名空间与自定义内核文件系统 `isolview`，把目标应用看到的文件树拆成三层：
 
 - **只读快照层（base）**：由采集表与只读 EROFS 镜像提供既有文件的元数据与内容（T0 快照项默认不可改写或改名）。
@@ -16,7 +18,8 @@
 
 - **实验性源码预览**：本仓库面向内核研究与实验复现，不是可直接刷入的成品发行版，也不适合用于保护真实业务数据。
 - **验证范围有限**：目前仅在 Pixel 8 Pro 的指定 6.1 内核环境下做过有限的功能与性能测试。
-- **分发范围**：本仓库包含 6.1.172 内核隔离源码、[完整集成补丁](patches/isolview-6.1.172.patch)、配套采集/镜像/策略工具及实测基准数据。[Android 管理端](android-app/README.md)提供源码与构建说明，预览 APK 在 Releases 提供。
+- **分发范围**：仓库包含 6.1.172 [集成补丁](patches/README.md)、内核源码快照、[管理端](android-app/README.md)、[Rust 存储守护进程](android-app/storage/README.md)及采集和镜像工具。APK 不包含守护进程。
+- **存储边界**：文件路径访问和 Android 系统服务代办操作走不同的路径。视图内删除外部缓存目录后，调用 `getExternalCacheDir()` 可能在宿主创建目录并修改宿主包目录的项目编号和默认 ACL。请只用可恢复的测试数据。
 - **维护边界**：项目聚焦于 Android 文件系统视图与读写分层机制本身，不针对任何第三方应用的风控或检测机制提供绕过支持。
 
 ---
@@ -27,10 +30,11 @@
 Zygote 子进程执行 setresuid()
    │  kernel/sys.c -> isolation_handle_setid()
    ▼
-匹配 /proc/isolation/config 策略 → 切入 /proc/isolation/ns 已注册的 mount namespace
+匹配命名视图的 UID 绑定 → 切入对应挂载命名空间
    │
    ▼
-isolview 文件系统（每个挂载范围一个 superblock 实例）
+isolview 根实例（可同时管理多个逻辑区域）
+   ├── /storage/emulated → 独立 FUSE 挂载，使用每个视图自己的后端
    ├── 快照节点（NODE_BASE）        只读元数据来自采集表，文件内容委托 EROFS（nid）
    ├── 增量层（NODE_DELTA 等）      新建与目录变异落入独立 delta 目录，不写宿主原路径
    ├── 委托层（FWD_LIVE / PERM / ALIAS）按策略表与挂载选项决定活体透传或权限委托
@@ -43,9 +47,10 @@ isolview 文件系统（每个挂载范围一个 superblock 实例）
 
 ```text
 isolview/
-├── android-app/       Android 管理端、单元测试与独立 Gradle 工程（AGPL-3.0-only）
+├── android-app/       Android 管理端与单元测试
+│   └── storage/       独立 Rust 工程、存储策略与修改过的 fuser
 ├── docs/              架构说明、透传与身份回放、装配参考与性能基准（含 6.1.172 实测数据）
-├── fs/isolview/       isolview 内核文件系统实现（super/tree/namei/inode/file/xattr/delta）
+├── fs/isolview/       文件系统实现、区域委托、动态内容与容量记账
 ├── kernel/            UID 触发、/proc/isolation/* 控制面与 mount-ns 切入（isolation*.c）
 ├── include/linux/     内核对外头文件（isolation.h / isolation_table.h / isolation_carrier.h）
 ├── patches/           6.1.172 完整集成补丁及应用说明
@@ -73,7 +78,7 @@ isolview/
 - [实验装配与维护参考](docs/integration.md)
 - [设备侧 SELinux 规则](sepolicy.rule)及[适用范围](docs/integration.md#selinux)
 - [补丁说明与应用方式](patches/README.md)
-- [性能测试报告](docs/benchmark.md)（2026-12-14 · run-101，含视图配对数据和独立宿主复测）
+- [性能测试与待复测项](docs/benchmark.md) · [#176 文件视图和公共存储实测](docs/benchmarks/2026-12-22/README.md) · [历史 run-101 数据](docs/benchmarks/2026-12-14/)
 
 ---
 
@@ -82,7 +87,8 @@ isolview/
 | 范围 | 许可证 |
 | --- | --- |
 | 内核、补丁与配套工具中的项目自有代码 | [GPL-2.0-only](LICENSE) |
-| `android-app/` 中的管理端自有代码及测试 | [AGPL-3.0-only](android-app/LICENSE) |
+| `android-app/` 中的管理端、存储守护进程自有代码及测试 | [AGPL-3.0-only](android-app/LICENSE) |
+| 修改过的 fuser 0.22.0 | [MIT](android-app/storage/vendor/fuser/LICENSE.md) |
 
 第三方组件保留原有许可。Kyant 的液态玻璃组件及其改编文件沿用 Apache-2.0，详见[前端声明](android-app/NOTICE)和[仓库声明](NOTICE)。
 

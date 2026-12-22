@@ -1,6 +1,14 @@
 IsolView Android
 Copyright (C) 2026 BaoMaoCat
 
+The project-owned source in storage/ is covered by the same AGPL-3.0-only
+license as the manager. The Rust executable is built separately from the APK.
+storage/vendor/fuser/ contains a modified copy of fuser 0.22.0 (MIT).
+Upstream: https://github.com/cberner/fuser
+The Android backing reply extension is in src/reply.rs. The original
+copyright and permission notice is included in storage/vendor/fuser/LICENSE.md.
+Cargo.lock records the separately fetched dependencies.
+
 IsolView's own Android source and tests are licensed under the GNU Affero
 General Public License, version 3 only (AGPL-3.0-only). See LICENSE.
 

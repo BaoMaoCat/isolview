@@ -13,7 +13,7 @@ import org.junit.Test
 class IsolationProtocolTest {
     @Test fun parsesEmptyStatus() {
         val status = IsolationProtocol.parseStatus("""
-            #ISOL_STATUS v2
+            #ISOL_STATUS v3
             cfg_bytes 8081
             cfg_targets 1
             cfg_baseline 158
@@ -34,7 +34,7 @@ class IsolationProtocolTest {
 
     @Test fun parsesPopulatedStatusAndPreservesUtsVersion() {
         val status = IsolationProtocol.parseStatus("""
-            #ISOL_STATUS v2
+            #ISOL_STATUS v3
             cfg_bytes 94
             cfg_targets 3
             cfg_baseline 2
@@ -60,8 +60,8 @@ class IsolationProtocolTest {
         assertEquals(1, status.unboundTargetCount)
     }
 
-    private val v2Status = """
-        #ISOL_STATUS v2
+    private val v3Status = """
+        #ISOL_STATUS v3
         cfg_bytes 94
         cfg_targets 0
         cfg_baseline 2
@@ -70,41 +70,57 @@ class IsolationProtocolTest {
         uts_version
         views 2
         V 4026536864 1 4
-        I 0:715 /\t/mnt/base image\t/data/write layer
-        I 0:716 /system\t/mnt/base\t
+        I 0:715 /\t/mnt/base image\t/data/write layer\t/nodes/root\t/mnt/.live\t/sl\tf1550000-8a42-4d3b-9c7e-123456789abc\t1,8192,3600,80,2000,15\t1,32768,2048,128,1,1
+        I 0:716 /system\t/mnt/base\t\t/nodes/sys\t/system\t\t\t\t
         V 4026536865 0 1
-        I 0:717 /vendor\t\t/data/vendor
+        I 0:717 /vendor\t\t/data/vendor\t\t\t\t\t\t
         bind 1
         C 10025 4026536864 1 0
         proj 0
     """.trimIndent().replace("\\t", "\t")
 
-    @Test fun parsesV2InstancesByViewWithoutEquatingRefsToRows() {
-        val status = IsolationProtocol.parseStatus(v2Status)
+    @Test fun parsesV3InstancesByViewWithoutEquatingRefsToRows() {
+        val status = IsolationProtocol.parseStatus(v3Status)
         assertEquals(4L, status.views.first().mountRefs)
         assertEquals(listOf(
-            IsolationMountInstance("0:715", "/", "/mnt/base image", "/data/write layer"),
-            IsolationMountInstance("0:716", "/system", "/mnt/base", ""),
+            IsolationMountInstance(
+                "0:715", "/", "/mnt/base image", "/data/write layer",
+                "/nodes/root", "/mnt/.live", "/sl",
+                "f1550000-8a42-4d3b-9c7e-123456789abc",
+                "1,8192,3600,80,2000,15",
+                "1,32768,2048,128,1,1",
+            ),
+            IsolationMountInstance("0:716", "/system", "/mnt/base", "", "/nodes/sys", "/system", "", "", "", ""),
         ), status.instancesByView[4026536864L])
-        assertEquals(listOf(IsolationMountInstance("0:717", "/vendor", "", "/data/vendor")),
+        assertEquals(listOf(IsolationMountInstance("0:717", "/vendor", "", "/data/vendor", "", "", "", "", "", "")),
             status.instancesByView[4026536865L])
         assertEquals(1, status.bindings.size) // Config and binding sections are sampled separately.
     }
 
-    @Test fun rejectsOrphanInstancesAndBadDelimiters() {
+    @Test fun rejectsOrphanInstancesLegacyColumnsAndBadDelimiters() {
+        val sixCol = v3Status.replace(
+            "I 0:717 /vendor\t\t/data/vendor\t\t\t\t\t\t",
+            "I 0:717 /vendor\t\t/data/vendor\t\t\t",
+        )
+        val threeCol = v3Status.replace(
+            "I 0:717 /vendor\t\t/data/vendor\t\t\t\t\t\t",
+            "I 0:717 /vendor\t\t/data/vendor",
+        )
         for (text in listOf(
-            v2Status.replace("V 4026536864 1 4\n", ""),
-            v2Status.replace("/\t/mnt/base image", "/ /mnt/base image"),
+            v3Status.replace("V 4026536864 1 4\n", ""),
+            v3Status.replace("/\t/mnt/base image", "/ /mnt/base image"),
+            sixCol,
+            threeCol,
         )) {
             assertThrows(IllegalArgumentException::class.java) { IsolationProtocol.parseStatus(text) }
         }
     }
 
     @Test fun rejectsOldAndUnknownStatusHeadersEvenWithoutInstanceRows() {
-        val statusWithoutInstances = v2Status.lineSequence().filterNot { it.startsWith("I ") }.joinToString("\n")
-        for (header in listOf("#ISOL_STATUS v1", "#ISOL_STATUS v3", "")) {
+        val statusWithoutInstances = v3Status.lineSequence().filterNot { it.startsWith("I ") }.joinToString("\n")
+        for (header in listOf("#ISOL_STATUS v1", "#ISOL_STATUS v2", "#ISOL_STATUS v4", "")) {
             assertThrows(IllegalArgumentException::class.java) {
-                IsolationProtocol.parseStatus(statusWithoutInstances.replace("#ISOL_STATUS v2", header))
+                IsolationProtocol.parseStatus(statusWithoutInstances.replace("#ISOL_STATUS v3", header))
             }
         }
     }

@@ -66,7 +66,7 @@ internal object PlanScriptBuilder {
         ExecutionStepRecord("0", "0. 前置校验（只读）"),
         ExecutionStepRecord("1", "1. 拆除旧视图 (!0)"),
         ExecutionStepRecord("2", "2. 准备写层 delta 父骨架"),
-        ExecutionStepRecord("3", "3. 校准目标包真盘 f2fs 目录"),
+        ExecutionStepRecord("3", "3. 准备外部存储"),
         ExecutionStepRecord("4", "4. 建 holder + 注册 ns + 写入内核策略"),
         ExecutionStepRecord("5", "5. 单块 nsenter 视图即根装配 + move"),
         ExecutionStepRecord("6", "6. 失败回滚（按需触发）"),
@@ -109,72 +109,113 @@ internal object PlanScriptBuilder {
     // Android can overlay the manager's /data/user with a package-limited tmpfs.
     fun isApkRule(bind: LiveBind) = bind.source == "/data/app" && bind.destination == "/data/app"
 
+    private val selectiveDevSubs = listOf("pts", "blkio", "cpuctl", "cpuset", "binderfs")
+
+    fun systemPassthroughRule(bind: LiveBind): String? {
+        if (bind.source != bind.destination) return null
+        return when (bind.destination) {
+            "/linkerconfig" -> "pt=/linkerconfig:ro+reval"
+            "/data/fonts" -> "pt=/data/fonts:ro+rmmap+reval"
+            "/apex" -> "pt=/apex:ro+xmnt+rmmap+reval"
+            "/dev" -> "pt=/dev:dev+wl+reval"
+            else -> null
+        }
+    }
+
+    fun systemPassthroughRoots(binds: List<LiveBind>): List<String> =
+        binds.filter { systemPassthroughRule(it) != null }.map { normalizePosixPath(it.destination) }.distinct()
+
+    fun effectiveLiveBinds(mounts: PlanMounts): List<LiveBind> = mounts.liveBinds.filterNot { bind ->
+        (mounts.replaceApkBind && isApkRule(bind)) ||
+        (mounts.replaceSystemPassthrough && (systemPassthroughRule(bind) != null || bind.destination == "/proc/sys/kernel/random/boot_id"))
+    }
+
+    fun selectiveDevSubDestinations(mounts: PlanMounts): Set<String> =
+        if (mounts.replaceSystemPassthrough && mounts.liveBinds.any { it.source == "/dev" && it.destination == "/dev" }) {
+            selectiveDevSubs.mapTo(linkedSetOf()) { "/dev/$it" }
+        } else {
+            emptySet()
+        }
+
     fun privateMirror(bind: LiveBind): String? = when (bind.source to bind.destination) {
         "/data/user/0" to "/data/data", "/data/user/0" to "/data/user/0" -> "/data_mirror/data_ce/null/0"
         "/data/user_de/0" to "/data/user_de/0" -> "/data_mirror/data_de/null/0"
         else -> null
     }
 
-    fun buildMountScript(plan: AssemblyPlan): String {
+    private const val STORAGE = "/data/adb/isolview/isolview-storage"
+
+    fun buildMountScript(plan: AssemblyPlan, named: Boolean = false, preflightOnly: Boolean = false): String {
         val p = plan.normalized()
         val q = RootDeviceSource::shellLiteral
-        val orderedInstances = p.mounts.instances.sortedBy { if (it.targetSubpath.isEmpty()) 0 else 1 }
-        val requireServelist = orderedInstances.any { it.useServelist }
+        val orderedInstances = p.mounts.physicalInstances.sortedBy { if (it.targetSubpath.isEmpty()) 0 else 1 }
+        val requireServelist = p.mounts.instances.any { it.useServelist } || p.mounts.overrides.isNotEmpty()
         val storageFaces = p.mounts.storageFaces.ifEmpty { listOf("data", "obb", "media") }
-        val innerScript = buildNsenterInnerScript(p, orderedInstances, storageFaces)
+        val innerScript = buildNsenterInnerScript(p, orderedInstances, storageFaces, named)
 
         return buildString {
             appendLine("#!/system/bin/sh")
-            appendCommonHelpers()
+            appendCommonHelpers(named)
 
-            appendLine("BG=''")
-            appendLine("INUM=''")
-            appendLine("ROLLBACK_ARMED=0")
-            appendLine("rollback_on_exit() {")
-            appendLine("  _exit_rc=\$?")
-            appendLine("  if [ \"\$ROLLBACK_ARMED\" = '1' ]; then")
-            appendLine("    ROLLBACK_ARMED=0")
-            appendLine("    step_run 6")
-            appendLine("    if [ -n \"\$INUM\" ]; then")
-            appendLine("      echo \"rollback: force tearing down view !\$INUM\"")
-            appendLine("      printf '!%s\\n' \"\$INUM\" > /proc/isolation/ns 2>/dev/null || printf '!0\\n' > /proc/isolation/ns 2>/dev/null || true")
-            appendLine("    else")
-            appendLine("      printf '!0\\n' > /proc/isolation/ns 2>/dev/null || true")
-            appendLine("    fi")
-            appendLine("    printf '#BASELINE\\n' > /proc/isolation/config 2>/dev/null || true")
-            appendLine("    [ ! -e /proc/isolation/uts ] || printf '!\\n' > /proc/isolation/uts 2>/dev/null || true")
-            appendLine("    [ ! -e /proc/isolation/proj ] || printf '!\\n' > /proc/isolation/proj 2>/dev/null || true")
-            appendLine("    if [ -n \"\$BG\" ]; then")
-            appendLine("      echo \"rollback: killing holder pid=\$BG\"")
-            appendLine("      kill -9 \"\$BG\" 2>/dev/null || true")
-            appendLine("    fi")
-            appendLine("    rm -f /data/local/tmp/.isolview_holder.pid 2>/dev/null || true")
-            appendLine("    step_ok 6 '已强拆半成品视图并清理 holder 进程（保留本地配置与写层数据）'")
-            appendLine("  fi")
-            appendLine("  exit \$_exit_rc")
-            appendLine("}")
-            appendLine("trap 'rollback_on_exit' EXIT")
-            appendLine("trap 'exit 130' INT TERM")
-
+            if (!named) {
+                appendLine("BG=''")
+                appendLine("INUM=''")
+                appendLine("ROLLBACK_ARMED=0")
+                appendLine("rollback_on_exit() {")
+                appendLine("  _exit_rc=\$?")
+                appendLine("  if [ \"\$ROLLBACK_ARMED\" = '1' ]; then")
+                appendLine("    ROLLBACK_ARMED=0")
+                appendLine("    step_run 6")
+                appendLine("    if [ -n \"\$INUM\" ]; then")
+                appendLine("      echo \"rollback: force tearing down view !\$INUM\"")
+                appendLine("      printf '!%s\\n' \"\$INUM\" > /proc/isolation/ns 2>/dev/null || printf '!0\\n' > /proc/isolation/ns 2>/dev/null || true")
+                appendLine("    else")
+                appendLine("      printf '!0\\n' > /proc/isolation/ns 2>/dev/null || true")
+                appendLine("    fi")
+                appendLine("    printf '#BASELINE\\n' > /proc/isolation/config 2>/dev/null || true")
+                appendLine("    [ ! -e /proc/isolation/uts ] || printf '!\\n' > /proc/isolation/uts 2>/dev/null || true")
+                appendLine("    [ ! -e /proc/isolation/proj ] || printf '!\\n' > /proc/isolation/proj 2>/dev/null || true")
+                appendLine("    if [ -n \"\$BG\" ]; then")
+                appendLine("      echo \"rollback: killing holder pid=\$BG\"")
+                appendLine("      kill -9 \"\$BG\" 2>/dev/null || true")
+                appendLine("    fi")
+                appendLine("    rm -f /data/local/tmp/.isolview_holder.pid 2>/dev/null || true")
+                appendLine("    step_ok 6 '已强拆半成品视图并清理 holder 进程（保留本地配置与写层数据）'")
+                appendLine("  fi")
+                appendLine("  exit \$_exit_rc")
+                appendLine("}")
+                appendLine("trap 'rollback_on_exit' EXIT")
+                appendLine("trap 'exit 130' INT TERM")
+            } else with(NamedAssembly) { begin(p) }
             // ===== Step 0: Read-only Preflight =====
             appendLine("step_run 0")
+            if (!named) appendLine("[ ! -e /proc/isolation/views ] || step_abort 0 '设备支持独立视图，拒绝全局操作'")
             appendLine("[ \"\$(id -u)\" = '0' ] || step_abort 0 '未获得 root 权限'")
-            appendLine("for node in /proc/isolation/config /proc/isolation/ns /proc/isolation/status; do")
+            if (named) appendLine("[ -x $STORAGE ] && [ -c /dev/fuse ] || step_abort 0 '独立存储服务或 /dev/fuse 不可用'")
+            val policyPort = if (named) "/proc/isolation/views" else "/proc/isolation/config"
+            appendLine("for node in $policyPort /proc/isolation/ns /proc/isolation/status; do")
             appendLine("  [ -e \"\$node\" ] || step_abort 0 \"缺少内核节点：\$node\"")
             appendLine("done")
             appendLine("[ -r /proc/isolation/status ] || step_abort 0 '/proc/isolation/status 不可读'")
-            if (p.policy.uts.enabled) {
-                appendLine("[ -e /proc/isolation/uts ] || step_abort 0 '缺少内核节点：/proc/isolation/uts'")
-            }
-            if (p.policy.projectIds.isNotEmpty()) {
-                appendLine("[ -e /proc/isolation/proj ] || step_abort 0 '缺少内核节点：/proc/isolation/proj'")
-            }
+            if (!named) {
+                if (p.policy.uts.enabled) {
+                    appendLine("[ -e /proc/isolation/uts ] || step_abort 0 '缺少内核节点：/proc/isolation/uts'")
+                }
+                if (p.policy.projectIds.isNotEmpty()) {
+                    appendLine("[ -e /proc/isolation/proj ] || step_abort 0 '缺少内核节点：/proc/isolation/proj'")
+                }
 
+            }
             appendLine("BASE_IMG=${q(p.base.imagePath)}")
             appendLine("BASE_MP=${q(p.base.mountPoint)}")
-            appendLine("BASELINE=${q(p.policy.baselinePath)}")
+            if (p.mounts.virtualBaseImage.isNotBlank() && p.mounts.virtualBaseMountPoint.isNotBlank()) {
+                appendLine("VBASE_IMG=${q(p.mounts.virtualBaseImage)}")
+                appendLine("VBASE_MP=${q(p.mounts.virtualBaseMountPoint)}")
+                appendLine("[ -f \"\$VBASE_IMG\" ] || step_abort 0 \"缺少虚拟基础镜像：\$VBASE_IMG\"")
+            }
+            if (!named) appendLine("BASELINE=${q(p.policy.baselinePath)}")
             appendLine("MNTINFO=${q(p.mounts.mntinfo)}")
-            appendLine("SERVELIST=${q(p.mounts.servelist)}")
+            appendLine("SERVELIST=${q(if (named && !requireServelist) "" else p.mounts.servelist)}")
             appendLine("DELTA=${q(p.delta.directory)}")
             appendLine("DELTA_CTX=${q(p.delta.selinuxContext)}")
 
@@ -187,12 +228,12 @@ internal object PlanScriptBuilder {
                 appendLine("fi")
             }
             appendLine("[ -f \"\$BASE_IMG\" ] || step_abort 0 \"缺少基础镜像：\$BASE_IMG\"")
-            appendLine("[ -f \"\$BASELINE\" ] || step_abort 0 \"缺少基线文件：\$BASELINE\"")
+            if (!named) appendLine("[ -f \"\$BASELINE\" ] || step_abort 0 \"缺少基线文件：\$BASELINE\"")
             appendLine("[ -f \"\$MNTINFO\" ] || step_abort 0 \"缺少 mountinfo 表：\$MNTINFO\"")
             if (requireServelist) {
                 appendLine("[ -f \"\$SERVELIST\" ] || step_abort 0 \"缺少 servelist 表：\$SERVELIST\"")
             }
-            for (inst in orderedInstances) {
+            for (inst in p.mounts.instances) {
                 appendLine("[ -f ${q(inst.nodes)} ] || step_abort 0 ${q("缺少 T0 节点表 (${inst.scope})：${inst.nodes}")}")
             }
 
@@ -214,7 +255,7 @@ internal object PlanScriptBuilder {
             }
             appendLine("echo \"resolved pkg:uid = \$PKG_UID_PAIRS\"")
             appendLine("APK_DIRS=''")
-            if (p.mounts.liveBinds.any(::isApkRule)) {
+            if (!p.mounts.replaceApkBind && p.mounts.liveBinds.any(::isApkRule)) {
                 // Resolve before teardown while PackageManager and the original filesystem are available.
                 appendLine("for pair in \$PKG_UID_PAIRS; do")
                 appendLine("  pkg=\${pair%%:*}")
@@ -234,62 +275,77 @@ internal object PlanScriptBuilder {
                 appendLine("  [ -d \"\$src\" ] && [ ! -L \"\$src\" ] && [ \"\$(bb_stat -c %u \"\$src\")\" = \"\${pair##*:}\" ] || step_abort 0 \"私有目录缺失或 UID 不符：\$src\"")
                 appendLine("done")
             }
-            appendLine("BL_BYTES=\$(wc -c < \"\$BASELINE\" 2>/dev/null | tr -d ' ')")
-            appendLine("[ \"\${BL_BYTES:-0}\" -lt 15500 ] || step_abort 0 \"baseline 文件过大（\${BL_BYTES} 字节），超出 16KiB 策略上限\"")
-            appendLine("step_ok 0 ${q("通过（${p.policy.targets.size} 个目标包，${orderedInstances.size} 张节点表齐全）")}")
+            if (!named) {
+                appendLine("BL_BYTES=\$(wc -c < \"\$BASELINE\" 2>/dev/null | tr -d ' ')")
+                appendLine("[ \"\${BL_BYTES:-0}\" -lt 15500 ] || step_abort 0 \"baseline 文件过大（\${BL_BYTES} 字节），超出 16KiB 策略上限\"")
+            }
+            appendLine("step_ok 0 ${q("通过（${p.policy.targets.size} 个目标包，${p.mounts.instances.size} 张节点表齐全）")}")
 
-            // ===== Step 1: Tear down old views (!0) =====
-            appendLine("step_run 1")
-            appendLine("OLD_INUMS=\$(awk '\$1 == \"V\" { print \$2 }' /proc/isolation/status 2>/dev/null | tr '\\n' ' ')")
-            appendLine("if ! printf '!0\\n' > /proc/isolation/ns; then")
-            appendLine("  step_abort 1 '写入 !0 到 /proc/isolation/ns 失败'")
-            appendLine("fi")
-            appendLine("cleanup_holders \"\$OLD_INUMS\"")
-            appendLine("step_ok 1 '已拆除旧视图 (!0)'")
+            if (preflightOnly) return@buildString
 
+            if (!named) {
+                // ===== Step 1: Tear down old views (!0) =====
+                appendLine("step_run 1")
+                appendLine("OLD_INUMS=\$(awk '\$1 == \"V\" { print \$2 }' /proc/isolation/status 2>/dev/null | tr '\\n' ' ')")
+                appendLine("if ! printf '!0\\n' > /proc/isolation/ns; then")
+                appendLine("  step_abort 1 '写入 !0 到 /proc/isolation/ns 失败'")
+                appendLine("fi")
+                appendLine("cleanup_holders \"\$OLD_INUMS\"")
+                appendLine("step_ok 1 '已拆除旧视图 (!0)'")
+            } else with(NamedAssembly) { define(p) }
             // ===== Step 2: Prepare delta skeleton (§3 Step 2 & §7.2 hygiene) =====
             appendLine("step_run 2")
-            val deltaDirs = listOf(
-                "\"\$DELTA\"",
-                "\"\$DELTA/storage\"",
-                "\"\$DELTA/storage/emulated\"",
-                "\"\$DELTA/storage/emulated/0\"",
-                "\"\$DELTA/storage/emulated/0/Android\"",
-            )
-            val faceDirs = (listOf("data", "obb", "media") + storageFaces).distinct()
-            val faceDirExprs = faceDirs.map { "\"\$DELTA/storage/emulated/0/Android/$it\"" }
-            appendLine("mkdir -p ${faceDirExprs.joinToString(" ")} || step_abort 2 '创建 delta 目录骨架失败'")
-            appendLine("chmod 0777 ${deltaDirs.joinToString(" ")} || step_abort 2 '设置 delta 父链 0777 权限失败'")
-            appendLine("chmod 2771 ${faceDirExprs.joinToString(" ")} || step_abort 2 '设置 Android/{data,obb,media} 2771 权限失败'")
+            if (named) {
+                appendLine("mkdir -p \"\$DELTA\" && chmod 0777 \"\$DELTA\" || step_abort 2 '准备写层失败'")
+            } else {
+                val deltaDirs = listOf(
+                    "\"\$DELTA\"",
+                    "\"\$DELTA/storage\"",
+                    "\"\$DELTA/storage/emulated\"",
+                    "\"\$DELTA/storage/emulated/0/Android\"",
+                )
+                val faceDirs = (listOf("data", "obb", "media") + storageFaces).distinct()
+                val faceDirExprs = faceDirs.map { "\"\$DELTA/storage/emulated/0/Android/$it\"" }
+                appendLine("mkdir -p ${faceDirExprs.joinToString(" ")} || step_abort 2 '创建 delta 目录骨架失败'")
+                appendLine("chmod 0777 ${deltaDirs.joinToString(" ")} || step_abort 2 '设置 delta 父链 0777 权限失败'")
+                appendLine("chmod 2775 \"\$DELTA/storage/emulated/0\" || step_abort 2 '设置 storage/emulated/0 2775 权限失败'")
+                appendLine("chown 1023:1023 \"\$DELTA/storage/emulated/0\" || step_abort 2 '设置 storage/emulated/0 属主失败'")
+                appendLine("chmod 2771 ${faceDirExprs.joinToString(" ")} || step_abort 2 '设置 Android/{data,obb,media} 2771 权限失败'")
+            }
             // §7.2: Ensure no stale artifacts exist under $DELTA/data/adb or $DELTA/data/local/tmp
-            appendLine("rm -rf \"\$DELTA/data/adb\" \"\$DELTA/data/local/tmp\" 2>/dev/null || true")
+            if (!named) appendLine("rm -rf \"\$DELTA/data/adb\" \"\$DELTA/data/local/tmp\" 2>/dev/null || true")
             appendLine("chcon -R \"\$DELTA_CTX\" \"\$DELTA\" || step_abort 2 \"chcon -R \$DELTA_CTX 失败\"")
             appendLine("step_ok 2 ${q("写层就绪（${p.delta.directory}）")}")
 
-            // ===== Step 3: Calibrate target f2fs directories =====
-            appendLine("step_run 3")
-            appendLine("for pair in \$PKG_UID_PAIRS; do")
-            appendLine("  pkg=\${pair%%:*}")
-            appendLine("  uid=\${pair##*:}")
-            appendLine("  R=\"/data/media/0/Android/data/\$pkg\"")
-            appendLine("  if [ ! -d \"\$R\" ]; then")
-            appendLine("    mkdir -p \"\$R\" || step_abort 3 \"创建 \$R 失败\"")
-            appendLine("  fi")
-            appendLine("  owner=\$(bb_stat -c %u \"\$R\" 2>/dev/null || echo '')")
-            appendLine("  if [ \"\$owner\" = '0' ]; then")
-            appendLine("    chown \"\$uid:1078\" \"\$R\" || step_abort 3 \"chown \$uid:1078 \$R 失败\"")
-            appendLine("    chmod 2770 \"\$R\" || step_abort 3 \"chmod 2770 \$R 失败\"")
-            appendLine("    restorecon -R \"\$R\" 2>/dev/null || echo \"warn: restorecon \$R returned non-zero\"")
-            appendLine("  fi")
-            appendLine("  echo \"ensured f2fs dir \$pkg -> \$(bb_stat -c '%a %u:%g' \"\$R\" 2>/dev/null || echo ok)\"")
-            appendLine("done")
-            appendLine("step_ok 3 ${q("已校准 ${p.policy.targets.size} 个目标包外置目录")}")
+            if (named) {
+                appendLine("step_skip 3 '独立存储将在视图内装配'")
+            } else {
+                // ===== Step 3: Calibrate target f2fs directories =====
+                appendLine("step_run 3")
+                appendLine("for pair in \$PKG_UID_PAIRS; do")
+                appendLine("  pkg=\${pair%%:*}")
+                appendLine("  uid=\${pair##*:}")
+                appendLine("  R=\"/data/media/0/Android/data/\$pkg\"")
+                appendLine("  if [ ! -d \"\$R\" ]; then")
+                appendLine("    mkdir -p \"\$R\" || step_abort 3 \"创建 \$R 失败\"")
+                appendLine("  fi")
+                appendLine("  owner=\$(bb_stat -c %u \"\$R\" 2>/dev/null || echo '')")
+                appendLine("  if [ \"\$owner\" = '0' ]; then")
+                appendLine("    chown \"\$uid:1078\" \"\$R\" || step_abort 3 \"chown \$uid:1078 \$R 失败\"")
+                appendLine("    chmod 2770 \"\$R\" || step_abort 3 \"chmod 2770 \$R 失败\"")
+                appendLine("    restorecon -R \"\$R\" 2>/dev/null || echo \"warn: restorecon \$R returned non-zero\"")
+                appendLine("  fi")
+                appendLine("  echo \"ensured f2fs dir \$pkg -> \$(bb_stat -c '%a %u:%g' \"\$R\" 2>/dev/null || echo ok)\"")
+                appendLine("done")
+                appendLine("step_ok 3 ${q("已校准 ${p.policy.targets.size} 个目标包外置目录")}")
 
+            }
             // ===== Step 4: Spawn holder + register ns + load kernel policy =====
             appendLine("step_run 4")
-            appendLine("ROLLBACK_ARMED=1")
-            appendLine("HOST_INUM=\$(bb_stat -Lc %i /proc/self/ns/mnt 2>/dev/null || readlink /proc/self/ns/mnt)")
-            appendLine("unshare -m sh -c 'exec sleep 86400 </dev/null >/dev/null 2>&1' </dev/null >/dev/null 2>&1 &")
+            if (!named) appendLine("ROLLBACK_ARMED=1")
+            appendLine("HOST_INUM=\$(bb_stat -Lc %i /proc/self/ns/mnt 2>/dev/null) || step_abort 4 '无法读取宿主命名空间'")
+            val holderSeconds = if (named) 2147483647 else 86400
+            appendLine("unshare -m sh -c 'exec sleep $holderSeconds </dev/null >/dev/null 2>&1' </dev/null >/dev/null 2>&1 &")
             appendLine("BG=\$!")
             appendLine("[ -n \"\$BG\" ] && kill -0 \"\$BG\" 2>/dev/null || step_abort 4 '启动 unshare holder 进程失败'")
             appendLine("_wait=0")
@@ -301,51 +357,53 @@ internal object PlanScriptBuilder {
             appendLine("done")
             appendLine("case \"\$INUM\" in ''|*[!0-9]*) step_abort 4 '无法解析 holder mnt ns_inum' ;; esac")
             appendLine("[ \"\$INUM\" != \"\$HOST_INUM\" ] || step_abort 4 'holder 未能脱离宿主 mnt 命名空间'")
+            if (named) appendLine("START=\$(awk '{print \$22}' /proc/\$BG/stat) && [ -n \"\$START\" ] || step_abort 4 'holder 已退出'")
             appendLine("echo \"holder pid=\$BG ns_inum=\$INUM\"")
-            appendLine("nsenter -t \"\$BG\" -m -- sh -c 'printf \"self\\n\" > /proc/isolation/ns' || step_abort 4 '写入 self 到 /proc/isolation/ns 注册失败'")
+            if (!named) appendLine("nsenter -t \"\$BG\" -m -- sh -c 'printf \"self\\n\" > /proc/isolation/ns' || step_abort 4 '写入 self 到 /proc/isolation/ns 注册失败'")
 
-            appendLine("mkdir -p /data/isolation || step_abort 4 '创建 /data/isolation 失败'")
-            appendLine(": > /data/isolation/targets || step_abort 4 '创建 /data/isolation/targets 失败'")
-            appendLine("EXPECTED_UID_CNT=0")
-            appendLine("for u in \$UNIQUE_UIDS; do")
-            appendLine("  printf '%s %s\\n' \"\$u\" \"\$INUM\" >> /data/isolation/targets || step_abort 4 '写入 /data/isolation/targets 失败'")
-            appendLine("  EXPECTED_UID_CNT=\$((EXPECTED_UID_CNT + 1))")
-            appendLine("done")
+            if (!named) {
+                appendLine("mkdir -p /data/isolation || step_abort 4 '创建 /data/isolation 失败'")
+                appendLine(": > /data/isolation/targets || step_abort 4 '创建 /data/isolation/targets 失败'")
+                appendLine("EXPECTED_UID_CNT=0")
+                appendLine("for u in \$UNIQUE_UIDS; do")
+                appendLine("  printf '%s %s\\n' \"\$u\" \"\$INUM\" >> /data/isolation/targets || step_abort 4 '写入 /data/isolation/targets 失败'")
+                appendLine("  EXPECTED_UID_CNT=\$((EXPECTED_UID_CNT + 1))")
+                appendLine("done")
 
-            appendLine("CLI_BIN=''")
-            appendLine("for c in /data/local/tmp/isolation_cli /data/isolation/isolation_cli /data/adb/ksu/bin/isolation_cli; do")
-            appendLine("  if [ -x \"\$c\" ]; then CLI_BIN=\"\$c\"; break; fi")
-            appendLine("done")
-            appendLine("if [ -n \"\$CLI_BIN\" ]; then")
-            appendLine("  \"\$CLI_BIN\" load /data/isolation/targets \"\$BASELINE\" /proc/isolation/config >/dev/null || step_abort 4 'isolation_cli load 执行失败'")
-            appendLine("else")
-            appendLine("  { cat /data/isolation/targets; printf '#BASELINE\\n'; cat \"\$BASELINE\"; } > /proc/isolation/config || step_abort 4 '写入 /proc/isolation/config 失败'")
-            appendLine("fi")
-            appendLine("LOADED_TARGETS=\$(awk '\$1 == \"cfg_targets\" { print \$2; exit }' /proc/isolation/status 2>/dev/null)")
-            appendLine("if [ \"\$LOADED_TARGETS\" != \"\$EXPECTED_UID_CNT\" ]; then")
-            appendLine("  { cat /data/isolation/targets; printf '#BASELINE\\n'; cat \"\$BASELINE\"; } > /proc/isolation/config || step_abort 4 '直写 /proc/isolation/config 校验失败'")
-            appendLine("  LOADED_TARGETS=\$(awk '\$1 == \"cfg_targets\" { print \$2; exit }' /proc/isolation/status 2>/dev/null)")
-            appendLine("  [ \"\$LOADED_TARGETS\" = \"\$EXPECTED_UID_CNT\" ] || step_abort 4 \"内核策略目标数校验失败（期望 \$EXPECTED_UID_CNT，实读 \${LOADED_TARGETS:-0}）\"")
-            appendLine("fi")
+                appendLine("CLI_BIN=''")
+                appendLine("for c in /data/local/tmp/isolation_cli /data/isolation/isolation_cli /data/adb/ksu/bin/isolation_cli; do")
+                appendLine("  if [ -x \"\$c\" ]; then CLI_BIN=\"\$c\"; break; fi")
+                appendLine("done")
+                appendLine("if [ -n \"\$CLI_BIN\" ]; then")
+                appendLine("  \"\$CLI_BIN\" load /data/isolation/targets \"\$BASELINE\" /proc/isolation/config >/dev/null || step_abort 4 'isolation_cli load 执行失败'")
+                appendLine("else")
+                appendLine("  { cat /data/isolation/targets; printf '#BASELINE\\n'; cat \"\$BASELINE\"; } > /proc/isolation/config || step_abort 4 '写入 /proc/isolation/config 失败'")
+                appendLine("fi")
+                appendLine("LOADED_TARGETS=\$(awk '\$1 == \"cfg_targets\" { print \$2; exit }' /proc/isolation/status 2>/dev/null)")
+                appendLine("if [ \"\$LOADED_TARGETS\" != \"\$EXPECTED_UID_CNT\" ]; then")
+                appendLine("  { cat /data/isolation/targets; printf '#BASELINE\\n'; cat \"\$BASELINE\"; } > /proc/isolation/config || step_abort 4 '直写 /proc/isolation/config 校验失败'")
+                appendLine("  LOADED_TARGETS=\$(awk '\$1 == \"cfg_targets\" { print \$2; exit }' /proc/isolation/status 2>/dev/null)")
+                appendLine("  [ \"\$LOADED_TARGETS\" = \"\$EXPECTED_UID_CNT\" ] || step_abort 4 \"内核策略目标数校验失败（期望 \$EXPECTED_UID_CNT，实读 \${LOADED_TARGETS:-0}）\"")
+                appendLine("fi")
 
-            if (p.policy.uts.enabled) {
-                if (p.policy.uts.version.isNotBlank()) {
-                    appendLine("printf '%s\\n%s\\n' ${q(p.policy.uts.release)} ${q(p.policy.uts.version)} > /proc/isolation/uts || step_abort 4 '写入 /proc/isolation/uts 失败'")
+                if (p.policy.uts.enabled) {
+                    if (p.policy.uts.version.isNotBlank()) {
+                        appendLine("printf '%s\\n%s\\n' ${q(p.policy.uts.release)} ${q(p.policy.uts.version)} > /proc/isolation/uts || step_abort 4 '写入 /proc/isolation/uts 失败'")
+                    } else {
+                        appendLine("printf '%s\\n' ${q(p.policy.uts.release)} > /proc/isolation/uts || step_abort 4 '写入 /proc/isolation/uts 失败'")
+                    }
                 } else {
-                    appendLine("printf '%s\\n' ${q(p.policy.uts.release)} > /proc/isolation/uts || step_abort 4 '写入 /proc/isolation/uts 失败'")
+                    appendLine("[ ! -e /proc/isolation/uts ] || printf '!\\n' > /proc/isolation/uts 2>/dev/null || true")
                 }
-            } else {
-                appendLine("[ ! -e /proc/isolation/uts ] || printf '!\\n' > /proc/isolation/uts 2>/dev/null || true")
-            }
 
-            if (p.policy.projectIds.isNotEmpty()) {
-                val idsPayload = p.policy.projectIds.joinToString("\n") + "\n"
-                appendLine("printf '%s' ${q(idsPayload)} > /proc/isolation/proj || step_abort 4 '写入 /proc/isolation/proj 失败'")
-            } else {
-                appendLine("[ ! -e /proc/isolation/proj ] || printf '!\\n' > /proc/isolation/proj 2>/dev/null || true")
-            }
-            appendLine("step_ok 4 \"已注册视图 \$INUM（写入 \$EXPECTED_UID_CNT 个 UID 策略）\"")
-
+                if (p.policy.projectIds.isNotEmpty()) {
+                    val idsPayload = p.policy.projectIds.joinToString("\n") + "\n"
+                    appendLine("printf '%s' ${q(idsPayload)} > /proc/isolation/proj || step_abort 4 '写入 /proc/isolation/proj 失败'")
+                } else {
+                    appendLine("[ ! -e /proc/isolation/proj ] || printf '!\\n' > /proc/isolation/proj 2>/dev/null || true")
+                }
+                appendLine("step_ok 4 \"已注册视图 \$INUM（写入 \$EXPECTED_UID_CNT 个 UID 策略）\"")
+            } else with(NamedAssembly) { record() }
             // ===== Step 5: Single-block nsenter view assembly + move + host mountinfo verification =====
             appendLine("step_run 5")
             appendLine("if ! nsenter -t \"\$BG\" -m -- sh -c ${q(innerScript)} isolview \"\$PKG_UID_PAIRS\" \"\$APK_DIRS\"; then")
@@ -359,8 +417,52 @@ internal object PlanScriptBuilder {
             appendLine("[ \"\$isol_cnt\" = '${orderedInstances.size}' ] || step_abort 5 \"isolview 实例挂载数不符（实测 \$isol_cnt，期望 ${orderedInstances.size}）\"")
             appendLine("[ \"\$root_isol\" = '1' ] || step_abort 5 '视图根 / 文件系统不是 isolview'")
 
-            appendLine("ROLLBACK_ARMED=0")
-            appendLine("printf '%s %s\\n' \"\$BG\" \"\$INUM\" > /data/local/tmp/.isolview_holder.pid 2>/dev/null || true")
+            if (named) appendLine($$"""
+                awk '
+                  ($5=="/" || $5=="/storage") && / - isolview / { parent[$1]=1 }
+                  $5=="/storage/emulated" && $4=="/" && / - fuse(\.[^ ]+)? / { mounted[$2]++ }
+                  END { for (p in parent) count+=mounted[p]; exit (count!=1) }
+                ' "/proc/$BG/mountinfo" || step_abort 5 '独立 FUSE 挂载缺失或重叠'
+            """.trimIndent())
+
+            // Validate the holder before binding any UID. App namespaces may
+            // replace these three staging trees with their own Zygote mounts.
+            if (named && p.mounts.mergeDataStorage && p.mounts.liveBinds.any { privateMirror(it) != null }) {
+                appendLine($$"""
+                    awk '
+                      $5=="/" && / - isolview / { root=$1 }
+                      $4=="/.isolview-apps" && / - tmpfs / {
+                        parent[$5]=$2
+                        count[$5]++
+                      }
+                      END {
+                        n=split("/data/data /data/user/0 /data/user_de/0", dirs, " ")
+                        for (i=1;i<=n;i++)
+                          if (!root || count[dirs[i]]!=1 || parent[dirs[i]]!=root) exit 1
+                      }' "/proc/$BG/mountinfo" || step_abort 5 '私有目录模板挂载缺失、重叠或不属于视图根'
+                """.trimIndent())
+            }
+
+            if (p.mounts.mergeStatic) {
+                val scopes = p.mounts.mergedScopes.joinToString(" ")
+                appendLine($$"""
+                    awk -v ns="$INUM" -v scopes="$$scopes" '
+                      $1=="V" { active=($2==ns); if (active) refs=$4; next }
+                      active && $1=="I" { if ($3 in dev) dup=1; dev[$3]=$2; seen[$2]=1; rows++ }
+                      END {
+                        n=split(scopes,a," ")
+                        for (i=1;i<=n;i++) if (dev[a[i]]!=dev["/"]) exit 1
+                        if (("/proc" in dev) && dev["/proc"]==dev["/"] && (!dev["/data"] || !dev["/storage"])) exit 1
+                        for (d in seen) count++
+                        if (dup || !dev["/"] || refs!=$${orderedInstances.size} || count!=refs || rows!=$${p.mounts.instances.size}) exit 1
+                      }' /proc/isolation/status || step_abort 5 '合并区域归属或挂载引用回读不符'
+                """.trimIndent())
+            }
+
+            if (!named) {
+                appendLine("ROLLBACK_ARMED=0")
+                appendLine("printf '%s %s\\n' \"\$BG\" \"\$INUM\" > /data/local/tmp/.isolview_holder.pid 2>/dev/null || true")
+            } else with(NamedAssembly) { bind() }
             appendLine("step_ok 5 ${q("视图即根装配完成（${orderedInstances.size} 个实例已就位）")}")
             appendLine("step_skip 6 '装配成功，无需回滚'")
 
@@ -382,10 +484,11 @@ internal object PlanScriptBuilder {
         plan: AssemblyPlan,
         orderedInstances: List<PlanInstance>,
         storageFaces: List<String>,
+        named: Boolean,
     ): String {
         val q = RootDeviceSource::shellLiteral
         return buildString {
-            appendCommonHelpers()
+            appendCommonHelpers(named)
             appendLine("ck() {")
             appendLine("  _n=\$1; shift")
             appendLine("  _out=\$(\"\$@\" 2>&1); _r=\$?")
@@ -402,6 +505,15 @@ internal object PlanScriptBuilder {
             appendLine("if ! awk -v mp=\"\$BASE_MP\" '\$2 == mp { found=1 } END { exit !found }' /proc/self/mounts; then")
             appendLine("  ck base_loop bb_mount -o ro,loop \"\$BASE_IMG\" \"\$BASE_MP\"")
             appendLine("fi")
+            val hasVirtualBase = plan.mounts.virtualBaseImage.isNotBlank() && plan.mounts.virtualBaseMountPoint.isNotBlank()
+            if (hasVirtualBase) {
+                appendLine("VBASE_IMG=${q(plan.mounts.virtualBaseImage)}")
+                appendLine("VBASE_MP=${q(plan.mounts.virtualBaseMountPoint)}")
+                appendLine("mkdir -p \"\$VBASE_MP\"")
+                appendLine("if ! awk -v mp=\"\$VBASE_MP\" '\$2 == mp { found=1 } END { exit !found }' /proc/self/mounts; then")
+                appendLine("  ck vbase_loop bb_mount -o ro,loop \"\$VBASE_IMG\" \"\$VBASE_MP\"")
+                appendLine("fi")
+            }
             appendLine("ck proc_rp bb_mount --bind /proc /mnt/.rp")
             appendLine("ck live_ref bb_mount --bind / /mnt/.live")
 
@@ -411,13 +523,66 @@ internal object PlanScriptBuilder {
                     appendLine("mkdir -p ${q(targetMountPoint)}")
                 }
                 val opts = buildList {
+                    if (named) add("view=${plan.id}")
                     add("nodes=${inst.nodes}")
                     add("scope=${inst.scope}")
-                    add("base=${plan.base.mountPoint}")
-                    add("delta=${plan.delta.directory}")
+                    if (!named) add("base=${plan.base.mountPoint}")
+                    if (!named) add("delta=${plan.delta.directory}")
                     if (inst.live.isNotBlank()) add("live=${inst.live}")
-                    if (inst.useServelist && plan.mounts.servelist.isNotBlank()) add("servelist=${plan.mounts.servelist}")
-                    if (plan.mounts.mntinfo.isNotBlank()) add("mntinfo=${plan.mounts.mntinfo}")
+                    val regions = if (inst.scope == "/") plan.mounts.rootRegions else emptyList()
+                    for (region in regions) add("region=${region.scope}:${region.nodes}")
+                    if (hasVirtualBase) {
+                        for (region in regions) {
+                            if (region.scope == "/proc" || region.scope == "/sys") {
+                                add("region_base=${region.scope}:${plan.mounts.virtualBaseMountPoint}")
+                            }
+                        }
+                    }
+                    if (inst.scope == "/" && plan.mounts.replaceApkBind) {
+                        for (target in plan.policy.targets) add("apk_pkg=${target.packageName}")
+                    }
+                    if (inst.scope == "/" && plan.mounts.replaceSystemPassthrough) {
+                        for (bind in plan.mounts.liveBinds) {
+                            systemPassthroughRule(bind)?.let(::add)
+                        }
+                        for (hide in plan.mounts.ptHides) {
+                            add("pt_hide=$hide")
+                        }
+                    }
+                    if (inst.scope == "/") {
+                        if (plan.policy.uts.enabled && plan.policy.uts.release.isNotBlank()) {
+                            add("uts_release=${plan.policy.uts.release}")
+                            if (plan.policy.uts.version.isNotBlank()) {
+                                add("uts_version=${plan.policy.uts.version}")
+                            }
+                        }
+                        if (plan.mounts.bootId.isNotBlank()) {
+                            add("boot_id=${plan.mounts.bootId}")
+                        }
+                        if (plan.mounts.dyn.enabled) {
+                            val d = plan.mounts.dyn
+                            add("dyn=1")
+                            if (d.memTotalMb > 0) add("dyn_mem_mb=${d.memTotalMb}")
+                            if (d.uptimeOffSec != 0) add("dyn_uptime_off=${d.uptimeOffSec}")
+                            if (d.battCap > 0) add("dyn_batt_cap=${d.battCap}")
+                            if (d.tempOffMc != 0) add("dyn_temp_off=${d.tempOffMc}")
+                            if (d.gpuBias > 0) add("dyn_gpu_bias=${d.gpuBias}")
+                        }
+                        if (plan.mounts.space.enabled && plan.mounts.space.totalMb > 0) {
+                            val s = plan.mounts.space
+                            add("space_mb=${s.totalMb}")
+                            if (s.baseMb > 0) add("space_base_mb=${s.baseMb}")
+                            add("space_rsv_mb=${s.rsvMb}")
+                            if (s.enforce) add("space_enforce=1")
+                            if (s.clampPhys) add("space_clamp_phys=1")
+                        }
+                    }
+                    val needsServelist = inst.useServelist || regions.any { it.useServelist } || plan.mounts.overrides.any {
+                        val owner = BaselineRepository.matchingInstance(plan.mounts.instances, it.targetPath)
+                        owner == inst || owner in regions
+                    }
+                    if (!named && needsServelist && plan.mounts.servelist.isNotBlank()) add("servelist=${plan.mounts.servelist}")
+                    if (!named && plan.mounts.mntinfo.isNotBlank()) add("mntinfo=${plan.mounts.mntinfo}")
                 }.joinToString(",")
                 val tag = "isolview_${idx}_${inst.scope.trim('/').ifEmpty { "root" }.replace('/', '_')}"
                 appendLine("ck ${q(tag)} mount -t isolview -o ${q(opts)} none ${q(targetMountPoint)}")
@@ -440,12 +605,23 @@ internal object PlanScriptBuilder {
             }
 
             for ((idx, bind) in plan.mounts.liveBinds.withIndex()) {
+                if (plan.mounts.replaceSystemPassthrough &&
+                    (systemPassthroughRule(bind) != null || bind.destination == "/proc/sys/kernel/random/boot_id")) {
+                    if (bind.source == "/dev" && bind.destination == "/dev") {
+                        appendLine("if [ ! -d '/mnt/.new/dev' ]; then ck mkdir_dev mkdir -p '/mnt/.new/dev'; fi")
+                        for (sub in selectiveDevSubs) {
+                            appendLine("if [ -d '/dev/$sub' ]; then [ ! -d '/mnt/.new/dev/$sub' ] && ck mkdir_dev_sub mkdir -p '/mnt/.new/dev/$sub'; ck 'dev_$sub' bb_mount --bind '/dev/$sub' '/mnt/.new/dev/$sub'; fi")
+                        }
+                    }
+                    continue
+                }
                 val flag = if (bind.mode == "bind") "--bind" else "--rbind"
                 val dstInView = "/mnt/.new${bind.destination}"
                 val tag = "live_${idx}_${bind.destination.trim('/').ifEmpty { "root" }.replace('/', '_')}"
                 appendLine("if [ -d ${q(bind.source)} ] && [ ! -d ${q(dstInView)} ]; then ck mkdir_dst mkdir -p ${q(dstInView)}; fi")
                 val mirror = privateMirror(bind)
                 if (isApkRule(bind)) {
+                    if (plan.mounts.replaceApkBind) continue
                     // Preserve the randomized path and all splits without importing other packages.
                     appendLine("apk_stage=/mnt/.isolview-apks")
                     appendLine("ck apk_stage bb_mkdir -p \"\$apk_stage\"")
@@ -472,7 +648,12 @@ internal object PlanScriptBuilder {
                 }
             }
 
-            for (face in storageFaces) {
+            if (named) {
+                appendLine("ck storage $STORAGE mount ${q(plan.id)} /mnt/.new/storage/emulated \"\$1\"")
+                appendLine("for pair in \$1; do")
+                appendLine("  ck storage_pkg test -d \"/mnt/.new/storage/emulated/0/Android/data/\${pair%%:*}\"")
+                appendLine("done")
+            } else for (face in storageFaces) {
                 for (target in plan.policy.targets) {
                     val pkg = target.packageName
                     val realSrc = "/data/media/0/Android/$face/$pkg"
@@ -498,15 +679,20 @@ internal object PlanScriptBuilder {
         }
     }
 
-    fun buildUmountScript(plan: AssemblyPlan, clearDelta: Boolean): String {
+    fun buildUmountScript(plan: AssemblyPlan, clearDelta: Boolean, named: Boolean = false): String {
         val p = plan.normalized()
         val q = RootDeviceSource::shellLiteral
         val allowClearDelta = clearDelta && isSafeDeltaPathToClear(p.delta.directory)
 
         return buildString {
             appendLine("#!/system/bin/sh")
-            appendCommonHelpers()
+            appendCommonHelpers(named)
 
+            if (named) {
+                with(NamedAssembly) { unmount(p, clearDelta) }
+                return@buildString
+            }
+            appendLine("[ ! -e /proc/isolation/views ] || step_abort 1 '设备支持独立视图，拒绝全局操作'")
             appendLine("CLEAR_REQUESTED=${if (allowClearDelta) 1 else 0}")
             appendLine("wait_for_release() {")
             appendLine("  n=0")
@@ -588,7 +774,7 @@ internal object PlanScriptBuilder {
         }
     }
 
-    private fun StringBuilder.appendCommonHelpers() {
+    private fun StringBuilder.appendCommonHelpers(named: Boolean) {
         appendLine("find_bb() {")
         appendLine("  for p in /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /data/adb/magisk/busybox; do")
         appendLine("    [ -x \"\$p\" ] && { echo \"\$p\"; return 0; }")
@@ -603,6 +789,7 @@ internal object PlanScriptBuilder {
         appendLine("step_ok()    { printf '@@STEP:%s:OK:%s@@\\n' \"\$1\" \"\$2\"; }")
         appendLine("step_skip()  { printf '@@STEP:%s:SKIP:%s@@\\n' \"\$1\" \"\$2\"; }")
         appendLine("step_abort() { printf '@@STEP:%s:FAIL:%s@@\\n' \"\$1\" \"\$2\"; exit 1; }")
+        if (named) return
         appendLine("cleanup_holders() {")
         appendLine("  _inums=\"\$1\"")
         appendLine("  if [ -f /data/local/tmp/.isolview_holder.pid ]; then")
@@ -704,10 +891,19 @@ internal object PlanExecutor {
 
     suspend fun executeMount(
         plan: AssemblyPlan,
+        persistPrepared: suspend (AssemblyPlan) -> Unit,
         onProgress: (PlanExecutionReport) -> Unit,
     ): Pair<PlanExecutionReport, DeviceSnapshot> {
-        val cleanPlan = plan.normalized()
-        var steps = PlanScriptBuilder.initialMountSteps()
+        var cleanPlan = plan.normalized()
+        val before = RootDeviceSource.read()
+        val named = before.namedViews != null
+        var steps = PlanScriptBuilder.initialMountSteps().map {
+            when {
+                named && it.id == "1" -> it.copy(title = "1. 检查冲突并定义独立视图")
+                named && it.id == "4" -> it.copy(title = "4. 创建独立 holder，挂载时自动关联")
+                else -> it
+            }
+        }
         val logs = mutableListOf<String>()
 
         fun emit(running: Boolean, succeeded: Boolean?, headline: String): PlanExecutionReport {
@@ -725,10 +921,60 @@ internal object PlanExecutor {
             return report
         }
 
-        val preErrors = AssemblyPlanValidator.validateForMount(cleanPlan)
-        if (preErrors.isNotEmpty()) {
-            val msg = preErrors.first()
-            logs += preErrors.map { "[校验拒] $it" }
+        val errors = mutableListOf<String>().apply {
+            addAll(AssemblyPlanValidator.validateForMount(cleanPlan))
+            if (before.status is DeviceRead.Unavailable) add(before.status.reason)
+            if (named) addAll(NamedAssembly.validate(cleanPlan))
+        }
+        val checkNodes = cleanPlan.mounts.overrides.any {
+            it.targetPath.startsWith("/proc/") || it.targetPath.startsWith("/sys/")
+        } ||
+            cleanPlan.mounts.instances.any {
+                it.nodeRecipe != null || it.nodeEdits.isNotEmpty() || it.addedNodes.isNotEmpty()
+            }
+        if (errors.isEmpty() && checkNodes) {
+            emit(true, null, "正在校验原始节点表、覆写规则与副本…")
+            try {
+                val prepared = NodeTables.prepareMount(cleanPlan)
+                if (prepared != cleanPlan) {
+                    persistPrepared(prepared)
+                    cleanPlan = prepared
+                    logs += "节点副本已重建并校验"
+                } else logs += "节点副本校验完成"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errors += e.message ?: "节点副本校验失败"
+            }
+        }
+        val replacing = named && cleanPlan.id in before.holders && cleanPlan.id in before.namedViews
+        if (replacing && errors.isEmpty()) {
+            val oldNs = before.holders.getValue(cleanPlan.id)
+            val status = (before.status as? DeviceRead.Available)?.data
+            val uids = (before.packageUids as? DeviceRead.Available)?.data.orEmpty()
+            val wanted = cleanPlan.policy.targets.mapNotNull { uids[it.packageName] }.toSet()
+            if (status?.bindings.orEmpty().any { it.uid in wanted && it.view.namespaceInode != oldNs }) {
+                errors += "目标 UID 已在其他视图中运行"
+            }
+            if (before.namedViews.orEmpty().any { (name, def) ->
+                    name != cleanPlan.id && AssemblyPlanValidator.pathsOverlap(def.delta, cleanPlan.delta.directory)
+                }) errors += "写层已被其他定义占用"
+            if (errors.isEmpty()) {
+                emit(true, null, "正在检查新配置，原视图仍在运行…")
+                try {
+                    val checkScript = PlanScriptBuilder.buildMountScript(cleanPlan, named = true, preflightOnly = true)
+                    val check = RootDeviceSource.streamCommand(checkScript) { logs += it }
+                    if (check.exitCode != 0 || check.timedOut) errors += "新配置预检失败，已保留原视图"
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    errors += e.message ?: "无法预检新配置"
+                }
+            }
+        }
+        if (errors.isNotEmpty()) {
+            val msg = errors.first()
+            logs += errors.map { "[校验拒] $it" }
             steps = steps.map {
                 if (it.id == "0") it.copy(status = ExecutionStepStatus.Failed, summary = msg) else it
             }
@@ -737,8 +983,14 @@ internal object PlanExecutor {
             return finalReport to snapshot
         }
 
+        if (replacing) {
+            // Reassemble only a verified local runtime. Never clear the writable layer.
+            val (release, after) = executeUmount(plan, clearDelta = false, onProgress = onProgress)
+            if (release.succeeded != true) return release to after
+        }
+
         emit(running = true, succeeded = null, headline = "正在按固定顺序装配「${cleanPlan.name}」…")
-        val script = PlanScriptBuilder.buildMountScript(cleanPlan)
+        val script = PlanScriptBuilder.buildMountScript(cleanPlan, named)
         var cmdError: String? = null
         val cmdResult = try {
             RootDeviceSource.streamCommand(script, timeoutSeconds = 120L) { line ->
@@ -791,7 +1043,7 @@ internal object PlanExecutor {
                     )
                     is PlanRuntimeEvaluation.Unmounted -> rec.copy(
                         status = ExecutionStepStatus.Succeeded,
-                        summary = "回读状态：UNMOUNTED（views=0）",
+                        summary = "回读状态：当前视图未装配",
                     )
                     is PlanRuntimeEvaluation.MountedDrift -> rec.copy(
                         status = if (scriptOk) ExecutionStepStatus.Failed else ExecutionStepStatus.Succeeded,
@@ -825,7 +1077,11 @@ internal object PlanExecutor {
         onProgress: (PlanExecutionReport) -> Unit,
     ): Pair<PlanExecutionReport, DeviceSnapshot> {
         val cleanPlan = plan.normalized()
-        var steps = PlanScriptBuilder.initialUmountSteps()
+        val before = RootDeviceSource.read()
+        val named = before.namedViews != null
+        var steps = PlanScriptBuilder.initialUmountSteps().map {
+            if (named && it.id == "3") it.copy(title = "3. 解除当前视图绑定并回收实例") else it
+        }
         val logs = mutableListOf<String>()
 
         fun emit(running: Boolean, succeeded: Boolean?, headline: String): PlanExecutionReport {
@@ -844,7 +1100,17 @@ internal object PlanExecutor {
         }
 
         emit(running = true, succeeded = null, headline = "正在拆卸当前隔离视图…")
-        val script = PlanScriptBuilder.buildUmountScript(cleanPlan, clearDelta)
+        val refusal = when {
+            before.status is DeviceRead.Unavailable -> before.status.reason
+            named && (!AssemblyPlanIds.isValid(cleanPlan.id) || !NamedAssembly.validDelta(cleanPlan.delta.directory)) ->
+                "视图 ID 或写层路径无效"
+            else -> null
+        }
+        if (refusal != null) {
+            steps = steps.map { if (it.id == "1") it.copy(status = ExecutionStepStatus.Failed, summary = refusal) else it }
+            return emit(false, false, refusal) to before
+        }
+        val script = PlanScriptBuilder.buildUmountScript(cleanPlan, clearDelta, named)
         var cmdError: String? = null
         val cmdResult = try {
             RootDeviceSource.streamCommand(script, timeoutSeconds = 60L) { line ->
@@ -881,13 +1147,18 @@ internal object PlanExecutor {
         emit(running = true, succeeded = null, headline = "4. 正在回读 /proc/isolation/status 确认拆卸…")
         val snapshot = RootDeviceSource.read()
         val statusData = (snapshot.status as? DeviceRead.Available)?.data
-        val cleanlyUnmounted = statusData != null && statusData.views.isEmpty() && statusData.bindings.isEmpty()
+        val cleanlyUnmounted = statusData != null && if (named) {
+            val ns = before.holders[cleanPlan.id]
+            snapshot.namedViews?.containsKey(cleanPlan.id) == false &&
+                statusData.views.none { it.namespaceInode == ns } &&
+                statusData.bindings.none { it.view.namespaceInode == ns }
+        } else statusData.views.isEmpty() && statusData.bindings.isEmpty()
         steps = steps.map { rec ->
             if (rec.id == "4") {
                 when {
                     cleanlyUnmounted -> rec.copy(
                         status = ExecutionStepStatus.Succeeded,
-                        summary = "回读确认：views=0，bind=0（未装配）",
+                        summary = if (named) "回读确认：当前视图已解除" else "回读确认：views=0，bind=0（未装配）",
                     )
                     snapshot.status is DeviceRead.Unavailable -> rec.copy(
                         status = ExecutionStepStatus.Failed,

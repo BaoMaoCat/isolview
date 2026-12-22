@@ -206,4 +206,67 @@ class PlanExecutorTest {
         assertEquals("通过校验", steps.first { it.id == "0" }.summary)
         assertEquals(listOf("resolved pkg:uid = com.termux:10347"), logs)
     }
+
+    @Test fun standardPartitionsMountWithoutShadowingHostBinds() {
+        val standard = AssemblyPlanDefaults.createStandard()
+        assertEquals(standard.mounts, AssemblyPlanDefaults.createBlank().mounts)
+        assertTrue(AssemblyPlanValidator.validateForMount(standard).isEmpty())
+        val scopes = standard.mounts.instances.map { it.scope }
+        assertEquals(listOf("/", "/data", "/proc", "/storage", "/system", "/vendor", "/product", "/system_ext", "/vendor_dlkm", "/system_dlkm", "/sys"), scopes)
+        for (named in listOf(true, false)) {
+            val script = PlanScriptBuilder.buildMountScript(standard, named)
+            for (path in scopes.drop(4).dropLast(1)) {
+                assertTrue(script.lines().any { "mount -t isolview" in it &&
+                    "nodes=/data/local/tmp/static-16937301/cap$path.mnt.fixed" in it && "scope=$path" in it &&
+                    "live=$path" in it && "/mnt/.new$path" in it })
+                assertFalse(script.lines().any { "bb_mount --" in it && "/mnt/.new$path" in it })
+            }
+        }
+        val conflict = standard.copy(mounts = standard.mounts.copy(liveBinds = plan.mounts.liveBinds))
+        assertTrue(AssemblyPlanValidator.validateForSave(conflict).any { "活体绑定冲突" in it })
+    }
+
+    @Test fun partitionSwitchPreservesSavedNodesAndOtherBinds() {
+        val existing = plan.mounts.instances.map { it.copy(nodes = it.nodes + ".custom") }
+        val custom = LiveBind("bind", "/etc/hosts", "/system/etc/hosts")
+        val result = AssemblyPlanDefaults.withPartitionSnapshots(existing, plan.mounts.liveBinds + custom)
+        assertEquals(existing, result.first.take(existing.size))
+        assertEquals(11, result.first.size)
+        assertEquals(AssemblyPlanDefaults.standardLiveBinds() + custom, result.second)
+        assertEquals(result, AssemblyPlanDefaults.withPartitionSnapshots(result.first, result.second))
+        assertEquals(plan.mounts.liveBinds, AssemblyPlanDefaults.standardLiveBinds(existing))
+    }
+
+    @Test fun tenInstanceUpgradeKeepsNativeSysSubmountsWithoutWholeTreeBind() {
+        val standard = AssemblyPlanDefaults.createStandard()
+        val ten = standard.mounts.instances.filterNot { it.scope == "/sys" }
+        val legacy = AssemblyPlanDefaults.standardLiveBinds(ten)
+        assertTrue(LiveBind("rbind", "/sys", "/sys") in legacy)
+        val upgraded = AssemblyPlanDefaults.withPartitionSnapshots(ten, legacy)
+        assertEquals(standard.mounts.instances, upgraded.first)
+        assertEquals(standard.mounts.liveBinds, upgraded.second)
+        assertFalse(upgraded.second.any { it.destination == "/sys" })
+        val script = PlanScriptBuilder.buildMountScript(standard, true)
+        assertTrue(script.contains("dynamic/sys.mnt.fixed,scope=/sys,live=/sys"))
+        for (dir in listOf("fs/cgroup", "fs/selinux", "kernel/tracing")) {
+            assertTrue(LiveBind("bind", "/sys/$dir", "/sys/$dir") in upgraded.second)
+        }
+        for (dir in listOf("devices/virtual/block", "class/block", "block", "dev/block",
+            "class/net", "devices/virtual/net", "bus/usb/devices")) {
+            assertFalse(upgraded.second.any { it.destination == "/sys/$dir" })
+        }
+    }
+
+    @Test fun sixInstanceUpgradePairsAllTablesWithNewImage() {
+        val old = plan.mounts.instances + listOf("/system", "/vendor").map {
+            PlanInstance(it, it, "/data/local/tmp/cap$it.mnt.fixed", it, false)
+        }
+        val upgraded = AssemblyPlanDefaults.withPartitionSnapshots(old, plan.mounts.liveBinds)
+        val standard = AssemblyPlanDefaults.createStandard()
+        assertEquals(standard.mounts.instances, upgraded.first)
+        assertEquals("/mnt/base-16937301", standard.base.mountPoint)
+        assertEquals("/data/local/tmp/static-16937301/base.erofs", standard.base.imagePath)
+        assertTrue(upgraded.first.take(4).drop(1).all { "/dynamic/" in it.nodes })
+        assertTrue(upgraded.first.first().nodes.endsWith("/cap/root.mnt.fixed"))
+    }
 }

@@ -20,6 +20,7 @@
 #include <linux/isolation.h>
 #include <linux/quota.h>
 #include <linux/quotaops.h>
+#include <linux/xarray.h>
 #include <linux/math64.h>
 #include <linux/uidgid.h>
 #include <linux/kdev_t.h>
@@ -387,7 +388,7 @@ EXPORT_SYMBOL_GPL(isolation_cfg_get);
  * Locking: writers take isolation_views_lock (mutex); readers walk under
  * rcu_read_lock.  Teardown invariant (B): put_nsproxy() NEVER runs under
  * isolation_views_lock -- a pin drop can cascade into ns teardown ->
- * mount dissolve -> isolview_info_release -> isolation_view_mnt_ref(-1)
+ * mount dissolve -> isolview_info_release -> isolation_view_detach()
  * which re-enters this mutex (and would sleep in atomic from an RCU
  * callback).  view_unlink_locked() therefore only unlinks; the grace
  * period + pin drop + free run in workqueue process context.  Readers
@@ -399,8 +400,25 @@ struct isolation_view {
 	struct nsproxy		*ns;	/* pinned; ns->mnt_ns is the key */
 	int			mnt_refs;
 	bool			registered;
+	u64			cookie;
+	struct view_definition	*definition; /* non-NULL while named mounts exist */
 };
 
+/* Definitions survive namespace teardown. All links between the two
+ * registries and all UID lookups are protected by isolation_views_lock.
+ * RCU readers may only test whether definition is NULL, never follow it.
+ */
+struct view_definition {
+	struct list_head link;
+	char *name;
+	struct isolview_res *res;
+	struct isolation_view *runtime;
+	unsigned int apps;
+};
+
+static LIST_HEAD(view_definitions);
+static DEFINE_XARRAY(view_uids);
+static u64 next_cookie;
 static LIST_HEAD(isolation_views);
 static DEFINE_MUTEX(isolation_views_lock);
 
@@ -410,7 +428,7 @@ static struct isolation_view *view_find_ns(struct mnt_namespace *mnt_ns)
 	struct isolation_view *v;
 
 	list_for_each_entry(v, &isolation_views, link)
-		if (v->ns->mnt_ns == mnt_ns)
+		if (v->ns && v->ns->mnt_ns == mnt_ns)
 			return v;
 	return NULL;
 }
@@ -421,7 +439,7 @@ static struct isolation_view *view_find_inum(unsigned int inum)
 	struct isolation_view *v;
 
 	list_for_each_entry(v, &isolation_views, link)
-		if (from_mnt_ns(v->ns->mnt_ns)->inum == inum)
+		if (v->ns && from_mnt_ns(v->ns->mnt_ns)->inum == inum)
 			return v;
 	return NULL;
 }
@@ -435,13 +453,14 @@ static struct isolation_view *view_create(struct nsproxy *ns)
 	if (!v)
 		return NULL;
 	v->ns = ns;
+	v->cookie = ++next_cookie;
 	list_add_rcu(&v->link, &isolation_views);
 	return v;
 }
 
 /* Retire tail: process context, no lock held.  The grace period lets
  * RCU readers finish dereferencing v->ns before the pin is dropped;
- * the drop itself may cascade into isolation_view_mnt_ref(-1) -- which
+ * the drop itself may cascade into isolation_view_detach() -- which
  * is exactly why it must not run under isolation_views_lock. */
 static void view_retire_work(struct work_struct *work)
 {
@@ -456,10 +475,201 @@ static void view_retire_work(struct work_struct *work)
 /* caller holds isolation_views_lock; unlink now, retire later */
 static void view_unlink_locked(struct isolation_view *v)
 {
+	if (v->definition)
+		v->definition->runtime = NULL;
 	list_del_rcu(&v->link);
 	INIT_WORK(&v->work, view_retire_work);
 	schedule_work(&v->work);
 }
+
+static struct view_definition *definition_find(const char *name)
+{
+	struct view_definition *d;
+
+	lockdep_assert_held(&isolation_views_lock);
+	list_for_each_entry(d, &view_definitions, link)
+		if (!strcmp(name, d->name))
+			return d;
+	return NULL;
+}
+
+void isolation_view_res_put(struct isolview_res *r)
+{
+	if (!r || !refcount_dec_and_test(&r->refs))
+		return;
+	kfree(r->baseline);
+	kfree(r->mntmap);
+	kfree(r->delta);
+	kfree(r->mntinfo);
+	kfree(r->servelist);
+	kfree(r);
+}
+EXPORT_SYMBOL_GPL(isolation_view_res_put);
+
+struct isolview_res *isolation_view_res_get(const char *name)
+{
+	struct isolview_res *r = ERR_PTR(-ENOENT);
+	struct view_definition *d;
+
+	if (!name || !*name)
+		return ERR_PTR(-EINVAL);
+	mutex_lock(&isolation_views_lock);
+	d = definition_find(name);
+	if (d) {
+		r = d->res;
+		refcount_inc(&r->refs);
+	}
+	mutex_unlock(&isolation_views_lock);
+	return r;
+}
+EXPORT_SYMBOL_GPL(isolation_view_res_get);
+
+static void definition_free(struct view_definition *d)
+{
+	isolation_view_res_put(d->res);
+	kfree(d->name);
+	kfree(d);
+}
+
+static int view_define(const char *name, const char *base, const char *nodes,
+		       const char *delta, const char *mntinfo, const char *servelist)
+{
+	struct view_definition *d;
+	struct isolview_res *r;
+	int ret = -ENOMEM;
+
+	if (!name || !*name || !base || !*base || !nodes || !*nodes ||
+	    !delta || !*delta)
+		return -EINVAL;
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r)
+		goto fail;
+	refcount_set(&r->refs, 1);
+	mutex_init(&r->snapshot_lock);
+	d->res = r;
+	d->name = kstrdup(name, GFP_KERNEL);
+	r->baseline = kstrdup(base, GFP_KERNEL);
+	r->mntmap = kstrdup(nodes, GFP_KERNEL);
+	r->delta = kstrdup(delta, GFP_KERNEL);
+	r->mntinfo = kstrdup(mntinfo, GFP_KERNEL);
+	r->servelist = kstrdup(servelist, GFP_KERNEL);
+	if (!d->name || !r->baseline || !r->mntmap || !r->delta ||
+	    (mntinfo && !r->mntinfo) || (servelist && !r->servelist))
+		goto fail;
+
+	mutex_lock(&isolation_views_lock);
+	if (definition_find(name)) {
+		mutex_unlock(&isolation_views_lock);
+		ret = -EEXIST;
+		goto fail;
+	}
+	list_add_tail(&d->link, &view_definitions);
+	mutex_unlock(&isolation_views_lock);
+	return 0;
+fail:
+	definition_free(d);
+	return ret;
+}
+
+int isolation_view_define(const char *name, const char *baseline,
+			  const char *mntmap, const char *delta)
+{
+	return view_define(name, baseline, mntmap, delta, NULL, NULL);
+}
+EXPORT_SYMBOL_GPL(isolation_view_define);
+
+static int view_set_app(const char *name, uid_t uid, bool bind)
+{
+	struct view_definition *d, *owner;
+	int ret = -ENOENT;
+
+	if (!name || !*name || uid == (uid_t)-1)
+		return -EINVAL;
+	mutex_lock(&isolation_views_lock);
+	d = definition_find(name);
+	if (!d)
+		goto out;
+	owner = xa_load(&view_uids, uid);
+	if (bind && !owner) {
+		ret = xa_insert(&view_uids, uid, d, GFP_KERNEL);
+		if (!ret)
+			d->apps++;
+	} else if (owner == d) {
+		if (!bind) {
+			xa_erase(&view_uids, uid);
+			d->apps--;
+		}
+		ret = 0;
+	} else if (bind) {
+		ret = -EBUSY;
+	}
+out:
+	mutex_unlock(&isolation_views_lock);
+	return ret;
+}
+
+int isolation_view_bind_app(const char *name, uid_t uid)
+{
+	return view_set_app(name, uid, true);
+}
+EXPORT_SYMBOL_GPL(isolation_view_bind_app);
+
+int isolation_view_unbind_app(const char *name, uid_t uid)
+{
+	return view_set_app(name, uid, false);
+}
+EXPORT_SYMBOL_GPL(isolation_view_unbind_app);
+
+bool isolation_view_app_ns(uid_t uid, struct mnt_namespace *ns)
+{
+	struct view_definition *d;
+	bool ok;
+
+	mutex_lock(&isolation_views_lock);
+	d = xa_load(&view_uids, uid);
+	ok = d && d->runtime && d->runtime->ns->mnt_ns == isolation_owner(ns);
+	mutex_unlock(&isolation_views_lock);
+	return ok;
+}
+EXPORT_SYMBOL_GPL(isolation_view_app_ns);
+
+int isolation_view_drop(const char *name)
+{
+	struct view_definition *d;
+	int ret = -ENOENT;
+
+	if (!name || !*name)
+		return -EINVAL;
+	mutex_lock(&isolation_views_lock);
+	d = definition_find(name);
+	if (d) {
+		/* Include mounts in progress and force-retired superblocks. */
+		if (d->runtime || d->apps || refcount_read(&d->res->refs) != 1) {
+			/* Auto-retire orphan dead-holder nsproxy<->mnt_ns<->sb cycle. */
+			if (d->runtime && !d->apps && !d->runtime->registered &&
+			    d->runtime->ns && d->runtime->ns->mnt_ns &&
+			    atomic_read(&d->runtime->ns->count) == 1 &&
+			    refcount_read(&from_mnt_ns(d->runtime->ns->mnt_ns)->count) == 1) {
+				isol_event("force", "drop=%s inum=%u",
+					   d->name,
+					   (unsigned int)from_mnt_ns(d->runtime->ns->mnt_ns)->inum);
+				view_unlink_locked(d->runtime);
+			}
+			ret = -EBUSY;
+		} else {
+			list_del(&d->link);
+			ret = 0;
+		}
+	}
+	mutex_unlock(&isolation_views_lock);
+	if (!ret)
+		definition_free(d);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(isolation_view_drop);
 
 static struct nsproxy *nsproxy_get_ref(struct task_struct *task)
 {
@@ -483,47 +693,16 @@ static struct nsproxy *nsproxy_get_ref(struct task_struct *task)
 static int isolation_uid_policy(const char *targets, uid_t uid,
 				unsigned int *inum, bool *have_inum)
 {
-	char want[16];
 	const char *p = targets;
 
-	snprintf(want, sizeof(want), "%u", uid);
 	while (*p) {
 		const char *nl = strchr(p, '\n');
 		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		uid_t parsed;
 
-		while (len && (p[len - 1] == '\r' || p[len - 1] == ' '))
-			len--;
-		if (len && p[0] != '#') {
-			size_t ulen = strlen(want);
-
-			if (len >= ulen && !strncmp(p, want, ulen) &&
-			    (len == ulen || p[ulen] == ' ' ||
-			     p[ulen] == '\t')) {
-				const char *q = p + ulen;
-				size_t rest = len - ulen;
-
-				*have_inum = false;
-				*inum = 0;
-				while (rest && (*q == ' ' || *q == '\t')) {
-					q++;
-					rest--;
-				}
-				if (rest) {
-					char tok[32];
-					unsigned int val;
-
-					if (rest >= sizeof(tok))
-						return -EINVAL;
-					memcpy(tok, q, rest);
-					tok[rest] = '\0';
-					if (kstrtouint(tok, 10, &val))
-						return -EINVAL;
-					*inum = val;
-					*have_inum = true;
-				}
-				return 0;
-			}
-		}
+		if (!isolation_policy_parse_line(p, len, &parsed, inum, have_inum) &&
+		    parsed == uid)
+			return 0;
 		if (!nl)
 			break;
 		p = nl + 1;
@@ -678,6 +857,134 @@ static const struct proc_ops isolation_ns_pops = {
 	.proc_write	= isolation_ns_write,
 };
 
+/* /proc/isolation/views: define name= baseline= mntmap= delta=
+ * [mntinfo=] [servelist=], bind/unbind name= uid=, drop name=.
+ * Keys may be in any order. Values are single tokens.
+ */
+enum view_key {
+	VK_NAME, VK_BASE, VK_MAP, VK_DELTA, VK_INFO, VK_SERVE, VK_UID, VK_MAX,
+};
+
+static const char * const view_keys[VK_MAX] = {
+	[VK_NAME] = "name", [VK_BASE] = "baseline", [VK_MAP] = "mntmap",
+	[VK_DELTA] = "delta", [VK_INFO] = "mntinfo", [VK_SERVE] = "servelist",
+	[VK_UID] = "uid",
+};
+
+static int view_command(char *p)
+{
+	const char *val[VK_MAX] = {}, *cmd = NULL;
+	unsigned int uid, keys = 0;
+	char *tok;
+
+	while ((tok = strsep(&p, " ")) != NULL) {
+		char *key;
+		int i;
+
+		if (!*tok)
+			continue;
+		key = strsep(&tok, "=");
+		if (!tok && !cmd) {
+			cmd = key;
+			continue;
+		}
+		if (!tok || !*tok)
+			return -EINVAL;
+		i = match_string(view_keys, VK_MAX, key);
+		if (i < 0 || val[i])
+			return -EINVAL;
+		val[i] = tok;
+		keys |= BIT(i);
+	}
+
+	if (!cmd || !val[VK_NAME])
+		return -EINVAL;
+	if (!strcmp(cmd, "define") && !val[VK_UID])
+		return view_define(val[VK_NAME], val[VK_BASE], val[VK_MAP],
+				   val[VK_DELTA], val[VK_INFO], val[VK_SERVE]);
+	if (!strcmp(cmd, "drop") && keys == BIT(VK_NAME))
+		return isolation_view_drop(val[VK_NAME]);
+	if (keys != (BIT(VK_NAME) | BIT(VK_UID)) ||
+	    kstrtouint(val[VK_UID], 10, &uid))
+		return -EINVAL;
+	if (!strcmp(cmd, "bind"))
+		return isolation_view_bind_app(val[VK_NAME], uid);
+	if (!strcmp(cmd, "unbind"))
+		return isolation_view_unbind_app(val[VK_NAME], uid);
+	return -EINVAL;
+}
+
+static ssize_t isolation_views_write(struct file *file, const char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	char *orig;
+	int ret = -EINVAL;
+
+	if (!count || count > PAGE_SIZE)
+		return -EINVAL;
+	orig = memdup_user_nul(buf, count);
+	if (IS_ERR(orig))
+		return PTR_ERR(orig);
+	if (!memchr(orig, '\0', count)) {
+		if (orig[count - 1] == '\n')
+			orig[count - 1] = '\0';
+		if (!strpbrk(orig, "\t\r\n\v\f"))
+			ret = view_command(orig);
+	}
+	kfree(orig);
+	return ret ? ret : count;
+}
+
+static int isolation_views_show(struct seq_file *m, void *v)
+{
+	struct view_definition *d;
+
+	mutex_lock(&isolation_views_lock);
+	list_for_each_entry(d, &view_definitions, link) {
+		struct isolview_res *r = d->res;
+
+		seq_printf(m, "%s\t%s\t%s\t%s\tapps=%u\trefs=%u\n",
+			   d->name, r->baseline, r->mntmap, r->delta, d->apps,
+			   refcount_read(&r->refs));
+	}
+	mutex_unlock(&isolation_views_lock);
+	return 0;
+}
+
+static int isolation_views_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, isolation_views_show, NULL);
+}
+
+static const struct proc_ops isolation_views_pops = {
+	.proc_open	= isolation_views_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+	.proc_write	= isolation_views_write,
+};
+
+
+/* Called under isolation_views_lock by both attach and status. */
+static struct isolation_view *policy_view_locked(unsigned int inum,
+					       bool have_inum)
+{
+	struct isolation_view *ve, *hit;
+	int n;
+
+	if (have_inum)
+		return view_find_inum(inum);
+	hit = NULL;
+	n = 0;
+	list_for_each_entry(ve, &isolation_views, link) {
+		if (!ve->registered)
+			continue;
+		n++;
+		hit = ve;
+	}
+	return n == 1 ? hit : NULL;
+}
+
 /*
  * Resolve @uid to its container's nsproxy.  Returns one extra ref for
  * the caller (isolation_switch_mntns() consumes it on success; the
@@ -696,60 +1003,55 @@ static const struct proc_ops isolation_ns_pops = {
  */
 struct nsproxy *isolation_ns_get(uid_t uid)
 {
+	struct view_definition *d;
 	struct isolation_view *v;
-	struct nsproxy *ns;
+	struct nsproxy *ns = NULL;
 	char *targets, *baseline;
 	unsigned int inum = 0;
 	bool have_inum = false;
 	int ret;
 
-	ret = isolation_cfg_get(&targets, &baseline);
-	if (ret || !targets) {
-		kfree(targets);
-		kfree(baseline);
-		return NULL;
-	}
-	kfree(baseline);
-
-	ret = isolation_uid_policy(targets, uid, &inum, &have_inum);
-	kfree(targets);
-	if (ret)
-		return NULL;	/* not targeted */
-
 	mutex_lock(&isolation_views_lock);
-	if (have_inum) {
-		v = view_find_inum(inum);
-		if (!v) {
+	d = xa_load(&view_uids, uid);
+	if (d) {
+		if (!d->runtime) {
 			mutex_unlock(&isolation_views_lock);
 			return ERR_PTR(-ENOENT);
 		}
-		ns = v->ns;
-	} else {
-		int n = 0;
-
-		ns = NULL;
-		list_for_each_entry(v, &isolation_views, link) {
-			if (!v->registered)
-				continue;
-			n++;
-			ns = v->ns;
-		}
-		if (n != 1) {
-			mutex_unlock(&isolation_views_lock);
-			pr_warn("isolation: legacy uid=%u but %d registered views: need ns_inum\n",
-				uid, n);
-			return ERR_PTR(-EINVAL);
-		}
+		ns = d->runtime->ns;
+		goto pin;
 	}
-	/* ref under lock: a concurrent unregister may retire the entry
-	 * (and its last nsproxy ref) as soon as we drop the mutex */
+	mutex_unlock(&isolation_views_lock);
+
+	ret = isolation_cfg_get(&targets, &baseline);
+	kfree(baseline);
+	if (ret || !targets) {
+		kfree(targets);
+		return NULL;
+	}
+	ret = isolation_uid_policy(targets, uid, &inum, &have_inum);
+	kfree(targets);
+	if (ret)
+		return NULL;
+
+	mutex_lock(&isolation_views_lock);
+	d = xa_load(&view_uids, uid);
+	v = d ? d->runtime : policy_view_locked(inum, have_inum);
+	if (!v) {
+		int err = d || have_inum ? -ENOENT : -EINVAL;
+
+		mutex_unlock(&isolation_views_lock);
+		return ERR_PTR(err);
+	}
+	ns = v->ns;
+pin:
 	get_nsproxy(ns);
 	mutex_unlock(&isolation_views_lock);
-	return ns;
+	return d ? isolation_app_proxy(ns) : ns;
 }
 EXPORT_SYMBOL_GPL(isolation_ns_get);
 
-/* Is @ns one of the view mount-namespaces? */
+/* S7d gate: is @ns one of the view mount-namespaces? */
 bool isolation_ns_is(struct mnt_namespace *mnt_ns)
 {
 	struct isolation_view *v;
@@ -757,9 +1059,10 @@ bool isolation_ns_is(struct mnt_namespace *mnt_ns)
 
 	if (!mnt_ns)
 		return false;
+	mnt_ns = isolation_owner(mnt_ns);
 	rcu_read_lock();
 	list_for_each_entry_rcu(v, &isolation_views, link) {
-		if (v->ns->mnt_ns == mnt_ns) {
+		if (v->ns && v->ns->mnt_ns == mnt_ns) {
 			ok = true;
 			break;
 		}
@@ -768,14 +1071,37 @@ bool isolation_ns_is(struct mnt_namespace *mnt_ns)
 	return ok;
 }
 
+struct nsproxy *isolation_ns_get_by_mntns(struct mnt_namespace *mnt_ns)
+{
+	struct isolation_view *v;
+	struct nsproxy *ns = NULL;
+
+	if (!mnt_ns)
+		return NULL;
+	mutex_lock(&isolation_views_lock);
+	list_for_each_entry(v, &isolation_views, link) {
+		if (v->ns && v->ns->mnt_ns == mnt_ns) {
+			get_nsproxy(v->ns);
+			ns = v->ns;
+			break;
+		}
+	}
+	mutex_unlock(&isolation_views_lock);
+	return ns;
+}
+EXPORT_SYMBOL_GPL(isolation_ns_get_by_mntns);
+
 /*
  * isolview mount accounting: fill_super (+1) / put_super (-1).
  * A mount in a not-yet-registered ns creates a count-only entry so the
  * -EBUSY unregister guard works in any SOP order; the gate treats it
  * like a view (mounted ∪ registered).
  */
-int isolation_view_mnt_ref(struct mnt_namespace *mnt_ns, int delta)
+static int view_mnt_update(struct mnt_namespace *mnt_ns, int delta,
+			   struct isolview_res *res, u64 *cookie)
 {
+	struct view_definition *d = NULL, *entry;
+	struct nsproxy *put = NULL;
 	struct isolation_view *v;
 	int ret = 0;
 
@@ -783,40 +1109,97 @@ int isolation_view_mnt_ref(struct mnt_namespace *mnt_ns, int delta)
 		return -EINVAL;
 	mutex_lock(&isolation_views_lock);
 	v = view_find_ns(mnt_ns);
-	if (!v) {
-		struct nsproxy *ns;
-
-		if (delta < 0) {
+	if (res) {
+		list_for_each_entry(entry, &view_definitions, link) {
+			if (entry->res == res) {
+				d = entry;
+				break;
+			}
+		}
+		if (!d) {
 			ret = -ENOENT;
 			goto out;
 		}
-		ns = nsproxy_get_ref(current);
-		if (!ns || ns->mnt_ns != mnt_ns) {
-			if (ns)
-				put_nsproxy(ns);
-			ret = -ESRCH;
-			goto out;
-		}
-		v = view_create(ns);
-		if (!v) {
-			put_nsproxy(ns);
-			ret = -ENOMEM;
+		if (d->runtime && d->runtime != v) {
+			ret = -EBUSY;
 			goto out;
 		}
 	}
+	if (delta < 0) {
+		/* A force-retired superblock must not debit a new runtime. */
+		if (!v || (cookie && *cookie != v->cookie)) {
+			ret = -ENOENT;
+			goto out;
+		}
+		if (delta < -v->mnt_refs) {
+			ret = -EINVAL;
+			goto out;
+		}
+	} else if (!v) {
+		put = nsproxy_get_ref(current);
+		if (!put || put->mnt_ns != mnt_ns) {
+			ret = -ESRCH;
+			goto out;
+		}
+		v = view_create(put);
+		if (!v) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		put = NULL;
+	} else if (v->mnt_refs && v->definition != d) {
+		ret = -EBUSY;
+		goto out;
+	} else if (delta > INT_MAX - v->mnt_refs) {
+		ret = -EOVERFLOW;
+		goto out;
+	}
+
+	if (d) {
+		WRITE_ONCE(v->definition, d);
+		d->runtime = v;
+	}
+	if (cookie && delta > 0)
+		*cookie = v->cookie;
 	v->mnt_refs += delta;
 	isol_event(delta > 0 ? "mount" : "umount", "refs=%d", v->mnt_refs);
-	if (WARN_ON_ONCE(v->mnt_refs < 0))
-		v->mnt_refs = 0;
-	if (v->mnt_refs == 0 && !v->registered)
-		view_unlink_locked(v);
+	if (!v->mnt_refs) {
+		if (v->definition) {
+			v->definition->runtime = NULL;
+			WRITE_ONCE(v->definition, NULL);
+		}
+		if (!v->registered)
+			view_unlink_locked(v);
+	}
 out:
 	mutex_unlock(&isolation_views_lock);
+	if (put)
+		put_nsproxy(put);
 	return ret;
+}
+
+int isolation_view_attach(struct mnt_namespace *ns, struct isolview_res *res,
+			  u64 *cookie)
+{
+	if (!cookie)
+		return -EINVAL;
+	return view_mnt_update(ns, 1, res, cookie);
+}
+EXPORT_SYMBOL_GPL(isolation_view_attach);
+
+void isolation_view_detach(struct mnt_namespace *ns, u64 cookie)
+{
+	view_mnt_update(ns, -1, NULL, &cookie);
+}
+EXPORT_SYMBOL_GPL(isolation_view_detach);
+
+int isolation_view_mnt_ref(struct mnt_namespace *mnt_ns, int delta)
+{
+	return view_mnt_update(mnt_ns, delta, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(isolation_view_mnt_ref);
 
-/* ========== Add-back registry (/proc/isolation/proj) ==========
+/* ========== L2: add-back registry (/proc/isolation/proj) ==========
  * One FOREIGN container project id per line -- usage of these projects
  * is added back to live capacity so the foreign container's writes stay
  * invisible.  Everything else (id 0 system bucket, self, Android's own
@@ -872,6 +1255,56 @@ long isolation_proj_foreign_delta_blocks(struct super_block *sb)
 	mutex_unlock(&proj_lock);
 	return delta;
 }
+
+void isolation_view_uids_quota(u64 view_cookie, struct super_block *sb,
+			       u64 *blocks_out, u64 *inodes_out)
+{
+	uid_t uids[64];
+	int i, nr = 0;
+	u64 blocks = 0, inodes = 0;
+
+	*blocks_out = 0;
+	*inodes_out = 0;
+	if (!view_cookie || !sb)
+		return;
+
+	mutex_lock(&isolation_views_lock);
+	{
+		struct isolation_view *v;
+		struct view_definition *def = NULL;
+
+		list_for_each_entry(v, &isolation_views, link) {
+			if (v->cookie == view_cookie) {
+				def = v->definition;
+				break;
+			}
+		}
+		if (def) {
+			unsigned long idx;
+			struct view_definition *entry;
+
+			xa_for_each(&view_uids, idx, entry) {
+				if (entry == def && nr < ARRAY_SIZE(uids))
+					uids[nr++] = (uid_t)idx;
+			}
+		}
+	}
+	mutex_unlock(&isolation_views_lock);
+
+	for (i = 0; i < nr; i++) {
+		struct dquot *dq;
+
+		dq = dqget(sb, make_kqid_uid(make_kuid(&init_user_ns, uids[i])));
+		if (!IS_ERR(dq)) {
+			blocks += (dq->dq_dqb.dqb_curspace + 4095ULL) >> 12;
+			inodes += dq->dq_dqb.dqb_curinodes;
+			dqput(dq);
+		}
+	}
+	*blocks_out = blocks;
+	*inodes_out = inodes;
+}
+EXPORT_SYMBOL_GPL(isolation_view_uids_quota);
 
 static ssize_t isolation_proj_write(struct file *file, const char __user *buf,
 				    size_t count, loff_t *ppos)
@@ -935,10 +1368,11 @@ static const struct proc_ops isolation_proj_pops = {
 	.proc_write	= isolation_proj_write,
 };
 
-/* Keep statx and fdinfo mount IDs consistent with captured mountinfo.
- * Bind mounts sharing a superblock use the same s_dev key. Loading the
- * same devmap more than once is harmless. Host readers get -1 so callers
- * retain the original mount ID. */
+/* ========== D-13: golden mnt_id 对位（⑤出口同源：statx/fdinfo/回放） ==========
+ * 呈现口 mnt_id 恒采集口径，与回放 mountinfo 的 mount id 天然 1:1。
+ * 键 = sb->s_dev（D-12 涂装后视图实例与真实挂载同号；bind 共享 sb 自然
+ * 同键）。devmap 装载期幂等登记（七实例同表）。
+ * 读者门控（S12）：宿主读者返回 -1（见真值），视图读者查表。 */
 #define GOLDEN_MNT_MAX 256
 static struct {
 	dev_t	dev;
@@ -967,12 +1401,14 @@ void isolation_golden_register_dev(dev_t dev, int mnt_id)
 	spin_unlock(&golden_lock);
 }
 
+static bool view_reader_matches(bool anonymous_only);
+
 int isolation_golden_mnt_id(struct path *path)
 {
 	dev_t dev;
 	int i, ret = -1;
 
-	if (!isolation_view_reader())
+	if (!view_reader_matches(true))
 		return -1;
 	if (!path || !path->mnt || !path->mnt->mnt_sb)
 		return -1;
@@ -1083,6 +1519,8 @@ void isolation_uts_fill(struct new_utsname *name)
 {
 	if (!isolation_view_reader())
 		return;
+	if (isolview_uts_fill(name))
+		return;
 	mutex_lock(&uts_lock);
 	if (uts_have) {
 		memcpy(name->release, uts_golden_release,
@@ -1099,7 +1537,7 @@ EXPORT_SYMBOL_GPL(isolation_uts_fill);
  * policy join in one snapshot.  Command ports (ns/proj/uts) stay
  * write-only (0200 verbs); this node is the single read face.
  *
- * Format v1 -- the header line freezes semantics, bump vN on change:
+ * Format v2 -- the header line freezes semantics, bump vN on change:
  *   #ISOL_STATUS v2
  *   cfg_bytes <n>          raw config length as loaded
  *   cfg_targets <n>        policy lines (non-empty, non-comment)
@@ -1115,16 +1553,12 @@ EXPORT_SYMBOL_GPL(isolation_uts_fill);
  *   proj <n>
  *   P <id>
  *
- * C rows list only uids that resolve; the gap against cfg_targets is
- * policy-without-view (deploy order or missing registration).
+ * C rows include explicit bindings, which take precedence over config
+ * lines for the same UID. cfg_targets still counts only config lines.
  *
  * Locking: per-segment (cfg -> uts -> views -> proj), each segment
  * internally consistent, never nested, cross-segment atomicity not
  * promised (ops snapshot, not a transaction).
- *
- * status_view_join() mirrors the lock-held join of isolation_ns_get()
- * (explicit inum / legacy sole registered view) -- two consumers, one
- * semantic; keep in sync if the attach join ever changes.
  */
 
 /* Definition of the single policy-line parser (contract above). */
@@ -1175,28 +1609,6 @@ static int isolation_policy_parse_line(const char *line, size_t len, uid_t *uid,
 	return 0;
 }
 
-/* caller holds isolation_views_lock; join one policy line against the
- * registry.  Mirrors isolation_ns_get()'s lock-held join; NULL = no
- * landing (explicit inum miss, or legacy with zero/several registered). */
-static struct isolation_view *status_view_join(unsigned int inum,
-					       bool have_inum)
-{
-	struct isolation_view *ve, *hit;
-	int n;
-
-	if (have_inum)
-		return view_find_inum(inum);
-	hit = NULL;
-	n = 0;
-	list_for_each_entry(ve, &isolation_views, link) {
-		if (!ve->registered)
-			continue;
-		n++;
-		hit = ve;
-	}
-	return n == 1 ? hit : NULL;
-}
-
 static int status_count_lines(const char *s, bool skip_comments)
 {
 	const char *p = s;
@@ -1221,8 +1633,22 @@ static int status_count_lines(const char *s, bool skip_comments)
  * "bind N" line must precede the C rows). */
 static int status_bind_rows(struct seq_file *m, const char *targets, bool emit)
 {
+	struct view_definition *d;
+	unsigned long index;
 	const char *p = targets;
 	int hitn = 0;
+
+	xa_for_each(&view_uids, index, d) {
+		struct isolation_view *hit = d->runtime;
+
+		if (!hit)
+			continue;
+		hitn++;
+		if (emit)
+			seq_printf(m, "C %u %u %d %d\n", (uid_t)index,
+				   from_mnt_ns(hit->ns->mnt_ns)->inum,
+				   hit->registered, hit->mnt_refs);
+	}
 
 	while (p && *p) {
 		const char *nl = strchr(p, '\n');
@@ -1233,7 +1659,8 @@ static int status_bind_rows(struct seq_file *m, const char *targets, bool emit)
 		uid_t uid;
 
 		if (!isolation_policy_parse_line(p, len, &uid, &inum, &have_inum)) {
-			hit = status_view_join(inum, have_inum);
+			hit = xa_load(&view_uids, uid) ? NULL :
+				policy_view_locked(inum, have_inum);
 			if (hit) {
 				hitn++;
 				if (emit)
@@ -1256,10 +1683,13 @@ static int status_instance_row(const struct isolview_inst_info *inst, void *ctx)
 {
 	struct seq_file *m = ctx;
 
-	seq_printf(m, "I %u:%u %s\t%s\t%s\t%s\t%s\t%s\n",
+	seq_printf(m, "I %u:%u %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 		   MAJOR(inst->sdev), MINOR(inst->sdev),
 		   inst->scope, inst->base, inst->delta,
-		   inst->nodes, inst->live, inst->servelist);
+		   inst->nodes, inst->live, inst->servelist,
+		   inst->boot_id ? inst->boot_id : "",
+		   inst->dyn ? inst->dyn : "",
+		   inst->space ? inst->space : "");
 	return 0;
 }
 
@@ -1294,7 +1724,7 @@ static int isolation_status_show(struct seq_file *m, void *v)
 		ver[0] = '\0';
 	}
 
-	seq_printf(m, "#ISOL_STATUS v2\n");
+	seq_printf(m, "#ISOL_STATUS v3\n");
 	seq_printf(m, "cfg_bytes %zu\n", cfg_len);
 	seq_printf(m, "cfg_targets %d\n", t_cnt);
 	seq_printf(m, "cfg_baseline %d\n", b_cnt);
@@ -1425,12 +1855,12 @@ static bool isolation_is_zygote_child(void)
  * the mnt_namespace; the pointer is compare-only, never dereferenced
  * beyond that -- no lock, no UAF window.  Retired entries outlive every
  * reader via the retire work in view_unlink_locked(). */
-/* The single view-reader predicate for every identity
+/* S12: the single view-reader predicate for every identity
  * and visibility hook.  Lockless and safe in atomic context.
  * Semantics: the reader is in ANY isolated view mount namespace
  * (registered ∪ mounted), not a particular uid -- nsenter(8)
  * judging therefore sees the same replay the app does. */
-bool isolation_view_reader(void)
+static bool view_reader_matches(bool anonymous_only)
 {
 	struct nsproxy *n = current->nsproxy;
 	struct isolation_view *v;
@@ -1440,13 +1870,29 @@ bool isolation_view_reader(void)
 		return false;
 	rcu_read_lock();
 	list_for_each_entry_rcu(v, &isolation_views, link) {
-		if (v->ns->mnt_ns == n->mnt_ns) {
-			ok = true;
+		if (v->ns->mnt_ns == isolation_owner(n->mnt_ns)) {
+			ok = !anonymous_only || !READ_ONCE(v->definition);
 			break;
 		}
 	}
 	rcu_read_unlock();
 	return ok;
+}
+
+bool isolation_current_data_mount(struct vfsmount *mnt)
+{
+	return current->nsproxy && isolation_data_mount(current->nsproxy->mnt_ns, mnt);
+}
+
+bool isolation_private_reader(void)
+{
+	return current->isol_view_ns && current->nsproxy &&
+	       current->nsproxy->mnt_ns != current->isol_view_ns;
+}
+
+bool isolation_view_reader(void)
+{
+	return view_reader_matches(false);
 }
 EXPORT_SYMBOL_GPL(isolation_view_reader);
 
@@ -1494,6 +1940,14 @@ static int __init isolation_init(void)
 	}
 
 	ent = proc_create("ns", 0200, dir, &isolation_ns_pops);
+	if (!ent) {
+		proc_remove(dir);
+		free_pages((unsigned long)isolation_cfg_buf, ISOL_CFG_ORDER);
+		isolation_cfg_buf = NULL;
+		return -ENOMEM;
+	}
+
+	ent = proc_create("views", 0600, dir, &isolation_views_pops);
 	if (!ent) {
 		proc_remove(dir);
 		free_pages((unsigned long)isolation_cfg_buf, ISOL_CFG_ORDER);

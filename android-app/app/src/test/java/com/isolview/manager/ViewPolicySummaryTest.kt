@@ -31,7 +31,7 @@ class ViewPolicySummaryTest {
     @Test fun keepsReportedUidZeroWithoutAttributingItToAnExplicitRule() {
         val config = IsolationProtocol.parseConfig("0\n#BASELINE\next4\t/dev/block/dm-10\t/\t/\n")
         val status = IsolationProtocol.parseStatus("""
-            #ISOL_STATUS v2
+            #ISOL_STATUS v3
             cfg_bytes 8081
             cfg_targets 1
             cfg_baseline 158
@@ -40,9 +40,9 @@ class ViewPolicySummaryTest {
             uts_version Linux version test
             views 1
             V 4026536075 1 3
-            I 0:719 /proc\t/mnt/base\t/data/local/tmp/d_probe
-            I 0:718 /data\t/mnt/base\t/data/local/tmp/d_probe
-            I 0:717 /\t/mnt/base\t/data/local/tmp/d_probe
+            I 0:719 /proc\t/mnt/base\t/data/local/tmp/d_probe\t\t\t\t\t\t
+            I 0:718 /data\t/mnt/base\t/data/local/tmp/d_probe\t\t\t\t\t\t
+            I 0:717 /\t/mnt/base\t/data/local/tmp/d_probe\t\t\t\t\t\t
             bind 1
             C 0 4026536075 1 3
             proj 0

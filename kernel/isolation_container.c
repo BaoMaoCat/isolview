@@ -15,6 +15,7 @@
  * has no capability check).
  */
 #include <linux/cred.h>
+#include <linux/mm.h>
 #include <linux/init_task.h>
 #include <linux/isolation.h>
 #include <linux/nsproxy.h>
@@ -57,3 +58,62 @@ int isolation_container_build(uid_t uid)
 	pr_info("isolation: container uid=%u ns-attached\n", uid);
 	return 0;
 }
+
+/* Multiple ART threads may issue PR_SET_NAME concurrently. */
+static DEFINE_MUTEX(isolation_group_lock);
+
+void isolation_handle_isolated_name(void)
+{
+	uid_t uid, appid;
+	struct mnt_namespace *mnt_ns;
+	struct nsproxy *ns;
+	char cmd[128], *colon;
+	int len, ret;
+
+	if (READ_ONCE(current->isol_view_ns))
+		return;
+	uid = from_kuid_munged(&init_user_ns, current_uid());
+	appid = uid % 100000U;
+	if (appid < 90000U || appid > 99999U)
+		return;
+	len = get_cmdline(current, cmd, sizeof(cmd) - 1);
+	if (len <= 0)
+		return;
+	if (len >= (int)sizeof(cmd))
+		len = sizeof(cmd) - 1;
+	cmd[len] = '\0';
+	colon = strchr(cmd, ':');
+	if (colon)
+		*colon = '\0';
+	if (!cmd[0])
+		return;
+	mnt_ns = isolview_find_ns_for_pkg(cmd);
+	if (!mnt_ns)
+		return;
+	ns = isolation_ns_get_by_mntns(mnt_ns);
+	if (!ns)
+		return;
+	mutex_lock(&isolation_group_lock);
+	if (READ_ONCE(current->isol_view_ns)) {
+		put_nsproxy(ns);
+		goto unlock;
+	}
+	ns = isolation_app_proxy(ns);
+	if (IS_ERR(ns)) {
+		pr_err("isolation: isolated private mounts uid=%u ret=%ld\n",
+		       uid, PTR_ERR(ns));
+		goto unlock;
+	}
+	ret = isolation_switch_mntns_group(ns);
+	if (ret) {
+		put_nsproxy(ns);
+		pr_warn("isolation: isolated attach failed pkg=%s uid=%u ret=%d\n",
+			cmd, uid, ret);
+		goto unlock;
+	}
+	pr_info("isolation: isolated pkg=%s uid=%u pid=%d ns-attached\n",
+		cmd, uid, task_pid_nr(current));
+unlock:
+	mutex_unlock(&isolation_group_lock);
+}
+EXPORT_SYMBOL_GPL(isolation_handle_isolated_name);

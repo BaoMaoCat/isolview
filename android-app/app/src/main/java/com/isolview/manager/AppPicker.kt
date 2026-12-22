@@ -41,6 +41,7 @@ import kotlinx.coroutines.withContext
 internal data class ManagedApp(
     val packageName: String, val label: String, val uid: Long,
     val searchOnly: Boolean = false,
+    val otherView: String? = null,
 )
 
 internal fun filterManagedApps(apps: List<ManagedApp>, configured: Set<Long>?, query: String): List<ManagedApp> =
@@ -105,7 +106,8 @@ internal fun rememberEditorApps(
     state: ManagedApps,
     devicePackageUids: Map<String, Long>,
     initialPlan: AssemblyPlan,
-): List<ManagedApp> = remember(state.result, devicePackageUids, initialPlan) {
+    uidOwners: Map<Long, String>,
+): List<ManagedApp> = remember(state.result, devicePackageUids, initialPlan, uidOwners) {
     val byPkg = LinkedHashMap<String, ManagedApp>()
     for (app in state.result?.getOrNull().orEmpty()) {
         byPkg[app.packageName] = app.copy(uid = devicePackageUids[app.packageName] ?: app.uid)
@@ -118,7 +120,29 @@ internal fun rememberEditorApps(
         val pkg = target.packageName
         if (pkg !in byPkg) byPkg[pkg] = ManagedApp(pkg, pkg.substringAfterLast('.'), devicePackageUids[pkg] ?: -1L, searchOnly = true)
     }
-    byPkg.values.toList()
+    byPkg.values.map { app ->
+        app.copy(otherView = uidOwners[app.uid]?.takeUnless { it == initialPlan.id })
+    }
+}
+
+internal class EditorAppGroups(apps: List<ManagedApp>) {
+    private val byPackage = apps.associateBy { it.packageName }
+    private val groups = apps.filter { it.uid >= 0 }.groupBy({ it.uid }, { it.packageName })
+
+    private fun group(pkg: String): List<String> =
+        byPackage[pkg]?.let { groups[it.uid] } ?: listOf(pkg)
+
+    fun selected(targets: List<String>): Set<String> = targets.flatMapTo(linkedSetOf(), ::group)
+
+    fun toggle(targets: List<String>, pkg: String, enabled: Boolean): List<String> {
+        if (!enabled) return targets - group(pkg).toSet()
+        val app = byPackage[pkg] ?: return targets
+        if (app.uid < 0 || app.otherView != null) return targets
+        return (targets + group(pkg)).distinct()
+    }
+
+    fun conflicts(selected: Set<String>) = selected.mapNotNull { byPackage[it] }
+        .filter { it.otherView != null }.distinctBy { it.uid }
 }
 
 internal fun LazyListScope.managedAppItems(
@@ -127,7 +151,10 @@ internal fun LazyListScope.managedAppItems(
 ) {
     if (state.result == null) item { CircularProgressIndicator() }
     if (state.result?.isFailure == true) item { TextButton(onClick = state.retry) { Text("无法读取应用，重试") } }
-    val visible = filterManagedApps(apps, state.query) { it.packageName in sortOrder }
+    val rows = apps.map { app ->
+        if (app.searchOnly && app.packageName in selected) app.copy(searchOnly = false) else app
+    }
+    val visible = filterManagedApps(rows, state.query) { it.packageName in sortOrder }
     if (visible.isEmpty() && state.result?.isSuccess == true) {
         item { Text(if (state.query.isBlank()) "没有可显示的应用" else "没有匹配的应用") }
     }
@@ -150,6 +177,7 @@ private fun ManagedAppRow(
     modifier: Modifier, onSetEnabled: (Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val canToggle = added || (app.otherView == null && app.uid >= 0)
     val shape = RoundedCornerShape(14.dp)
     val icon by produceState<ImageBitmap?>(state.icons.get(app.packageName), state.icons, app.packageName) {
         if (value == null) {
@@ -164,7 +192,7 @@ private fun ManagedAppRow(
     )
     Box(modifier.fillMaxWidth().clip(shape).background(background)
         .border(1.dp, colors.outlineVariant, shape)
-        .toggleable(value = added, role = Role.Switch, onValueChange = onSetEnabled)) {
+        .toggleable(value = added, enabled = canToggle, role = Role.Switch, onValueChange = onSetEnabled)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 68.dp).padding(horizontal = 12.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(42.dp).clip(shape).background(colors.surfaceVariant), contentAlignment = Alignment.Center) {
@@ -174,17 +202,21 @@ private fun ManagedAppRow(
             Column(Modifier.weight(1f)) {
                 Text(app.label, fontWeight = FontWeight.SemiBold)
                 Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                val status = if (added) "已添加" to colors.primary else "未添加" to colors.onSurfaceVariant
+                val status = when {
+                    app.otherView != null -> "已归属「${app.otherView}」" to colors.error
+                    added -> "当前视图" to colors.primary
+                    else -> "未分配" to colors.onSurfaceVariant
+                }
                 AnimatedContent(status, transitionSpec = {
                     fadeIn(tween(130)) togetherWith fadeOut(tween(85))
                 }, label = "应用状态") { (text, tint) ->
                     Text(text, style = MaterialTheme.typography.labelSmall, color = tint)
                 }
                 if (app.uid < 0) Text("当前设备未识别", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                if (shared) Text("共享 UID · 装配时影响同 UID 应用",
+                if (shared) Text("共享 UID ${app.uid} · 同组应用一起选择",
                     style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
             }
-            Switch(checked = added, onCheckedChange = null)
+            Switch(checked = added, enabled = canToggle, onCheckedChange = null)
         }
     }
 }

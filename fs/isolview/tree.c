@@ -5,13 +5,14 @@
  *
  * isolview node tree: parse the captured node table (#ISOL_ENTRIES v2,
  * include/linux/isolation_table.h) and materialise the whitelist as an
- * in-memory rb-tree.  tree == whitelist: a path not in the tree
+ * in-memory rb-tree.  tree == whitelist (D-7): a path not in the tree
  * does not exist.  The parser never invents, filters or derives a row
- * and returns -EINVAL if its parent is missing.
+ * (D-3): a row with a missing parent is -EINVAL.
  *
  * Node shape follows kernfs_node (parent + name + rb, no ns/hash).
  */
 #include <linux/fs.h>
+#include <linux/statfs.h>
 #include <linux/file.h>
 #include <linux/magic.h>
 #include <linux/slab.h>
@@ -20,6 +21,10 @@
 #include <linux/kstrtox.h>
 #include <linux/stat.h>
 #include <linux/sched/task.h>
+#include <linux/cred.h>
+#include <linux/dcache.h>
+#include <linux/fs_struct.h>
+#include <linux/mount.h>
 #include <linux/isolation_table.h>
 #include <linux/isolation.h>
 #ifdef CONFIG_UNICODE
@@ -68,57 +73,44 @@ static char *iso_unescape(const char *in, size_t len)
 
 /* ---------- tree ---------- */
 
-/*
- * 仅在启用 casefold 的目录中使用 utf8_strncasecmp 比较名称。
- * 探测底层目录的 IS_CASEFOLDED 标志可能睡眠，须在 tree_lock 外执行。
- */
-static void iso_dir_probe_casefold(struct isolview_info *info,
-				   struct iso_node *dir)
+/* 锁内 rb 遍历（M5fix-1）：调用方持 tree_lock，或装载/teardown 单线程期。 */
+/* ---------- D8-B: casefold 门控归一 ----------
+ * 宿主 f2fs encoding=UTF-8 只在 casefold 目录归一（Default_Ignorable
+ * 剥除，U+200B 等）。视图对齐：casefold 目录用 utf8_strncasecmp，否则 strcmp。
+ * casefold 态懒探测（live inode IS_CASEFOLDED），可睡眠——锁外调用。 */
+static void iso_dir_probe_casefold(struct iso_node *dir)
 {
+	struct isolview_backend *be = iso_backend(dir);
 	struct path lp;
 	char *prel;
 
 	if (dir->obj->casefold)
 		return;
-	/* 实例配置优先于单个目录的属性。 */
-	if (info->casefold_default) {
+	/* 实例面恒归一（FUSE 手动标记，D8-B） */
+	if (be->casefold_default) {
 		dir->obj->casefold = 2;
 		return;
 	}
-	if (!info->live_root.dentry) {
-			if (dir->parent) {
-				iso_dir_probe_casefold(info, dir->parent);
-				dir->obj->casefold = dir->parent->obj->casefold == 2 ? 2 : 1;
-			} else {
-				dir->obj->casefold = 1;
-			}
-		return;
-	}
+	if (!be->live_root.dentry)
+		goto inherit;
 	prel = iso_node_rel_dup(dir);
 	if (!prel)
 		return;
 	if (prel[0]) {
-		if (vfs_path_lookup(info->live_root.dentry, info->live_root.mnt,
+		if (vfs_path_lookup(be->live_root.dentry, be->live_root.mnt,
 				    prel, 0, &lp)) {
 			kfree(prel);
-			/* 底层路径不可用时，增量目录继承父目录的 casefold 设置。 */
-			if (dir->parent) {
-				iso_dir_probe_casefold(info, dir->parent);
-				dir->obj->casefold = dir->parent->obj->casefold == 2 ? 2 : 1;
-			} else {
-				dir->obj->casefold = 1;
-			}
-			return;
+			goto inherit;
 		}
 	} else {
-		lp.mnt = info->live_root.mnt;
-		lp.dentry = info->live_root.dentry;
+		lp.mnt = be->live_root.mnt;
+		lp.dentry = be->live_root.dentry;
 		mntget(lp.mnt);
 		dget(lp.dentry);
 	}
 	kfree(prel);
 
-	/* 对 FUSE 挂载点启用 casefold。 */
+	/* FUSE 面全量 casefold（实测：daemon/FUSE 归一），自动标记 */
 	if (lp.mnt->mnt_sb->s_magic == FUSE_SUPER_MAGIC) {
 		dir->obj->casefold = 2;
 		path_put(&lp);
@@ -129,6 +121,16 @@ static void iso_dir_probe_casefold(struct isolview_info *info,
 	else
 		dir->obj->casefold = 1;
 	path_put(&lp);
+	return;
+
+inherit:
+	/* A delta-only directory inherits the parent's casefold policy. */
+	if (dir != be->root && dir->parent)
+		iso_dir_probe_casefold(dir->parent);
+	if (dir != be->root && dir->parent && dir->parent->obj->casefold == 2)
+		dir->obj->casefold = 2;
+	else
+		dir->obj->casefold = 1;
 }
 
 #ifdef CONFIG_UNICODE
@@ -153,12 +155,13 @@ static int iso_name_cmp_map(struct unicode_map *um, const char *n1,
 	return utf8_strncasecmp(um, &q1, &q2);
 }
 
-/*
- * 精确匹配失败后，在 casefold 目录中检查归一化后的同名项。
- * 大小写或可忽略字符不同的名称可能等价，创建时应返回 -EEXIST。
- * GONE 和 ABSENT 项的名称可复用，不参与冲突检测。
- * 加载 Unicode 映射可能睡眠，须在加锁前完成。遍历和修改均持 tree_lock。
- */
+/* D10-fix：归一碰撞判定（真机 f2fs 同名语义）。casefold 目录下，与存活
+ * 子名「归一等价」（大小写 + Default_Ignorable 折叠）即同名——建名族
+ * 必须 -EEXIST，否则视图会造出真机不存在的第二节点（foo/Foo、
+ * foo/ZWSP-foo 实测分歧）。字节等价由 iso_node_find_raw 判（byte
+ * miss 后才进这里）；GONE/ABSENT 名死可复用，不参与碰撞（000A
+ * revive 复建不受影响）。unicode map 预载在锁外（utf8_load 可睡眠），
+ * 锁内仅 utf8_strncasecmp（不睡）；rb 遍历与变异同锁（M5fix-1）。 */
 struct iso_node *iso_name_collides(struct isolview_info *info,
 			      struct iso_node *dir, const char *name)
 {
@@ -167,8 +170,8 @@ struct iso_node *iso_name_collides(struct isolview_info *info,
 
 	if (dir->obj->casefold != 2)
 		return NULL;
-	um = info->live_root.mnt ? info->live_root.mnt->mnt_sb->s_encoding :
-				  NULL;
+	um = iso_backend(dir)->live_root.mnt ?
+		iso_backend(dir)->live_root.mnt->mnt_sb->s_encoding : NULL;
 	if (!um)
 		um = isolview_get_utf8();
 	if (!um)
@@ -203,7 +206,8 @@ static struct iso_node *iso_node_find_raw(struct iso_node *dir,
 {
 	struct rb_node *n;
 
-	/* 按字节匹配，保留原始名称供权限检查使用。 */
+	/* D8-fix: byte-exact 查找, raw_name 独立追踪（ZWSP 变体不并入）。
+	 * 归一由 live fs (f2fs casefold) 做, 节点各持原名供权限判定。 */
 	n = dir->obj->children.rb_node;
 	while (n) {
 		struct iso_node *s = rb_entry(n, struct iso_node, rb);
@@ -221,12 +225,14 @@ static struct iso_node *iso_node_find_raw(struct iso_node *dir,
 
 struct iso_node *iso_node_find(struct iso_node *dir, const char *name)
 {
-	struct isolview_info *info = dir->obj->info;
+	struct isolview_info *info = iso_backend(dir)->info;
 	struct iso_node *node;
 
-	/* 探测 casefold 设置可能睡眠。 */
-	iso_dir_probe_casefold(info, dir);
-	/* 别名共享子树。并发查找可能修改红黑树，遍历和更新均需持 tree_lock。 */
+	/* 懒探测 casefold（可睡眠，锁外） */
+	iso_dir_probe_casefold(dir);
+	/* M2：children 随身份体共享，别名目录直查即中，委托消亡。
+	 * M5fix-1：rb 遍历与 insert/drop 的 rb 变异同锁（共享 dir 锁下
+	 * 并发 lookup 可同树读写，dir 锁消不掉）。 */
 	spin_lock(&info->tree_lock);
 	node = iso_node_find_raw(dir, name);
 	spin_unlock(&info->tree_lock);
@@ -240,8 +246,8 @@ struct iso_node *iso_node_find(struct iso_node *dir, const char *name)
  */
 char *iso_rel_into(struct iso_node *node, const char *leaf, char *buf, size_t size)
 {
-	struct isolview_info *info = node->obj->info;
-	struct iso_node *it = node;
+	struct isolview_info *info = iso_backend(node)->info;
+	struct iso_node *it = node, *root = iso_backend(node)->root;
 	const char *part = leaf;
 	char *p;
 
@@ -250,7 +256,7 @@ char *iso_rel_into(struct iso_node *node, const char *leaf, char *buf, size_t si
 	p = buf + size - 1;
 	*p = '\0';
 	spin_lock(&info->tree_lock);
-	while (part || it->parent) {
+	while (part || (it != root && it->parent)) {
 		size_t len;
 
 		if (!part) {
@@ -258,11 +264,11 @@ char *iso_rel_into(struct iso_node *node, const char *leaf, char *buf, size_t si
 			it = it->parent;
 		}
 		len = strlen(part);
-		if (len + !!it->parent > p - buf)
+		if (len + (it != root && it->parent) > p - buf)
 			break;
 		p -= len;
 		memcpy(p, part, len);
-		if (it->parent)
+		if (it != root && it->parent)
 			*--p = '/';
 		part = NULL;
 	}
@@ -302,16 +308,17 @@ char *iso_node_rel_dup(struct iso_node *node)
 	return iso_rel_snapshot(node, NULL);
 }
 
-/* 从对象链表移除，运行期间调用方须持有 tree_lock。 */
+/* 身份体摘链：持 tree_lock（链变异锁内，M5fix-1）。 */
 static void iso_obj_unchain(struct iso_object *obj)
 {
 	list_del(&obj->link);
 }
 
-/* 仅在对象不再共享时释放。path_put 和 dput 可能睡眠，须在锁外执行。 */
+/* 身份体释放（含睡眠型解绑）：锁外调用——path_put/dput 可睡眠。
+ * 别名持共享体时不经此路（home 不早释，drop 只在 nlinks==1 收）。 */
 static void iso_obj_release(struct iso_object *obj)
 {
-	/* fwd.dentry 非空时持有路径引用。 */
+	/* 守恒式：fwd.dentry 非空 ⟺ 持有引用要放 */
 	if (obj->fwd.dentry)
 		path_put(&obj->fwd);
 	kfree(obj->target);
@@ -330,22 +337,50 @@ static void iso_obj_free(struct iso_object *obj)
  * parent locked. Eviction may run on another CPU before node_kill()
  * returns. Publish detached only after the latter's last use.
  */
+static bool iso_transient_reclaimable(struct iso_object *obj)
+{
+	struct iso_node *node = obj->home;
+
+	return node && node->parent && obj->nlinks == 1 &&
+	       !obj->detached_children && RB_EMPTY_ROOT(&obj->children) &&
+	       READ_ONCE(obj->state) == NODE_ABSENT &&
+	       READ_ONCE(obj->fwd_state) == FWD_LIVE &&
+	       !obj->baseline && !obj->face_inst &&
+	       (!obj->pt_rule || obj->pt_depth > 0);
+}
+
 static void iso_finish_detach(struct iso_object *obj, bool last_name)
 {
-	struct isolview_info *info = obj->info;
+	struct isolview_info *info = obj->backend->info;
 	struct iso_node *node;
+	bool was_detached;
 
 	spin_lock(&info->tree_lock);
 	if (last_name)
 		obj->detached = true;
 	else
 		obj->inode_count--;
-	if (!obj->detached || obj->inode_count) {
+	if (obj->inode_count) {
+		spin_unlock(&info->tree_lock);
+		return;
+	}
+	was_detached = obj->detached;
+	if (was_detached &&
+	    (obj->detached_children || !RB_EMPTY_ROOT(&obj->children))) {
+		spin_unlock(&info->tree_lock);
+		return;
+	}
+	if (!was_detached && !iso_transient_reclaimable(obj)) {
 		spin_unlock(&info->tree_lock);
 		return;
 	}
 	node = obj->home;
-	node->parent->obj->detached_children--;
+	if (was_detached) {
+		node->parent->obj->detached_children--;
+	} else if (!RB_EMPTY_NODE(&node->rb)) {
+		rb_erase(&node->rb, &node->parent->obj->children);
+		RB_CLEAR_NODE(&node->rb);
+	}
 	list_del(&node->link);
 	iso_obj_unchain(obj);
 	spin_unlock(&info->tree_lock);
@@ -357,6 +392,108 @@ static void iso_finish_detach(struct iso_object *obj, bool last_name)
 	kfree(node->name);
 	kfree_rcu(node, rcu);
 	kfree_rcu(obj, rcu);
+}
+
+/* Race-free acquire for transient FWD_LIVE nodes.  Returns a node with a
+ * temporary lookup pin (inode_count++) so concurrent evict_inode cannot
+ * reclaim it before isolview_iget() finishes.  Caller must drop the pin
+ * via iso_obj_put_inode().
+ */
+struct iso_node *iso_transient_acquire(struct iso_node *parent,
+				       const char *name,
+				       const struct path *real)
+{
+	struct isolview_backend *be = iso_backend(parent);
+	struct isolview_info *info = be->info;
+	struct iso_object *stale = NULL;
+	struct iso_node *fresh, *cur;
+	struct rb_node **p, *q = NULL;
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return NULL;
+	fresh->obj = kzalloc(sizeof(*fresh->obj), GFP_KERNEL);
+	if (!fresh->obj) {
+		kfree(fresh);
+		return NULL;
+	}
+	fresh->name = kstrdup(name, GFP_KERNEL);
+	if (!fresh->name) {
+		kfree(fresh->obj);
+		kfree(fresh);
+		return NULL;
+	}
+	fresh->parent = parent;
+	fresh->obj->dev = parent->obj->dev;
+	fresh->obj->casefold = parent->obj->casefold;
+	fresh->obj->children = RB_ROOT;
+	fresh->obj->home = fresh;
+	fresh->obj->nlinks = 1;
+	fresh->obj->inode_count = 1;
+	fresh->obj->backend = be;
+	spin_lock_init(&fresh->obj->bind_lock);
+
+	spin_lock(&info->tree_lock);
+	p = &parent->obj->children.rb_node;
+	while (*p) {
+		int cmp;
+
+		q = *p;
+		cur = rb_entry(q, struct iso_node, rb);
+		cmp = strcmp(name, cur->name);
+		if (cmp < 0) {
+			p = &q->rb_left;
+		} else if (cmp > 0) {
+			p = &q->rb_right;
+		} else {
+			bool match = false;
+
+			spin_lock(&cur->obj->bind_lock);
+			if (cur->obj->state == NODE_ABSENT &&
+			    cur->obj->fwd_state == FWD_LIVE &&
+			    cur->obj->fwd.dentry == real->dentry &&
+			    cur->obj->fwd.mnt == real->mnt)
+				match = true;
+			spin_unlock(&cur->obj->bind_lock);
+			if (match) {
+				cur->obj->inode_count++;
+				spin_unlock(&info->tree_lock);
+				kfree(fresh->name);
+				kfree(fresh->obj);
+				kfree(fresh);
+				return cur;
+			}
+			rb_erase(&cur->rb, &parent->obj->children);
+			RB_CLEAR_NODE(&cur->rb);
+			if (cur->obj->state == NODE_ABSENT &&
+			    !cur->obj->detached_children &&
+			    RB_EMPTY_ROOT(&cur->obj->children)) {
+				parent->obj->detached_children++;
+				stale = cur->obj;
+			}
+			break;
+		}
+	}
+	/* Recompute insertion slot if a stale entry was just erased. */
+	p = &parent->obj->children.rb_node;
+	q = NULL;
+	while (*p) {
+		int cmp;
+
+		q = *p;
+		cur = rb_entry(q, struct iso_node, rb);
+		cmp = strcmp(name, cur->name);
+		p = cmp < 0 ? &q->rb_left : &q->rb_right;
+	}
+	list_add_tail(&fresh->link, &info->nodes);
+	list_add_tail(&fresh->obj->link, &info->objects);
+	rb_link_node(&fresh->rb, q, p);
+	rb_insert_color(&fresh->rb, &parent->obj->children);
+	spin_unlock(&info->tree_lock);
+
+	if (stale)
+		iso_finish_detach(stale, true);
+	return fresh;
 }
 
 void iso_obj_put_inode(struct iso_object *obj)
@@ -378,7 +515,9 @@ static bool iso_private_leaf(struct iso_node *node)
 	       !obj->detached_children;
 }
 
-/* 仅释放名称节点。运行期间须持有 tree_lock，对象在锁外单独释放。 */
+/* 路径边单收（link/name/node）：持 tree_lock——摘链锁内，kfree 自旋安全。
+ * 身份体不经此路——drop 早释锁内摘链、锁外 iso_obj_free；umount 由
+ * obj 平铺链收（两平铺收）。 */
 static void iso_node_free(struct iso_node *node)
 {
 	list_del(&node->link);
@@ -386,13 +525,14 @@ static void iso_node_free(struct iso_node *node)
 	kfree(node);
 }
 
-static struct iso_node *iso_node_insert(struct isolview_info *info,
+static struct iso_node *iso_node_insert(struct isolview_backend *be,
 					struct iso_node *parent, const char *name)
 {
+	struct isolview_info *info = be->info;
 	struct rb_node **p, *q = NULL;
 	struct iso_node *s, *node;
 
-	/* 内存分配可能睡眠，须在加锁前完成。 */
+	/* 先分配后入链（M5fix-1）：锁内禁睡眠，alloc 恒在锁外 */
 	node = kzalloc(sizeof(*node), GFP_KERNEL);
 	if (!node)
 		return NULL;
@@ -408,13 +548,16 @@ static struct iso_node *iso_node_insert(struct isolview_info *info,
 		return NULL;
 	}
 	node->parent = parent;
-	node->obj->dev = parent ? parent->obj->dev : 0;	/* 新增节点继承父目录的设备号。 */
-	/* 新目录可能只有增量层路径，创建时直接继承父目录的 casefold 设置。 */
-	node->obj->casefold = parent ? parent->obj->casefold : 0;
+	node->obj->dev = parent ? parent->obj->dev : 0;	/* delta 新件随父归属 */
+	/* D10c：casefold 出生即随父（f2fs 子目录继承 encoding 语义）。
+	 * 懒探测的坏首访会被永久缓存（casefold 一锤定音），新生子树的
+	 * 归一碰撞判定随之失明——出生涂装从根上绕开探测缓存。 */
+	if (parent && iso_backend(parent) == be)
+		node->obj->casefold = parent->obj->casefold;
 	node->obj->children = RB_ROOT;
 	node->obj->home = node;
 	node->obj->nlinks = 1;
-	node->obj->info = info;
+	node->obj->backend = be;
 	spin_lock_init(&node->obj->bind_lock);
 
 	spin_lock(&info->tree_lock);
@@ -432,7 +575,7 @@ static struct iso_node *iso_node_insert(struct isolview_info *info,
 				p = &q->rb_right;
 			else {
 				spin_unlock(&info->tree_lock);
-				/* 同名节点已存在，释放未入链的节点。 */
+				/* dup：shell 未入链，原样释放 */
 				kfree(node->name);
 				kfree(node->obj);
 				kfree(node);
@@ -450,27 +593,26 @@ static struct iso_node *iso_node_insert(struct isolview_info *info,
 	return node;
 }
 
-struct iso_node *iso_node_attach(struct isolview_info *info,
-				 struct iso_node *parent, const char *name)
+struct iso_node *iso_node_attach(struct iso_node *parent, const char *name)
 {
 	parent = parent->obj->home;
-	return iso_node_insert(info, parent, name);
+	return iso_node_insert(iso_backend(parent), parent, name);
 }
 
-/*
- * 重命名保留节点和 inode。调用方须先移除被覆盖的目标。
- * 预先分配名称，失败时不修改树。相对路径按需生成，无需更新子树。
- */
+/* F5 rename：node 从 (old parent, old name) 挂到 (np, new_name)——
+ * 单 node 语义（同 ino 延续，与真机 d_move 对齐）。目标位必须空
+ * （覆盖目标由调用方先摘）。alloc 先行：失败树不动。rel 惰性：
+ * 只动 parent/name 两字段，子树零重算（F5 级联债消亡）。 */
 int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 		   const char *new_name)
 {
 	struct rb_node **p, *q = NULL;
 	struct iso_node *s;
-	struct isolview_info *info = node->obj->info;
+	struct isolview_info *info = iso_backend(node)->info;
 	char *nname;
 
 	np = np->obj->home;
-	nname = kstrdup(new_name, GFP_KERNEL);	/* 在锁外分配名称。 */
+	nname = kstrdup(new_name, GFP_KERNEL);	/* alloc 锁外（M5fix-1） */
 	if (!nname)
 		return -ENOMEM;
 	spin_lock(&info->tree_lock);
@@ -501,21 +643,26 @@ int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 	return 0;
 }
 
-/*
- * 删除名称时保留仍有链接的共享对象，必要时转移 home。
- * 私有普通文件立即脱离目录树，旧文件描述符继续引用原对象。
- * 其余对象仅在没有 inode 和子节点引用时释放。对仍有绑定的节点，
- * keep_in_tree 决定是否保留 GONE 项供同名重建使用。
- */
+/* F5 rename 覆盖目标 / 半成品回滚：摘树让位。早释条件 = nlinks==1（无别名）
+ * 且所有代际 inode 均已回收且无子树；否则标死留活（unlinked-but-open / 非空防御 /
+ * 别名存活——home 不早释，A2 共享体搁浅 UAF 候选关闭）。标死件挂 node
+ * 平铺链，umount 平铺收必达（旧树遍历收不到 rb_erase 后的僵尸边，
+ * 「umount 收尸」自此与实现相符）。 */
+/* 名亡唯一口（D1 口径：名边归名、体归体、home=拥有者标签）。
+ *   别名/硬链接余名 → 消本名边，obj 不动（home 仅移交）
+ *   末名+inode      → 僵尸 GONE（keep_in_tree 伺服 revive/僵尸 fd）
+ *   末名+无引用      → 释放 obj
+ * keep_in_tree：unlink 末名留树伺服 000A revive；drop（rename 覆盖/
+ * 回滚）彻底消名。判断只在此一处，调用方不重复。 */
 void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 {
 	struct iso_object *obj = node->obj;
-	struct isolview_info *info = obj->info;
+	struct isolview_info *info = obj->backend->info;
 	bool free_obj = false;
 
 	spin_lock(&info->tree_lock);
 	if (node != obj->home || obj->nlinks > 1) {
-		/* 仍有其他名称引用该对象，仅移除当前名称。 */
+		/* 别名 或 硬链接余名仍在：只消本名边，共享体不动 */
 		if (node == obj->home) {
 			struct iso_node *it, *other = NULL;
 
@@ -553,10 +700,11 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 		iso_obj_unchain(obj);
 		free_obj = true;
 	} else if (READ_ONCE(obj->delta_d) || READ_ONCE(obj->state) == NODE_GONE) {
-		/* 保留 delta_d 供已打开的文件使用，由 node_kill 在 bind_lock 下更新状态。 */
+		/* 僵尸（#20）：名死绑定活，delta_d 留给 fd 伺服。
+		 * GONE 写走 node_kill（bind_lock 口径），不在此裸写 state。 */
 		if (!keep_in_tree) {
 			rb_erase(&node->rb, &node->parent->obj->children);
-			/* 保留在 info->nodes 链表中，卸载时回收。 */
+			/* node 留 info->nodes 平铺链，umount 收 */
 		}
 		spin_unlock(&info->tree_lock);
 		node_kill(node);
@@ -564,19 +712,18 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 	}
 	spin_unlock(&info->tree_lock);
 	if (free_obj)
-		iso_obj_free(obj);	/* 解绑可能睡眠。 */
+		iso_obj_free(obj);	/* 睡眠型解绑，锁外（M5fix-1） */
 }
 
 void iso_node_drop(struct iso_node *node)
 {
-	/* 重命名覆盖或回滚时不保留目录项。 */
+	/* rename 覆盖/半成品回滚：彻底消名（不留 revive 口） */
 	iso_name_dead(node, false);
 }
 
-/*
- * 运行时创建硬链接。VFS 保证目标为负 dentry。
- * 新名称复用已有对象并增加链接计数，装载时则使用 iso_make_alias。
- */
+/* 运行期别名（硬链接同构）：D1 口径——node 持路径边、obj 归 home、
+ * nlinks 计名。插入新名→弃空壳 obj→挂共享体→nlinks++。
+ * 仅对新名调用（VFS ->link 保证负 dentry）；装载期走 iso_make_alias。 */
 struct iso_node *iso_node_alias(struct isolview_info *info,
 				struct iso_node *parent, const char *name,
 				struct iso_node *target)
@@ -586,7 +733,7 @@ struct iso_node *iso_node_alias(struct isolview_info *info,
 
 	parent = parent->obj->home;
 	target = target->obj->home;
-	node = iso_node_insert(info, parent, name);
+	node = iso_node_insert(iso_backend(parent), parent, name);
 	if (!node)
 		return NULL;
 	if (node->obj == target->obj)
@@ -602,24 +749,27 @@ struct iso_node *iso_node_alias(struct isolview_info *info,
 	return node;
 }
 
-/*
- * 装载时为 target 添加别名。别名与原节点共享子树、inode、绑定和标签。
- * 仅用于新名称，iso_install_data_aliases 会跳过已有的采集项。
- */
-static struct iso_node *iso_make_alias(struct isolview_info *info,
-				       struct iso_node *parent, const char *name,
+/* D1 双别名：把 (parent, name) 挂成 target 的第二条路径（别名链接）。
+ * M2：别名与规范节点共享同一身份体（21 项快照消亡）——children/inode/
+ * delta_d/label/fwd 天然同体。身份体归规范节点收（node == obj->home），
+ * 别名链接只持路径边（node != obj->home）；drop 别名只消名不伤身份。
+ * 双名经共享生命周期态同死（角例，真机挂载点 rmdir=EBUSY
+ * 不可观测，保留）。假设：make_alias 只对新名字调用（install_data_aliases
+ * 对既有行早退），接管既有节点的 obj 置换不可达。 */
+static struct iso_node *iso_make_alias(struct iso_node *parent, const char *name,
 				       struct iso_node *target)
 {
 	struct iso_node *node = iso_node_find_raw(parent, name);
 
 	if (!node) {
-		node = iso_node_insert(info, parent, name);
+		node = iso_node_insert(iso_backend(parent), parent, name);
 		if (!node)
 			return NULL;
 	}
 	target = target->obj->home;
 	if (node->obj != target->obj) {
-		/* 装载期间为单线程，释放新分配的空对象后改用共享对象。 */
+		/* insert 出生的空壳弃掉，改持共享体（快照语义消亡）。
+		 * 装载期单线程豁免持锁（不变式），unchain 仍照做。 */
 		iso_obj_unchain(node->obj);
 		iso_obj_free(node->obj);
 		node->obj = target->obj;
@@ -628,8 +778,9 @@ static struct iso_node *iso_make_alias(struct isolview_info *info,
 	return node;
 }
 
-/* 去掉 scope 前缀后逐段查找，任一段缺失即返回 NULL。 */
-static struct iso_node *iso_find_abs(struct iso_node *root, const char *scope,
+/* 绝对路径定位：仅查不建（D-3 缺段即 NULL，不发明中间节点）。
+ * scope 前缀剥离后逐段 find_raw。 */
+struct iso_node *iso_find_abs(struct iso_node *root, const char *scope,
 				     const char *abspath)
 {
 	struct iso_node *cur = root;
@@ -661,24 +812,24 @@ static struct iso_node *iso_find_abs(struct iso_node *root, const char *scope,
 	return cur;
 }
 
-/*
- * /data/user/0 和 /data/data 指向同一 inode。iso_parse_e 已合并采集行。
- * 仅在 /data/user 和 /data/data 均存在时补充别名，不覆盖已有节点。
- */
+/* D1：/data/user/0 与 /data/data 是同一 inode 的 bind 双名。
+ * 采集行已在 iso_parse_e 折叠成单树；此处补挂第二条路径链接。
+ * F1 别名目标=/data/data 节点；F2 /data/user 只查不涂（真节点身份不动）；
+ * F3 两路径组件必须真实存在，缺任一静默不装（绝不发明 /user）。 */
 static int iso_install_data_aliases(struct isolview_info *info)
 {
 	struct iso_node *root = info->root;
 	struct iso_node *data, *user, *zero;
 
-	data = iso_find_abs(root, info->scope, "/data/data");
-	user = iso_find_abs(root, info->scope, "/data/user");
+	data = iso_find_abs(root, iso_primary(info)->scope, "/data/data");
+	user = iso_find_abs(root, iso_primary(info)->scope, "/data/user");
 	if (!data || !user)
 		return 0;
 
 	zero = iso_node_find_raw(user, "0");
 	if (zero)
 		return 0;	/* captured row wins; never repaint it */
-	zero = iso_make_alias(info, user, "0", data);
+	zero = iso_make_alias(user, "0", data);
 	if (!zero)
 		return -ENOMEM;
 	return 0;
@@ -689,10 +840,10 @@ void isolview_tree_free(struct isolview_info *info)
 	struct iso_node *node, *nnode;
 	struct iso_object *obj, *nobj;
 
-	/*
-	 * 卸载时单线程遍历节点链表和对象链表。
-	 * 分别回收已脱离目录树的节点和共享对象，避免递归遍历重复释放。
-	 */
+	/* 两平铺收：路径层（info->nodes）与身份层（info->objects）各走平铺链。
+	 * 递归 free_all 与别名守卫（children 共享双走 = UAF/双放）一并退役；
+	 * drop 标死的僵尸边挂 node 链，umount 必达。teardown 单线程豁免
+	 * 持锁（put_super 不变式），摘链仍照做（防二次 tree_free 走悬挂头）。 */
 	list_for_each_entry_safe(node, nnode, &info->nodes, link)
 		iso_node_free(node);
 	list_for_each_entry_safe(obj, nobj, &info->objects, link) {
@@ -705,6 +856,7 @@ void isolview_tree_free(struct isolview_info *info)
 /* ---------- rows ---------- */
 
 struct iso_row {
+	struct isolview_backend *backend;
 	u64 ino, size, blocks, attr, amask, rdev, nid;
 	u32 mode, uid, gid, nlink, mask;
 	u32 atn, mtn, ctn, btn;
@@ -712,7 +864,7 @@ struct iso_row {
 	char t;
 	char *path;	/* unescaped */
 	char *target;	/* unescaped or NULL */
-	char *label;	/* u:object_r:...:s0或 NULL */
+	char *label;	/* u:object_r:...:s0（§1.6 R2）或 NULL */
 };
 
 static void iso_row_release(struct iso_row *r)
@@ -819,7 +971,7 @@ static int iso_tok_int(char **cur, int *dst)
 	return 0;
 }
 
-/* ---------- dev map (per-mount device numbers) ----------
+/* ---------- dev map (D-12 per-mount 归属) ----------
  *
  * The view flattens many real filesystems into one superblock, so
  * i_sb->s_dev is the instance's M-row dev and is wrong for nodes that
@@ -831,8 +983,38 @@ static int iso_tok_int(char **cur, int *dst)
  * dev -- the same number the replayed mountinfo shows, so the two never
  * contradict each other.
  */
-static int devmap_add(struct isolview_info *info, dev_t dev, const char *esc,
-		      int mnt_id)
+/* Published only after both parsers succeed. A named view keeps the
+ * same inputs until the last mount goes away, including failed fills.
+ */
+struct isolview_override {
+	char *scope;
+	char *target;
+	char *data;
+	size_t len;
+};
+
+struct isolview_snapshot {
+	refcount_t users;
+	char *mntinfo;
+	char *servelist;
+	char *mntinfo_text;
+	size_t mntinfo_len;
+	char *mounts_text;
+	size_t mounts_len;
+	char *mountstats_text;
+	size_t mountstats_len;
+	struct isolview_devent *devmap;
+	int ndevmap;
+	const char **serve_pats;
+	int n_serve_pats;
+	const char **face_rels;
+	int n_face_rels;
+	struct isolview_override *overrides;
+	int n_overrides;
+};
+
+static int devmap_add(struct isolview_snapshot *snap, dev_t dev, const char *esc,
+		      int mnt_id, bool readonly)
 {
 	struct isolview_devent *e;
 	char *path;
@@ -843,34 +1025,146 @@ static int devmap_add(struct isolview_info *info, dev_t dev, const char *esc,
 		return -ENOMEM;
 
 	/* mount stacking: a later entry for the same mount point wins */
-	for (i = 0; i < info->ndevmap; i++) {
-		if (!strcmp(info->devmap[i].path, path)) {
-			info->devmap[i].dev = dev;
-			info->devmap[i].mnt_id = mnt_id;
+	for (i = 0; i < snap->ndevmap; i++) {
+		if (!strcmp(snap->devmap[i].path, path)) {
+			snap->devmap[i].dev = dev;
+			snap->devmap[i].mnt_id = mnt_id;
+			snap->devmap[i].readonly = readonly;
 			kfree(path);
 			return 0;
 		}
 	}
 
-	e = krealloc_array(info->devmap, info->ndevmap + 1, sizeof(*e),
+	e = krealloc_array(snap->devmap, snap->ndevmap + 1, sizeof(*e),
 			   GFP_KERNEL);
 	if (!e) {
 		kfree(path);
 		return -ENOMEM;
 	}
-	info->devmap = e;
-	info->devmap[info->ndevmap].dev = dev;
-	info->devmap[info->ndevmap].path = path;
-	info->devmap[info->ndevmap].mnt_id = mnt_id;
-	info->ndevmap++;
+	snap->devmap = e;
+	snap->devmap[snap->ndevmap].dev = dev;
+	snap->devmap[snap->ndevmap].path = path;
+	snap->devmap[snap->ndevmap].mnt_id = mnt_id;
+	snap->devmap[snap->ndevmap].readonly = readonly;
+	snap->ndevmap++;
 	return 0;
 }
 
-int isolview_devmap_load(struct isolview_info *info, const char *path)
+static bool iso_opt_contains(const char *opts, const char *tok, size_t tlen)
+{
+	const char *p = opts;
+
+	while (*p) {
+		const char *c = strchr(p, ',');
+		size_t n = c ? (size_t)(c - p) : strlen(p);
+
+		if (n == tlen && !strncmp(p, tok, n))
+			return true;
+		if (!c)
+			break;
+		p = c + 1;
+	}
+	return false;
+}
+
+static int iso_mounts_append(char **mbuf, size_t *mlen, size_t *mcap,
+			     const char *src, size_t slen)
+{
+	if (*mlen + slen > *mcap) {
+		size_t ncap = max(*mcap * 2, *mlen + slen + 256);
+		char *nbuf = kvrealloc(*mbuf, *mcap, ncap, GFP_KERNEL);
+
+		if (!nbuf)
+			return -ENOMEM;
+		*mbuf = nbuf;
+		*mcap = ncap;
+	}
+	memcpy(*mbuf + *mlen, src, slen);
+	*mlen += slen;
+	return 0;
+}
+
+/* Derive a /proc/mounts line directly from the parsed mountinfo fields so
+ * devmap, /proc/self/mountinfo, and /proc/self/mounts share one source.
+ */
+static int iso_mounts_emit_line(char **mbuf, size_t *mlen, size_t *mcap,
+				const char *source, const char *mp,
+				const char *fstype, const char *mopts,
+				const char *sopts)
+{
+	bool has_rw = iso_opt_contains(mopts, "ro", 2) ||
+		      iso_opt_contains(mopts, "rw", 2);
+	const char *p = sopts;
+	int ret;
+
+	ret = iso_mounts_append(mbuf, mlen, mcap, source, strlen(source));
+	if (ret)
+		return ret;
+	ret = iso_mounts_append(mbuf, mlen, mcap, " ", 1);
+	if (ret)
+		return ret;
+	ret = iso_mounts_append(mbuf, mlen, mcap, mp, strlen(mp));
+	if (ret)
+		return ret;
+	ret = iso_mounts_append(mbuf, mlen, mcap, " ", 1);
+	if (ret)
+		return ret;
+	ret = iso_mounts_append(mbuf, mlen, mcap, fstype, strlen(fstype));
+	if (ret)
+		return ret;
+	ret = iso_mounts_append(mbuf, mlen, mcap, " ", 1);
+	if (ret)
+		return ret;
+	ret = iso_mounts_append(mbuf, mlen, mcap, mopts, strlen(mopts));
+	if (ret)
+		return ret;
+	while (*p) {
+		const char *c = strchr(p, ',');
+		size_t n = c ? (size_t)(c - p) : strlen(p);
+		bool is_rw = n == 2 && (!strncmp(p, "ro", 2) || !strncmp(p, "rw", 2));
+
+		if (n && !(has_rw && is_rw) && !iso_opt_contains(mopts, p, n)) {
+			ret = iso_mounts_append(mbuf, mlen, mcap, ",", 1);
+			if (ret)
+				return ret;
+			ret = iso_mounts_append(mbuf, mlen, mcap, p, n);
+			if (ret)
+				return ret;
+		}
+		if (!c)
+			break;
+		p = c + 1;
+	}
+	return iso_mounts_append(mbuf, mlen, mcap, " 0 0\n", 5);
+}
+
+/* Use the escaped mountinfo fields verbatim. Filesystem-specific
+ * show_stats counters are not available in a mountinfo snapshot.
+ */
+static int iso_mountstats_emit_line(struct isolview_snapshot *snap, size_t *cap,
+				    const char *source, const char *mp,
+				    const char *fstype)
+{
+	char *line;
+	int ret;
+
+	line = kasprintf(GFP_KERNEL, "device %s mounted on %s with fstype %s\n",
+			 source, mp, fstype);
+	if (!line)
+		return -ENOMEM;
+	ret = iso_mounts_append(&snap->mountstats_text, &snap->mountstats_len,
+				cap, line, strlen(line));
+	kfree(line);
+	return ret;
+}
+
+static int isolview_devmap_load(struct isolview_snapshot *snap, const char *path)
 {
 	struct file *f;
 	loff_t size, ppos = 0;
 	char *buf, *p, *nl;
+	char *mbuf = NULL;
+	size_t mlen = 0, mcap = 0, stats_cap = 0;
 	int i, ret = 0;
 
 	f = filp_open(path, O_RDONLY, 0);
@@ -893,29 +1187,44 @@ int isolview_devmap_load(struct isolview_info *info, const char *path)
 			ret = r;
 			goto out;
 		}
-		if (r == 0)
-			break;
+		if (!r) {
+			ret = -EIO;
+			goto out;
+		}
 	}
 	buf[size] = '\0';
 	fput(f);
 	f = NULL;
 
+	/* The parser modifies delimiters. Keep the same snapshot for reads
+	 * instead of reopening a path that may now name another file.
+	 */
+	snap->mntinfo_text = kvmalloc(size, GFP_KERNEL);
+	if (!snap->mntinfo_text) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	memcpy(snap->mntinfo_text, buf, size);
+	snap->mntinfo_len = size;
+
 	p = buf;
 	while (*p) {
-		char *cur, *t, *colon, *mp, *idt;
+		char *cur, *t, *colon, *mp, *idt, *mopts;
+		char *fstype = NULL, *source = NULL, *sopts = NULL;
 		unsigned int maj, mino;
 
 		nl = strchr(p, '\n');
 		if (nl)
 			*nl = '\0';
 
-		/* mountinfo 前 5 字段位置固定（optional fields 在其后）：
-		 * 0=mount_id 1=parent 2=maj:min 3=root 4=mount_point */
+		/* mountinfo 前 6 字段位置固定（optional fields 在其后）：
+		 * 0=mount_id 1=parent 2=maj:min 3=root 4=mount_point 5=mount_opts */
 		cur = p;
 		mp = NULL;
 		colon = NULL;
 		idt = NULL;
-		for (i = 0; i < 5; i++) {
+		mopts = NULL;
+		for (i = 0; i < 6; i++) {
 			t = iso_tok(&cur);
 			if (!t)
 				break;
@@ -925,6 +1234,16 @@ int isolview_devmap_load(struct isolview_info *info, const char *path)
 				colon = t;
 			else if (i == 4)
 				mp = t;
+			else if (i == 5)
+				mopts = t;
+		}
+		while ((t = iso_tok(&cur)) != NULL) {
+			if (!strcmp(t, "-")) {
+				fstype = iso_tok(&cur);
+				source = iso_tok(&cur);
+				sopts = iso_tok(&cur);
+				break;
+			}
 		}
 		if (mp && colon) {
 			char *c = strchr(colon, ':');
@@ -937,9 +1256,18 @@ int isolview_devmap_load(struct isolview_info *info, const char *path)
 					mid = -1;
 				if (!kstrtouint(colon, 10, &maj) &&
 				    !kstrtouint(c + 1, 10, &mino))
-					ret = devmap_add(info, MKDEV(maj, mino),
-							 mp, mid);
+					ret = devmap_add(snap, MKDEV(maj, mino),
+							 mp, mid,
+							 mopts ? iso_opt_contains(mopts, "ro", 2) : false);
 			}
+		}
+		if (!ret && mp && mopts && fstype && source && sopts) {
+			ret = iso_mounts_emit_line(&mbuf, &mlen, &mcap,
+						   source, mp, fstype,
+						   mopts, sopts);
+			if (!ret)
+				ret = iso_mountstats_emit_line(snap, &stats_cap,
+							       source, mp, fstype);
 		}
 		if (ret)
 			goto out;
@@ -947,64 +1275,223 @@ int isolview_devmap_load(struct isolview_info *info, const char *path)
 			break;
 		p = nl + 1;
 	}
-
-	/* 最长前缀优先：sort by descending path length */
-	for (i = 1; i < info->ndevmap; i++) {
-		struct isolview_devent key = info->devmap[i];
-		int j = i - 1;
-
-		while (j >= 0 && strlen(info->devmap[j].path) <
-			       strlen(key.path)) {
-			info->devmap[j + 1] = info->devmap[j];
-			j--;
-		}
-		info->devmap[j + 1] = key;
+	if (mlen) {
+		snap->mounts_text = mbuf;
+		snap->mounts_len = mlen;
+		mbuf = NULL;
 	}
 
-	/*
-	 * 按设备号登记采集的 mount ID，供查询时使用。
-	 * 绑定挂载共享设备号，多个实例使用同一份表时可重复登记。
-	 */
-	for (i = 0; i < info->ndevmap; i++)
-		isolation_golden_register_dev(info->devmap[i].dev,
-					      info->devmap[i].mnt_id);
+	/* 最长前缀优先：sort by descending path length */
+	for (i = 1; i < snap->ndevmap; i++) {
+		struct isolview_devent key = snap->devmap[i];
+		int j = i - 1;
+
+		while (j >= 0 && strlen(snap->devmap[j].path) <
+			       strlen(key.path)) {
+			snap->devmap[j + 1] = snap->devmap[j];
+			j--;
+		}
+		snap->devmap[j + 1] = key;
+	}
+
 out:
 	if (f)
 		fput(f);
+	kvfree(mbuf);
 	kvfree(buf);
-	if (ret)
-		isolview_devmap_free(info);
 	return ret;
 }
 
-void isolview_devmap_free(struct isolview_info *info)
+static const struct isolview_devent *
+isolview_devmap_find(const struct isolview_snapshot *snap, const char *path,
+		     bool *is_root)
 {
 	int i;
 
-	for (i = 0; i < info->ndevmap; i++)
-		kfree(info->devmap[i].path);
-	kfree(info->devmap);
-	info->devmap = NULL;
-	info->ndevmap = 0;
-}
-
-dev_t isolview_dev_of(struct isolview_info *info, const char *path)
-{
-	int i;
-
-	for (i = 0; i < info->ndevmap; i++) {
-		const char *mp = info->devmap[i].path;
+	if (!snap || !path || path[0] != '/')
+		return NULL;
+	for (i = 0; i < snap->ndevmap; i++) {
+		const struct isolview_devent *entry = &snap->devmap[i];
+		const char *mp = entry->path;
 		size_t len = strlen(mp);
 
-		if (len == 1 && mp[0] == '/')
-			return info->devmap[i].dev;
-		if (!strcmp(path, mp))
-			return info->devmap[i].dev;
-		if (!strncmp(path, mp, len) && path[len] == '/')
-			return info->devmap[i].dev;
+		if (len == 1 && mp[0] == '/') {
+			if (is_root)
+				*is_root = (path[1] == '\0');
+			return entry;
+		}
+		if (!strncmp(path, mp, len) && (!path[len] || path[len] == '/')) {
+			if (is_root)
+				*is_root = (path[len] == '\0');
+			return entry;
+		}
 	}
-	return MKDEV(info->mnt.dev_major, info->mnt.dev_minor);
+	return NULL;
 }
+
+static dev_t isolview_dev_of(struct isolview_backend *be, const char *path)
+{
+	const struct isolview_devent *entry;
+
+	entry = isolview_devmap_find(be->info->snapshot, path, NULL);
+	if (entry)
+		return entry->dev;
+	return MKDEV(be->mnt.dev_major, be->mnt.dev_minor);
+}
+
+dev_t isolview_dev_for_abs(struct isolview_info *info, const char *path)
+{
+	const struct isolview_devent *entry;
+
+	if (!info || !info->snapshot)
+		return 0;
+	entry = isolview_devmap_find(info->snapshot, path, NULL);
+	return entry ? entry->dev : 0;
+}
+
+dev_t isolview_dev_for_node(struct isolview_info *info, struct iso_node *node)
+{
+	char *buf, *p;
+	struct iso_node *cur;
+	dev_t dev = 0;
+
+	if (!info || !info->snapshot || !node)
+		return 0;
+	buf = __getname();
+	if (!buf)
+		return 0;
+	p = buf + PATH_MAX - 1;
+	*p = '\0';
+	for (cur = node; cur && cur->parent; cur = cur->parent) {
+		size_t nlen = strlen(cur->name);
+
+		if ((size_t)(p - buf) < nlen + 1) {
+			__putname(buf);
+			return 0;
+		}
+		p -= nlen;
+		memcpy(p, cur->name, nlen);
+		*--p = '/';
+	}
+	if (!*p)
+		*--p = '/';
+	dev = isolview_dev_for_abs(info, p);
+	__putname(buf);
+	return dev;
+}
+
+/* Unified mount-identity lookup for isolated views (single source: devmap).
+ * Returns virtual mnt_id (>= 0) on hit, or -1 for host / non-view paths.
+ */
+int isolview_path_mnt_id(const struct path *path, bool *is_root)
+{
+	struct isolview_info *info = NULL;
+	const struct isolview_devent *entry;
+	struct path root = {};
+	char *buf, *p;
+	size_t plen;
+	bool deleted = false;
+	int ret = -1;
+
+	if (!current->isol_view_ns || !path || !path->dentry || !path->mnt ||
+	    !path->mnt->mnt_sb)
+		return -1;
+	if (isolation_current_data_mount(path->mnt))
+		return -1;
+	if (path->mnt->mnt_sb->s_magic == ISOLVIEW_MAGIC) {
+		info = path->mnt->mnt_sb->s_fs_info;
+	} else if (current->fs) {
+		get_fs_root(current->fs, &root);
+		if (root.mnt && root.mnt->mnt_sb &&
+		    root.mnt->mnt_sb->s_magic == ISOLVIEW_MAGIC)
+			info = root.mnt->mnt_sb->s_fs_info;
+		path_put(&root);
+	}
+	if (!info || !info->snapshot || !info->snapshot->ndevmap)
+		return -1;
+
+	buf = __getname();
+	if (!buf)
+		return -1;
+	p = d_path(path, buf, PATH_MAX);
+	if (IS_ERR(p) || p[0] != '/')
+		goto out;
+	plen = strlen(p);
+	if (plen > 10 && !memcmp(p + plen - 10, " (deleted)", 10)) {
+		p[plen - 10] = '\0';
+		deleted = true;
+	}
+	entry = isolview_devmap_find(info->snapshot, p, is_root);
+	if (entry && entry->mnt_id >= 0) {
+		if (deleted && is_root)
+			*is_root = false;
+		ret = entry->mnt_id;
+	}
+out:
+	__putname(buf);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(isolview_path_mnt_id);
+
+bool isolview_node_mnt_ro(struct isolview_info *info, struct iso_node *node)
+{
+	char *buf, *p;
+	struct iso_node *cur;
+	const struct isolview_devent *entry;
+	bool ro = true;
+
+	if (!info || !info->snapshot || !info->snapshot->ndevmap || !node)
+		return true;
+	if (!node->parent && node->obj && node->obj->backend &&
+	    node->obj->backend->scope) {
+		entry = isolview_devmap_find(info->snapshot,
+					     node->obj->backend->scope, NULL);
+		return entry ? entry->readonly : true;
+	}
+	buf = __getname();
+	if (!buf)
+		return true;
+	p = buf + PATH_MAX - 1;
+	*p = '\0';
+	for (cur = node; cur && cur->parent; cur = cur->parent) {
+		size_t nlen = strlen(cur->name);
+
+		if ((size_t)(p - buf) < nlen + 1)
+			goto out;
+		p -= nlen;
+		memcpy(p, cur->name, nlen);
+		*--p = '/';
+	}
+	if (!*p)
+		*--p = '/';
+	entry = isolview_devmap_find(info->snapshot, p, NULL);
+	if (entry)
+		ro = entry->readonly;
+out:
+	__putname(buf);
+	return ro;
+}
+
+bool isolview_hide_sibling_app(const struct path *path)
+{
+	char *buf, *p;
+	bool hide = false;
+
+	if (!path || !path->dentry || !path->mnt)
+		return false;
+	buf = __getname();
+	if (!buf)
+		return false;
+	p = d_path(path, buf, PATH_MAX);
+	if (!IS_ERR(p)) {
+		if ((!strncmp(p, "/data/user/0/", 13) && p[13] != '\0') ||
+		    (!strncmp(p, "/data/data/", 11) && p[11] != '\0'))
+			hide = true;
+	}
+	__putname(buf);
+	return hide;
+}
+EXPORT_SYMBOL_GPL(isolview_hide_sibling_app);
 
 static int iso_parse_m(struct isolview_mnt *m, char *p)
 {
@@ -1038,11 +1525,36 @@ static int iso_parse_m(struct isolview_mnt *m, char *p)
 	return 0;
 }
 
+/* Only resolve absolute paths while importing a table. Match whole
+ * components: /system must never claim /system_ext. Lookups and new
+ * names inherit the stored binding instead of scanning the regions.
+ */
+struct isolview_backend *
+iso_backend_for_path(struct isolview_info *info, const char *path)
+{
+	struct isolview_backend *best = NULL;
+	unsigned int i;
+
+	if (*path != '/')
+		return NULL;
+	for (i = 0; i < info->nr_backends; i++) {
+		struct isolview_backend *be = &info->backends[i];
+		size_t len = be->scope_len;
+
+		if (best && len <= best->scope_len)
+			continue;
+		if (len == 1 || (!strncmp(path, be->scope, len) &&
+				 (!path[len] || path[len] == '/')))
+			best = be;
+	}
+	return best;
+}
+
 /* returns 0 (row parsed), 1 (skip: outside scope), negative (error).
  * @esc is a caller-owned 4096B scratch (kmalloc(4096) in tree_load;
  * 4K buffers stay off the stack: FRAME_WARN).  Row versions: v1 (no
- * blocks/nid), v2 (+blocks), v3 (+nid = erofs content id; the nid may
- * differ from the original inode number). */
+ * blocks/nid), v2 (+blocks), v3 (+nid = erofs content id; 实测 mkfs
+ * nid != 源 ino，显式携带). */
 static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 		       struct iso_row *r, char *esc)
 {
@@ -1067,10 +1579,11 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 	    iso_tok_u64(&cur, &r->ino) ||
 	    iso_tok_u64(&cur, &r->size))
 		return -EINVAL;
-	/*
-	 * 以 mode 的 S_IFMT 位决定类型，拒绝未知类型。
-	 * 套接字和 FIFO 保留采集的属性，打开时返回 -ENXIO。
-	 */
+	/* 伺服集白名单（#25；A② serve-typed 放宽）：类型真源是 mode 的
+	 * S_IFMT，不信类型字标签。七型伺服：五型（REG/DIR/LNK/CHR/BLK）
+	 * 全量 + SOCK/FIFO 按型伺服（stat 保真——T0 瞬态件呈现语义；
+	 * open 恒 -ENXIO，见 isolview_special_open）。mode=0/未知型仍拒
+	 * （损坏行响亮失败，不静默）。 */
 	switch (r->mode & S_IFMT) {
 	case S_IFREG:
 	case S_IFDIR:
@@ -1101,10 +1614,10 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 	if (!r->path)
 		return -ENOMEM;
 
-	/*
-	 * 将 /data/user/0 和 /data/data 合并为同一子树。
-	 * 装载完成后由 iso_install_data_aliases 补充别名。
-	 */
+	/* Android 包数据双名折叠（D1）：/data/user/0 与 /data/data 是同一
+	 * inode 的 bind 双名（真机同 ino 必互见）。路径解析前折进规范路径，
+	 * 使 base 行不可能造出两棵独立子树；第二条名字由
+	 * iso_install_data_aliases 以别名链接补挂。 */
 	if (!strncmp(r->path, "/data/user/0", 12) &&
 	    (r->path[12] == '\0' || r->path[12] == '/')) {
 		char *canon = kasprintf(GFP_KERNEL, "/data/data%s",
@@ -1118,7 +1631,7 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 		r->path = canon;
 	}
 
-	/* 可选 label 列（rdev 后、target 前）：以 u: 开头的字段 */
+	/* 可选 label 列（rdev 后、target 前）：u: 开头 token（§1.6 R2） */
 	{
 		char *lp = cur;
 		size_t ll;
@@ -1134,7 +1647,8 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 		}
 	}
 
-	/* 仅当 mode 指示符号链接时解析目标，不依赖冗余的类型列。 */
+	/* 跟 mode 走（#25）：类型字冗余列无行为权，target 解析以
+	 * 实体类型为准（t='l'+mode=非LNK 的 target 注入面随之关闭） */
 	if (S_ISLNK(r->mode)) {
 		char *tp = cur;
 
@@ -1147,29 +1661,17 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 		}
 	}
 
-	/* scope rebase: 1 = outside this instance */
-	{
-		const char *scope = info->scope;
-		size_t sl = strlen(scope);
-
-		if (!strcmp(r->path, scope)) {
-			/* root row: handled by caller */
-		} else if (!strcmp(scope, "/")) {
-			if (r->path[0] != '/' || r->path[1] == '\0')
-				return -EINVAL;
-		} else if (!strncmp(r->path, scope, sl) && r->path[sl] == '/') {
-			/* under scope: ok */
-		} else {
-			return 1;
-		}
-	}
-	return 0;
+	/* Ignore rows outside this mount, as for legacy mixed-scope tables. */
+	if (iso_primary(info)->scope_len == 1 && r->path[0] != '/')
+		return -EINVAL;
+	r->backend = iso_backend_for_path(info, r->path);
+	return r->backend ? 0 : 1;
 }
 
 /* resolve the node for a row path under the scope root.  Intermediates
- * must already have rows;
+ * must already have rows (D-3: 缺采集项 = 条目不进树，禁止发明);
  * only the final component may be created. */
-static struct iso_node *iso_resolve(struct isolview_info *info,
+static struct iso_node *iso_resolve(struct isolview_backend *be,
 				    struct iso_node *root, const char *path,
 				    const char *scope)
 {
@@ -1203,7 +1705,7 @@ static struct iso_node *iso_resolve(struct isolview_info *info,
 			}
 			cur = child;
 		} else {
-			cur = iso_node_insert(info, cur, seg);
+			cur = iso_node_insert(be, cur, seg);
 			if (!cur) {
 				kfree(buf);
 				return ERR_PTR(-ENOMEM);
@@ -1216,10 +1718,9 @@ static struct iso_node *iso_resolve(struct isolview_info *info,
 }
 
 /* node takes ownership of r->target on paint */
-static void iso_paint(struct isolview_info *info, struct iso_node *node,
-			  struct iso_row *r)
+static void iso_paint(struct iso_node *node, struct iso_row *r)
 {
-	node->obj->dev = isolview_dev_of(info, r->path);
+	node->obj->dev = isolview_dev_of(r->backend, r->path);
 	node->obj->ino = r->ino;
 	node->obj->nid = r->nid;
 	node->obj->state = NODE_BASE;
@@ -1240,7 +1741,7 @@ static void iso_paint(struct isolview_info *info, struct iso_node *node,
 	node->obj->mask = r->mask;
 	node->obj->attr = r->attr;
 	node->obj->amask = r->amask;
-	/* 采集属性的第 30 位对应 FS_CASEFOLD_FL。 */
+	/* 采集口：attr bit30 = FS_CASEFOLD_FL（f2fs 自动，D8-B） */
 	if (r->attr & (1ULL << 30))
 		node->obj->casefold = 2;
 	node->obj->rdev_major = r->rdev >> 20;
@@ -1248,15 +1749,17 @@ static void iso_paint(struct isolview_info *info, struct iso_node *node,
 	kfree(node->obj->target);
 	node->obj->target = r->target;
 	r->target = NULL;
-	/* iso_label_take 接管采集标签字符串的所有权。 */
+	/* T0 捕获标签：身份冻结源（iso_label_take 接管行串所有权） */
 	iso_label_take(node, r->label, ISO_LABEL_T0);
 	r->label = NULL;
 }
 
 /* ---------- load ---------- */
 
-int isolview_tree_load(struct isolview_info *info, const char *path)
+static int iso_load_region(struct isolview_backend *be)
 {
+	struct isolview_info *info = be->info;
+	const char *path = be->nodes_str;
 	struct file *f;
 	loff_t size, ppos = 0;
 	char *buf, *p, *nl, *esc;
@@ -1291,8 +1794,10 @@ int isolview_tree_load(struct isolview_info *info, const char *path)
 			ret = n;
 			goto out;
 		}
-		if (n == 0)
-			break;
+		if (!n) {
+			ret = -EIO;
+			goto out;
+		}
 	}
 	buf[size] = '\0';
 	fput(f);
@@ -1316,7 +1821,7 @@ int isolview_tree_load(struct isolview_info *info, const char *path)
 
 			if (*rest == ' ')
 				rest++;
-			ret = iso_parse_m(&info->mnt, rest);
+			ret = iso_parse_m(&be->mnt, rest);
 			if (ret)
 				goto out;
 			have_m = true;
@@ -1325,7 +1830,15 @@ int isolview_tree_load(struct isolview_info *info, const char *path)
 			struct iso_node *node;
 
 			ret = iso_parse_e(info, p + 2, ver, &r, esc);
-			if (ret > 0) {
+			/* A dedicated table owns the entire subtree, including
+			 * its root. Never fall back to stale entries in the root table.
+			 */
+			if (ret > 0 || (!ret && r.backend != be)) {
+				if (be != iso_primary(info)) {
+					iso_row_release(&r);
+					ret = -EINVAL;
+					goto out;
+				}
 				iso_row_release(&r);
 				ret = 0;
 				goto next;
@@ -1335,29 +1848,36 @@ int isolview_tree_load(struct isolview_info *info, const char *path)
 				goto out;
 			}
 			if (!have_root) {
-				if (strcmp(r.path, info->scope)) {
+				if (strcmp(r.path, be->scope) ||
+				    (info->nr_backends > 1 && !S_ISDIR(r.mode))) {
 					pr_err("isolview: first row: %s != scope: %s\n",
-					       r.path, info->scope);
+					       r.path, be->scope);
 					iso_row_release(&r);
 					ret = -EINVAL;
 					goto out;
 				}
-				info->root = iso_node_insert(info, NULL, "");
-				if (!info->root) {
+				if (be == iso_primary(info)) {
+					be->root = iso_node_insert(be, NULL, "");
+					info->root = be->root;
+				} else {
+					be->root = iso_node_insert(be, info->root,
+								   be->scope + 1);
+				}
+				if (!be->root) {
 					iso_row_release(&r);
 					ret = -ENOMEM;
 					goto out;
 				}
 				have_root = true;
-				iso_paint(info, info->root, &r);
+				iso_paint(be->root, &r);
 			} else {
-				node = iso_resolve(info, info->root, r.path, info->scope);
+				node = iso_resolve(be, be->root, r.path, be->scope);
 				if (IS_ERR(node)) {
 					ret = PTR_ERR(node);
 					iso_row_release(&r);
 					goto out;
 				}
-				iso_paint(info, node, &r);
+				iso_paint(node, &r);
 			}
 			iso_row_release(&r);
 		}
@@ -1367,18 +1887,11 @@ next:
 		p = nl + 1;
 	}
 
-	/* 所有采集行处理完成后再安装别名。 */
-	if (have_root) {
-		ret = iso_install_data_aliases(info);
-		if (ret)
-			goto out;
-	}
-
 	if (!have_m) {
 		pr_err("isolview: no M row: %s\n", path);
 		ret = -EINVAL;
 	} else if (!have_root) {
-		pr_err("isolview: no scope root row: %s\n", info->scope);
+		pr_err("isolview: no scope root row: %s\n", be->scope);
 		ret = -EINVAL;
 	}
 out:
@@ -1386,29 +1899,103 @@ out:
 		fput(f);
 	kvfree(buf);
 	kfree(esc);
-	if (ret)
-		isolview_tree_free(info);
 	return ret;
 }
-/*
- * 解析 serve_list 的 L 项，将节点绑定到底层路径并标记为 FWD_LIVE。
- * 缺少采集行时只允许创建末级节点，标签可取自底层 SID。
- * 子节点通过 try_fwd 继承委托关系。F 项仅用于采集。
+
+int isolview_tree_load(struct isolview_info *info)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < info->nr_backends; i++) {
+		struct isolview_backend *be = &info->backends[i];
+
+		ret = iso_load_region(be);
+		if (ret)
+			return ret;
+	}
+	return iso_install_data_aliases(info);
+}
+
+
+/* The built-in list authorizes individual files, never directory discovery.
+ * Tag the object even if the same path is also listed in an L row.
  */
-int isolview_serve_pass(struct isolview_info *info)
+static int iso_register_live_readonly(struct isolview_info *info)
+{
+	static const char * const paths[] = {
+		"/proc/uptime", "/proc/stat", "/proc/loadavg",
+		"/sys/devices/system/cpu/online",
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(paths); i++) {
+		const char *path = paths[i];
+		struct isolview_backend *be = iso_backend_for_path(info, path);
+		struct iso_node *node;
+		int ret;
+
+		if (!be || (strcmp(be->scope, "/proc") && strcmp(be->scope, "/sys")))
+			continue;
+		node = iso_find_abs(be->root, be->scope, path);
+		if (!node || !S_ISREG(node->obj->mode))
+			continue;
+		node->obj->live_readonly = true;
+		if (!be->live_root.dentry || node->obj->nid)
+			continue;
+		ret = fwd_bind_live(node);
+		if (ret == -ENOENT)
+			continue;
+		if (ret)
+			return ret;
+		if (!S_ISREG(d_inode(node->obj->fwd.dentry)->i_mode))
+			return -EINVAL;
+		node->obj->fwd_state = FWD_LIVE;
+	}
+	return 0;
+}
+
+/* An O row for a direct /proc/self child installs its own face. */
+static bool iso_face_override(const struct isolview_snapshot *snap,
+			      const char *path)
 {
 	int i;
 
-	for (i = 0; i < info->n_serve_pats; i++) {
-		const char *path = info->serve_pats[i];
-		struct iso_node *cur = info->root, *node;
+	if (strncmp(path, "/proc/self/", 11) || !path[11] || strchr(path + 11, '/'))
+		return false;
+	for (i = 0; i < snap->n_overrides; i++) {
+		const struct isolview_override *ov = &snap->overrides[i];
+
+		if (!strcmp(ov->scope, "/proc") && !strcmp(ov->target, path))
+			return true;
+	}
+	return false;
+}
+
+/* serve_list L 项物化：清单即树的输入（与表行同级，出生即定）。
+ * 每条确保节点存在（缺则建，中间段须有行——D-3 禁发明）、绑真、
+ * 取真 SID 标签（行缺失根无采集标签时）、标 FWD_LIVE。
+ * 装载后单遍执行，唯一盖章点；子树经 try_fwd 级联跟随。 */
+int isolview_serve_pass(struct isolview_info *info)
+{
+	const struct isolview_snapshot *snap = info->snapshot;
+	int i, ret;
+
+	for (i = 0; i < snap->n_serve_pats; i++) {
+		const char *path = snap->serve_pats[i];
+		struct isolview_backend *be = iso_backend_for_path(info, path);
+		struct iso_node *cur, *node;
 		char *buf, *seg, *next;
-		size_t sl = strlen(info->scope);
+		size_t sl;
 		bool ok;
 
-		if (!strcmp(info->scope, "/"))
+		if (!be)
+			continue;
+		cur = be->root;
+		sl = be->scope_len;
+		if (!strcmp(be->scope, "/"))
 			buf = kstrdup(path + 1, GFP_KERNEL);
-		else if (!strncmp(path, info->scope, sl) && path[sl] == '/')
+		else if (!strncmp(path, be->scope, sl) && path[sl] == '/')
 			buf = kstrdup(path + sl + 1, GFP_KERNEL);
 		else
 			continue;
@@ -1423,12 +2010,12 @@ int isolview_serve_pass(struct isolview_info *info)
 			node = iso_node_find(cur, seg);
 			if (!node) {
 				if (next && *next) {
-					/* 缺少中间路径的采集行。 */
+					/* 中间段缺行：D-3 禁发明 */
 					pr_err("isolview: serve mid-miss: %s\n", path);
 					ok = false;
 					break;
 				}
-				node = iso_node_insert(info, cur, seg);
+				node = iso_node_insert(iso_backend(cur), cur, seg);
 				if (!node) {
 					kfree(buf);
 					return -ENOMEM;
@@ -1440,7 +2027,7 @@ int isolview_serve_pass(struct isolview_info *info)
 		kfree(buf);
 		if (!ok)
 			continue;	/* 中段缺失，整条跳过 */
-		if (!fwd_bind_live(info, cur)) {
+		if (!fwd_bind_live(cur)) {
 			struct kstat st;
 
 			if (!vfs_getattr(&cur->obj->fwd, &st,
@@ -1451,23 +2038,33 @@ int isolview_serve_pass(struct isolview_info *info)
 		}
 	}
 
-	/* I 项按 basename 登记已采集的节点，供查询时使用。 */
-	if (info->n_face_rels) {
-		info->faces = kcalloc(info->n_face_rels,
+	ret = iso_register_live_readonly(info);
+	if (ret)
+		return ret;
+
+	/* I 项：身份面规范节点盖章。树键须已有 E 行（禁发明，D-3），
+	 * 只记 basename→node，查询侧按名拦截伺服。 */
+	if (snap->n_face_rels) {
+		info->faces = kcalloc(snap->n_face_rels,
 				      sizeof(*info->faces), GFP_KERNEL);
 		if (!info->faces)
 			return -ENOMEM;
-		for (i = 0; i < info->n_face_rels; i++) {
-			const char *path = info->face_rels[i];
-			struct iso_node *cur = info->root, *nd;
+		for (i = 0; i < snap->n_face_rels; i++) {
+			const char *path = snap->face_rels[i];
+			struct isolview_backend *be = iso_backend_for_path(info, path);
+			struct iso_node *cur, *nd;
 			const char *bn;
 			char *buf, *seg, *next;
-			size_t sl = strlen(info->scope);
+			size_t sl;
 			bool ok = true;
 
-			if (!strcmp(info->scope, "/"))
+			if (!be || strcmp(be->scope, "/proc"))
+				continue;
+			cur = be->root;
+			sl = be->scope_len;
+			if (!strcmp(be->scope, "/"))
 				buf = kstrdup(path + 1, GFP_KERNEL);
-			else if (!strncmp(path, info->scope, sl) && path[sl] == '/')
+			else if (!strncmp(path, be->scope, sl) && path[sl] == '/')
 				buf = kstrdup(path + sl + 1, GFP_KERNEL);
 			else
 				continue;
@@ -1487,37 +2084,213 @@ int isolview_serve_pass(struct isolview_info *info)
 				seg = next;
 			}
 			kfree(buf);
-			if (!ok || !cur->obj->nid) {
-				pr_err("isolview: face-miss: %s\n", path);
-				continue;
-			}
 			bn = strrchr(path, '/');
 			bn = bn ? bn + 1 : path;
-			info->faces[info->n_faces].name = kstrdup(bn, GFP_KERNEL);
-			if (!info->faces[info->n_faces].name)
-				return -ENOMEM;
-			info->faces[info->n_faces].node = cur;
-			info->n_faces++;
+			/* Per-view mntinfo= overrides EROFS nid by role (not disk
+			 * filename), keeping devmap, mountinfo, and mounts aligned.
+			 */
+			{
+				u8 base_kind = ISO_BASE_NONE;
+
+				if (info->mntinfo_text && !strcmp(bn, "mountinfo"))
+					base_kind = ISO_BASE_MOUNTINFO;
+				else if (info->mounts_text && !strcmp(bn, "mounts"))
+					base_kind = ISO_BASE_MOUNTS;
+				else if (info->mountstats_text && !strcmp(bn, "mountstats"))
+					base_kind = ISO_BASE_MOUNTSTATS;
+				if (!ok || !S_ISREG(cur->obj->mode)) {
+					pr_err("isolview: missing identity node: %s\n", path);
+					return -ENOENT;
+				}
+				if (!base_kind && (!cur->obj->nid || !be->base_root.dentry)) {
+					if (iso_face_override(snap, path))
+						continue;
+					pr_err("isolview: missing identity content: %s\n", path);
+					return -ENODATA;
+				}
+				if (fwd_is_live(cur->obj))
+					fwd_unbind(cur);
+				info->faces[info->n_faces].name = kstrdup(bn, GFP_KERNEL);
+				if (!info->faces[info->n_faces].name)
+					return -ENOMEM;
+				cur->obj->baseline = base_kind;
+				info->faces[info->n_faces].node = cur;
+				info->n_faces++;
+			}
+		}
+	}
+
+	/* O rows: per-view generic read-only file overrides. Target MUST
+	 * exist in this instance's node table (*.mnt.fixed); nid==0 is
+	 * allowed and populated with the immutable override buffer.
+	 */
+	for (i = 0; i < snap->n_overrides; i++) {
+		const struct isolview_override *ov = &snap->overrides[i];
+		struct isolview_backend *be = iso_backend_for_path(info, ov->target);
+		struct iso_node *cur, *nd;
+		size_t sl;
+		char *buf, *seg, *next;
+		bool ok = true;
+
+		if (!be || strcmp(ov->scope, be->scope))
+			continue;
+		cur = be->root;
+		sl = be->scope_len;
+		if (!strcmp(be->scope, "/"))
+			buf = kstrdup(ov->target + 1, GFP_KERNEL);
+		else if (!strncmp(ov->target, be->scope, sl) &&
+			 ov->target[sl] == '/')
+			buf = kstrdup(ov->target + sl + 1, GFP_KERNEL);
+		else
+			return -EINVAL;
+		if (!buf)
+			return -ENOMEM;
+		if (!*buf) {
+			kfree(buf);
+			return -EISDIR;
+		}
+		seg = buf;
+		while (seg && *seg) {
+			next = strchr(seg, '/');
+			if (next)
+				*next++ = '\0';
+			if (!*seg) {
+				seg = next;
+				continue;
+			}
+			nd = iso_node_find(cur, seg);
+			if (!nd && cur->obj->pt_rule && cur->obj->fwd.dentry) {
+				struct path real;
+				struct kstat st;
+				int rrc;
+
+				nd = iso_node_insert(iso_backend(cur), cur, seg);
+				if (!nd) {
+					kfree(buf);
+					return -ENOMEM;
+				}
+				rrc = isolview_pt_resolve_child(cur->obj->pt_rule,
+								&cur->obj->fwd,
+								seg, strlen(seg),
+								&real);
+				if (next && *next) {
+					if (rrc || !d_is_dir(real.dentry)) {
+						if (!rrc)
+							path_put(&real);
+						ok = false;
+						break;
+					}
+					if (vfs_getattr(&real, &st,
+							STATX_BASIC_STATS | STATX_BTIME, 0)) {
+						path_put(&real);
+						ok = false;
+						break;
+					}
+					node_paint_attach(nd, d_inode(real.dentry), &st);
+					nd->obj->fwd = real;
+					nd->obj->fwd_state = FWD_LIVE;
+					nd->obj->live_readonly = cur->obj->live_readonly;
+					nd->obj->pt_rule = cur->obj->pt_rule;
+					nd->obj->pt_depth = cur->obj->pt_depth < 255 ?
+							     cur->obj->pt_depth + 1 : 255;
+					nd->obj->state = NODE_BASE;
+				} else {
+					if (!rrc) {
+						if (d_is_dir(real.dentry)) {
+							path_put(&real);
+							kfree(buf);
+							return -EISDIR;
+						}
+						if (!vfs_getattr(&real, &st,
+								 STATX_BASIC_STATS | STATX_BTIME, 0))
+							node_paint_attach(nd, d_inode(real.dentry), &st);
+						path_put(&real);
+					} else {
+						nd->obj->mode = S_IFREG | 0444;
+						nd->obj->nlink = 1;
+						nd->obj->dev = cur->obj->dev;
+						if (cur->obj->label)
+							iso_label_take(nd,
+								kstrdup(cur->obj->label, GFP_KERNEL),
+								ISO_LABEL_LIVE);
+					}
+					nd->obj->state = NODE_BASE;
+				}
+			}
+			if (!nd) {
+				ok = false;
+				break;
+			}
+			cur = nd;
+			seg = next;
+		}
+		kfree(buf);
+		if (!ok) {
+			pr_err("isolview: override node-miss: %s (scope=%s)\n",
+			       ov->target, be->scope);
+			return -ENOENT;
+		}
+		if (S_ISDIR(cur->obj->mode)) {
+			pr_err("isolview: override target is dir: %s\n",
+			       ov->target);
+			return -EISDIR;
+		}
+		if (cur->obj->fwd.dentry)
+			fwd_unbind(cur);
+		cur->obj->override_data = ov->data;
+		cur->obj->override_len = ov->len;
+		cur->obj->baseline = ISO_BASE_OVERRIDE;
+		if (strcmp(be->scope, "/proc"))
+			cur->obj->size = ov->len;
+		if (!strcmp(be->scope, "/proc") &&
+		    !strncmp(ov->target, "/proc/self/", 11) &&
+		    ov->target[11] && !strchr(ov->target + 11, '/')) {
+			const char *bn = ov->target + 11;
+			bool updated = false;
+			int fi;
+
+			for (fi = 0; fi < info->n_faces; fi++) {
+				if (!strcmp(info->faces[fi].name, bn)) {
+					info->faces[fi].node = cur;
+					updated = true;
+					break;
+				}
+			}
+			if (!updated) {
+				struct isolview_face *nf;
+
+				nf = krealloc_array(info->faces,
+						    info->n_faces + 1,
+						    sizeof(*nf), GFP_KERNEL);
+				if (!nf)
+					return -ENOMEM;
+				info->faces = nf;
+				info->faces[info->n_faces].name =
+					kstrdup(bn, GFP_KERNEL);
+				if (!info->faces[info->n_faces].name)
+					return -ENOMEM;
+				info->faces[info->n_faces].node = cur;
+				info->n_faces++;
+			}
 		}
 	}
 	return 0;
 }
 
-void isolview_serve_free(struct isolview_info *info)
+static void snapshot_free_lists(struct isolview_snapshot *snap)
 {
 	int i;
 
-	/* 释放装载时使用的路径清单，查询所需的 faces 保留至 put_super。 */
-	for (i = 0; i < info->n_serve_pats; i++)
-		kfree(info->serve_pats[i]);
-	kfree(info->serve_pats);
-	info->serve_pats = NULL;
-	info->n_serve_pats = 0;
-	for (i = 0; i < info->n_face_rels; i++)
-		kfree(info->face_rels[i]);
-	kfree(info->face_rels);
-	info->face_rels = NULL;
-	info->n_face_rels = 0;
+	for (i = 0; i < snap->n_serve_pats; i++)
+		kfree(snap->serve_pats[i]);
+	kfree(snap->serve_pats);
+	snap->serve_pats = NULL;
+	snap->n_serve_pats = 0;
+	for (i = 0; i < snap->n_face_rels; i++)
+		kfree(snap->face_rels[i]);
+	kfree(snap->face_rels);
+	snap->face_rels = NULL;
+	snap->n_face_rels = 0;
 }
 
 /* 查询期状态收尾（put_super 调用） */
@@ -1534,19 +2307,20 @@ void isolview_faces_free(struct isolview_info *info)
 	info->n_faces = 0;
 }
 
-/*
- * 按 (face_idx, tgid, start_time) 创建独立对象，避免 PID 复用时混用身份。
- * 各任务共享模板 nid，inode 的 SID 和标签在创建时确定。
- * 节点不加入目录树，仅通过 nodes 和 objects 链表跟踪。
- * iget5 通过 face_iget_test 匹配已有实例，驱逐 inode 时释放对应节点。
- */
-static struct iso_node *iso_face_node_clone(struct isolview_info *info,
-					    struct iso_node *tpl,
+/* ---------- D4：face per-task 变体（procfs task_to_inode 同构） ----------
+ * face 伺服节点按 (face_idx, tgid, start_time) 实例化独立身份体：内容
+ * 共享模板 nid（同一采集文本），inode 身份 per-task（SID/label 建即定，
+ * 运行期零写、跨读者竞态消失——A① 的 lookup-hit 刷随之退役）。
+ * 变体是浮动节点（parent=NULL 不进 rb 树），仅挂 nodes/objects 平铺链；
+ * 生命周期=inode（evict 即释放，pid 翻转不积累）。iget5 缓存即注册表
+ * （face_iget_test 比对身份字段，见 inode.c）：find/evict 由 inode 缓存
+ * 锁天然串行，无独立锁面。start_time 挡 pid 复用串号。 */
+static struct iso_node *iso_face_node_clone(struct iso_node *tpl,
 					    int face_idx, pid_t tgid, u64 ts)
 {
 	struct iso_node *node;
 
-	node = iso_node_insert(info, NULL, tpl->name);
+	node = iso_node_insert(iso_backend(tpl), NULL, tpl->name);
 	if (!node)
 		return NULL;
 	node->obj->ino = tpl->obj->ino;
@@ -1568,6 +2342,9 @@ static struct iso_node *iso_face_node_clone(struct isolview_info *info,
 	node->obj->rdev_minor = tpl->obj->rdev_minor;
 	node->obj->dev = tpl->obj->dev;
 	node->obj->state = tpl->obj->state;
+	node->obj->baseline = tpl->obj->baseline;
+	node->obj->override_data = tpl->obj->override_data;
+	node->obj->override_len = tpl->obj->override_len;
 	node->obj->face_inst = true;
 	node->obj->face_idx = (u8)face_idx;
 	node->obj->face_tgid = tgid;
@@ -1575,10 +2352,11 @@ static struct iso_node *iso_face_node_clone(struct isolview_info *info,
 	return node;
 }
 
-/* 驱逐 inode 或命中缓存时，移除不再需要的节点并在锁外释放对象。 */
+/* D4 变体单收（evict 命中 / iget 命中时的 spare）：浮动节点无树挂接，
+ * 平铺链摘除后 node/obj 两清（iso_obj_free 睡眠型，锁外）。 */
 void iso_face_node_free(struct iso_node *node)
 {
-	struct isolview_info *info = node->obj->info;
+	struct isolview_info *info = iso_backend(node)->info;
 	struct iso_object *obj = node->obj;
 
 	spin_lock(&info->tree_lock);
@@ -1596,31 +2374,94 @@ struct inode *isolview_face_inode_get(struct isolview_info *info,
 	struct iso_node *node;
 	struct inode *inode;
 	struct task_struct *t;
+	const struct cred *cred;
+	u32 uid = tpl ? tpl->obj->uid : 0;
+	u32 gid = tpl ? tpl->obj->gid : 0;
 	u64 ts = 0;
 	pid_t tgid;
 
-	/* 父目录没有 fwd_pid 时，调用方使用模板节点及其采集标签。 */
-	if (!tpl || !tpl->obj->nid || !parent->obj->fwd_pid)
+	/* 全局件（parent 无 fwd_pid）不实例化——返 NULL，调用方回落
+	 * 模板伺服（行标签，拒读=真机同貌 #9） */
+	if (!tpl || !t0_content_ro(tpl) || !parent->obj->fwd_pid)
 		return NULL;
 	tgid = parent->obj->fwd_pid;
 	rcu_read_lock();
 	t = find_task_by_vpid(tgid);
-	if (t)
+	if (t) {
 		ts = t->start_time;
+		cred = __task_cred(t);
+		uid = from_kuid(&init_user_ns, cred->euid);
+		gid = from_kgid(&init_user_ns, cred->egid);
+	}
 	rcu_read_unlock();
 	if (!ts)
 		return NULL;
-	node = iso_face_node_clone(info, tpl, face_idx, tgid, ts);
+	node = iso_face_node_clone(tpl, face_idx, tgid, ts);
 	if (!node)
 		return NULL;
+	node->obj->uid = uid;
+	node->obj->gid = gid;
 	inode = isolview_face_iget(sb, node);
 	return IS_ERR(inode) ? NULL : inode;
 }
 
-int isolview_serve_load(struct isolview_info *info, const char *path)
+static int iso_override_load_file(const char *src, char **data_out,
+				  size_t *len_out)
 {
 	struct file *f;
 	loff_t size, ppos = 0;
+	char *buf;
+	int ret = 0;
+
+	f = filp_open(src, O_RDONLY, 0);
+	if (IS_ERR(f)) {
+		pr_err("isolview: override open failed: %s (%ld)\n",
+		       src, PTR_ERR(f));
+		return PTR_ERR(f);
+	}
+	if (!S_ISREG(file_inode(f)->i_mode)) {
+		fput(f);
+		return -EINVAL;
+	}
+	size = i_size_read(file_inode(f));
+	if (size < 0 || size > (16L << 20)) {
+		fput(f);
+		return -EFBIG;
+	}
+	buf = kvmalloc(size ? size : 1, GFP_KERNEL);
+	if (!buf) {
+		fput(f);
+		return -ENOMEM;
+	}
+	if (!size)
+		buf[0] = '\0';
+	while (ppos < size) {
+		ssize_t n = kernel_read(f, buf + ppos, size - ppos, &ppos);
+
+		if (n < 0) {
+			ret = n;
+			goto fail;
+		}
+		if (!n) {
+			ret = -EIO;
+			goto fail;
+		}
+	}
+	fput(f);
+	*data_out = buf;
+	*len_out = size;
+	return 0;
+fail:
+	kvfree(buf);
+	fput(f);
+	return ret;
+}
+
+static int isolview_serve_load(struct isolview_snapshot *snap, const char *path)
+{
+	struct file *f;
+	loff_t size, ppos = 0;
+	size_t ov_total = 0;
 	char *buf, *p, *nl;
 	int cap = 0, icap = 0, ret = 0;
 
@@ -1644,8 +2485,10 @@ int isolview_serve_load(struct isolview_info *info, const char *path)
 			ret = n;
 			goto out;
 		}
-		if (n == 0)
-			break;
+		if (!n) {
+			ret = -EIO;
+			goto out;
+		}
 	}
 	buf[size] = '\0';
 	fput(f);
@@ -1659,44 +2502,91 @@ int isolview_serve_load(struct isolview_info *info, const char *path)
 		if (p[0] == 'L' && p[1] == ' ' && p[2] == '/') {
 			const char **tmp;
 
-			if (info->n_serve_pats == cap) {
+			if (snap->n_serve_pats == cap) {
 				cap = cap ? cap * 2 : 32;
-				tmp = krealloc(info->serve_pats,
+				tmp = krealloc(snap->serve_pats,
 					       cap * sizeof(char *), GFP_KERNEL);
 				if (!tmp) {
 					ret = -ENOMEM;
 					goto out;
 				}
-				info->serve_pats = tmp;
+				snap->serve_pats = tmp;
 			}
-			info->serve_pats[info->n_serve_pats] =
+			snap->serve_pats[snap->n_serve_pats] =
 				kstrdup(p + 2, GFP_KERNEL);
-			if (!info->serve_pats[info->n_serve_pats]) {
+			if (!snap->serve_pats[snap->n_serve_pats]) {
 				ret = -ENOMEM;
 				goto out;
 			}
-			info->n_serve_pats++;
+			snap->n_serve_pats++;
 		}
 		if (p[0] == 'I' && p[1] == ' ' && p[2] == '/') {
 			const char **tmp;
 
-			if (info->n_face_rels == icap) {
+			if (snap->n_face_rels == icap) {
 				icap = icap ? icap * 2 : 8;
-				tmp = krealloc(info->face_rels,
+				tmp = krealloc(snap->face_rels,
 					       icap * sizeof(char *), GFP_KERNEL);
 				if (!tmp) {
 					ret = -ENOMEM;
 					goto out;
 				}
-				info->face_rels = tmp;
+				snap->face_rels = tmp;
 			}
-			info->face_rels[info->n_face_rels] =
+			snap->face_rels[snap->n_face_rels] =
 				kstrdup(p + 2, GFP_KERNEL);
-			if (!info->face_rels[info->n_face_rels]) {
+			if (!snap->face_rels[snap->n_face_rels]) {
 				ret = -ENOMEM;
 				goto out;
 			}
-			info->n_face_rels++;
+			snap->n_face_rels++;
+		}
+		if (p[0] == 'O' && p[1] == ' ') {
+			char *sc = p + 2, *t1, *t2, *odata = NULL;
+			size_t olen = 0, slen;
+			struct isolview_override *no;
+
+			slen = strlen(sc);
+			if (slen && sc[slen - 1] == '\r')
+				sc[slen - 1] = '\0';
+			t1 = strchr(sc, '\t');
+			t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+			if (!t1 || !t2 || sc[0] != '/' || t1[1] != '/' ||
+			    t2[1] != '/') {
+				ret = -EINVAL;
+				goto out;
+			}
+			*t1 = '\0';
+			*t2 = '\0';
+			ret = iso_override_load_file(t2 + 1, &odata, &olen);
+			if (ret)
+				goto out;
+			if (ov_total + olen > (64L << 20) ||
+			    snap->n_overrides >= 1024) {
+				kvfree(odata);
+				ret = -EFBIG;
+				goto out;
+			}
+			no = krealloc_array(snap->overrides,
+					    snap->n_overrides + 1,
+					    sizeof(*no), GFP_KERNEL);
+			if (!no) {
+				kvfree(odata);
+				ret = -ENOMEM;
+				goto out;
+			}
+			snap->overrides = no;
+			no = &snap->overrides[snap->n_overrides];
+			no->scope = kstrdup(sc, GFP_KERNEL);
+			no->target = kstrdup(t1 + 1, GFP_KERNEL);
+			no->data = odata;
+			no->len = olen;
+			snap->n_overrides++;
+			if (!no->scope || !no->target) {
+				ret = -ENOMEM;
+				goto out;
+			}
+			ov_total += olen;
 		}
 		p = nl ? nl + 1 : p + strlen(p);
 	}
@@ -1704,7 +2594,131 @@ out:
 	if (f)
 		fput(f);
 	kvfree(buf);
-	if (ret)
-		isolview_serve_free(info);
 	return ret;
+}
+
+void isolview_serve_free(struct isolview_info *info)
+{
+	/* Anonymous mounts never reuse the lists after tree construction. */
+	if (!info->res && info->snapshot)
+		snapshot_free_lists(info->snapshot);
+}
+
+static void snapshot_free(struct isolview_snapshot *snap)
+{
+	int i;
+
+	snapshot_free_lists(snap);
+	for (i = 0; i < snap->ndevmap; i++)
+		kfree(snap->devmap[i].path);
+	kfree(snap->devmap);
+	for (i = 0; i < snap->n_overrides; i++) {
+		kfree(snap->overrides[i].scope);
+		kfree(snap->overrides[i].target);
+		kvfree(snap->overrides[i].data);
+	}
+	kfree(snap->overrides);
+	kvfree(snap->mountstats_text);
+	kvfree(snap->mounts_text);
+	kvfree(snap->mntinfo_text);
+	kfree(snap->mntinfo);
+	kfree(snap->servelist);
+	kfree(snap);
+}
+
+static struct isolview_snapshot *snapshot_create(const char *mntinfo,
+						 const char *servelist)
+{
+	struct isolview_snapshot *snap;
+	int err = -ENOMEM;
+
+	snap = kzalloc(sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return ERR_PTR(-ENOMEM);
+	refcount_set(&snap->users, 1);
+	snap->mntinfo = kstrdup(mntinfo, GFP_KERNEL);
+	snap->servelist = kstrdup(servelist, GFP_KERNEL);
+	if ((mntinfo && !snap->mntinfo) || (servelist && !snap->servelist))
+		goto fail;
+	if (mntinfo) {
+		err = isolview_devmap_load(snap, snap->mntinfo);
+		if (err)
+			goto fail;
+	}
+	if (servelist) {
+		err = isolview_serve_load(snap, snap->servelist);
+		if (err)
+			goto fail;
+	}
+	return snap;
+fail:
+	snapshot_free(snap);
+	return ERR_PTR(err);
+}
+
+static bool snapshot_path_matches(const char *path, const char *loaded)
+{
+	return !path || (loaded && !strcmp(path, loaded));
+}
+
+int isolview_snapshot_load(struct isolview_info *info, const char *mntinfo,
+			   const char *servelist)
+{
+	struct isolview_res *res = info->res;
+	struct isolview_snapshot *snap;
+	int i;
+
+	if (!res) {
+		snap = snapshot_create(mntinfo, servelist);
+		if (IS_ERR(snap))
+			return PTR_ERR(snap);
+		/* Only legacy mounts participate in the global device table. */
+		for (i = 0; i < snap->ndevmap; i++)
+			isolation_golden_register_dev(snap->devmap[i].dev,
+						      snap->devmap[i].mnt_id);
+	} else {
+		mutex_lock(&res->snapshot_lock);
+		snap = res->snapshot;
+		if (!snap) {
+			snap = snapshot_create(mntinfo, servelist);
+			if (!IS_ERR(snap))
+				res->snapshot = snap;
+		} else if (!snapshot_path_matches(mntinfo, snap->mntinfo) ||
+			   !snapshot_path_matches(servelist, snap->servelist)) {
+			snap = ERR_PTR(-EINVAL);
+		} else {
+			refcount_inc(&snap->users);
+		}
+		mutex_unlock(&res->snapshot_lock);
+		if (IS_ERR(snap))
+			return PTR_ERR(snap);
+	}
+	info->snapshot = snap;
+	info->servelist_str = snap->servelist;
+	info->mntinfo_text = snap->mntinfo_text;
+	info->mntinfo_len = snap->mntinfo_len;
+	info->mounts_text = snap->mounts_text;
+	info->mounts_len = snap->mounts_len;
+	info->mountstats_text = snap->mountstats_text;
+	info->mountstats_len = snap->mountstats_len;
+	return 0;
+}
+
+void isolview_snapshot_release(struct isolview_info *info)
+{
+	struct isolview_snapshot *snap = info->snapshot;
+	struct isolview_res *res = info->res;
+
+	if (!snap)
+		return;
+	if (res) {
+		mutex_lock(&res->snapshot_lock);
+		if (refcount_dec_and_test(&snap->users))
+			res->snapshot = NULL;
+		else
+			snap = NULL;
+		mutex_unlock(&res->snapshot_lock);
+	}
+	if (snap)
+		snapshot_free(snap);
 }
