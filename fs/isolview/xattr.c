@@ -3,10 +3,10 @@
  * IsolView: Android kernel-level filesystem view isolation
  * Copyright (C) 2026 BaoMaoCat
  *
- * isolview xattr: SELinux 标签通道。
- * security.selinux 读 node->obj->label（采集值）；配合 S16 注入的
- * fs_use_xattr behaviour，LSM 以此为 inode 上下文。值含尾 NUL
- * （与 ext4/f2fs 盘上约定一致，inode_doinit_use_xattr 直接解析）。
+ * SELinux labels for isolview.
+ * security.selinux reads the captured node->obj->label. Under
+ * fs_use_xattr the LSM uses it as the inode context. Include the
+ * trailing NUL as on ext4/f2fs for inode_doinit_use_xattr.
  */
 #include <linux/fs.h>
 #include <linux/security.h>
@@ -20,12 +20,12 @@
 #include "isolview.h"
 
 /*
- * 通用 xattr 命名空间（user/trusted + security 非 selinux）：代理到 delta 件
- * （真 fs xattr）。security.selinux 是唯一特例——读走 node->obj->label，
- * 写落 delta xattr 并同步 label（视图即时 + 持久化）。
- * VFS 调 handler 时已剥 prefix；内核 xattr_full_name() 回溯返回全名。
+ * Forward user.*, trusted.* and other security.* xattrs to delta.
+ * For security.selinux, read node->obj->label. Writes update both
+ * the persistent delta xattr and the label visible in the view.
+ * VFS strips the prefix before dispatch. xattr_full_name restores it.
  */
-/* NUL 分隔名列表是否含 name */
+/* Check a NUL-separated list for an exact name. */
 static bool xattr_list_has(const char *list, size_t len, const char *name)
 {
 	size_t nlen = strlen(name) + 1;
@@ -62,8 +62,8 @@ static int isolview_xattr_get_delta(const struct xattr_handler *handler,
 		path_put(&fp);
 		return ret;
 	}
-	/* 绑定伺服（#20）：GONE 僵尸经保留绑定取真件 xattr。
-	 * delta_dget 持引用采样（A）：vfs_getxattr 期间绑定稳。 */
+	/* A GONE node retains its backing file for open descriptors.
+	 * delta_dget keeps the dentry alive across vfs_getxattr. */
 	if (!delta_bound(node))
 		return -ENODATA;
 	{
@@ -77,8 +77,8 @@ static int isolview_xattr_get_delta(const struct xattr_handler *handler,
 	}
 }
 
-/* set(NULL,0,XATTR_REPLACE) 承接 remove（fs/xattr.c __vfs_removexattr）。
- * base 件 copy_up 后写——setxattr 是写非删，与 file.c 写路径同径。 */
+/* __vfs_removexattr calls set(NULL, 0, XATTR_REPLACE) for removal.
+ * Treat setxattr as a write and copy up base files as in file.c. */
 static int isolview_xattr_set_delta(const struct xattr_handler *handler,
 				    struct user_namespace *mnt_userns,
 				    struct dentry *dentry, struct inode *inode,
@@ -97,7 +97,7 @@ static int isolview_xattr_set_delta(const struct xattr_handler *handler,
 		return -EROFS;
 	full = xattr_full_name(handler, name);
 
-	/* 持引用采样（A）：fwd_get/delta_dget 覆盖 vfs_*xattr 全程 */
+	/* Hold the fwd_get or delta_dget reference across vfs_*xattr. */
 	if (node->obj->fwd_state == FWD_LIVE) {
 		struct path fp;
 
@@ -113,8 +113,8 @@ static int isolview_xattr_set_delta(const struct xattr_handler *handler,
 	}
 	if (!iso_backend(node)->delta_abs)
 		return -ENODEV;
-	/* 绑定优先伺服（#20）：GONE 僵尸经保留绑定直改真件；
-	 * 未绑定才物化（物化点拒 GONE——禁复活双保险） */
+	/* Use the retained binding even for a GONE node. Materialize
+	 * only unbound files. Materialization also rejects GONE nodes. */
 	if (!delta_bound(node)) {
 		ret = delta_materialize(info, node);
 		if (ret)
@@ -155,10 +155,10 @@ static int isolview_initxattrs(struct inode *inode, const struct xattr *xattrs,
 	return 0;
 }
 
-/* 伺服标签唯一写口。owned 为 kmalloc 串（可 NULL）；写入成功=接管所有权。
- * 权威裁决：SET 恒可写；在位 T0/SET 时仅 SET 可覆盖；其余同级/低级可重算。
- * 拒绝或 owned==NULL 时释放 owned 并返回 false。
- * backing 件 xattr（delta 域标签）不是伺服源，调用方不得从它取值。 */
+/* Consume a kmalloc string for the view label. Only SET may replace
+ * an existing T0 or SET label. Other labels may be recomputed.
+ * On rejection free owned and return false. NULL also returns false.
+ * Never derive this label from the backing file's delta-domain xattr. */
 bool iso_label_take(struct iso_node *node, char *owned,
 		    enum iso_label_src src)
 {
@@ -183,11 +183,11 @@ void iso_label_clear(struct iso_node *node)
 	node->obj->label_src = ISO_LABEL_NONE;
 }
 
-/* 出生涂装（唯一规则）：父有伺服标签 → 全串继承（fscreate/genfscon 同貌：
- * fuse 目录生 fuse、app 目录生 app_data_file×同 cats）；父无标签 →
- * 回退 app_data_file×写者 cats（000D-paint 旧口径，仅此残余）。
- * init_security 仍跑（node_paint_label 内）：只为 may_create/associate
- * 官方缝隙；伺服标签以本函数为准。 */
+/* Inherit the entire parent label, including categories. Children of
+ * fuse directories keep the fuse type and those of app directories
+ * inherit app_data_file with the same categories. Without a parent
+ * label, use app_data_file with the writer's categories. node_paint_label
+ * still calls init_security for the may_create and associate checks. */
 void iso_label_birth(struct iso_node *node, struct iso_node *parent,
 		     struct inode *inode)
 {
@@ -238,8 +238,8 @@ void node_paint_label(struct inode *inode, struct inode *dir,
 	if (node->obj->label_src != ISO_LABEL_NONE)
 		return;
 	if (delta_backed(node)) {
-		/* 伺服标签唯一真相=iso_label_birth（父类型继承）；
-		 * init_security 仅 may_create/associate 官方缝隙 */
+		/* iso_label_birth supplies the view label. init_security
+		 * only handles the may_create and associate checks. */
 		security_inode_init_security(inode, dir, name,
 					     isolview_initxattrs, node);
 		iso_label_birth(node, iso_inode_node(dir), inode);
@@ -249,11 +249,11 @@ void node_paint_label(struct inode *inode, struct inode *dir,
 				     isolview_initxattrs, node);
 }
 
-/* 活体件标签：真 fs 可能走 genfscon（proc/sysfs 不落盘 xattr），
- * fs 层 vfs_getxattr 取不到；统一取 LSM 在核 SID 上下文（genfscon 与
- * xattr 两路通吃），落进 node->obj->label 走既有 xattr 通道。
- * security_inode_getsecurity 的 name 是后缀 "selinux"（非全名），
- * 返回长度含尾 NUL，alloc=true 时 *buffer 为 kmalloc 串——直接接管。 */
+/* Live files on procfs or sysfs may use genfscon without an on-disk
+ * xattr. Get the context from the LSM for both genfscon and xattr
+ * labels and store it in node->obj->label. security_inode_getsecurity
+ * takes the suffix "selinux" and includes the trailing NUL in its
+ * result length. With alloc=true we take ownership of the buffer. */
 void node_paint_label_live(struct iso_node *node, struct inode *src)
 {
 	void *ctx = NULL;
@@ -269,11 +269,11 @@ void node_paint_label_live(struct iso_node *node, struct inode *src)
 		kfree(ctx);
 }
 
-/* D4 face 变体出生口（procfs task_to_inode 同构）：任务 cred SID 同时
- * 进 label（xattr 显示面）与 inode SID（AVC 面）——每任务独立 inode，
- * 建即定、运行期零写（A① 的 lookup-hit 刷退役到此）。全局件不经此路
- * （行标签保持=真机同貌 #9）。已知限与 procfs 同款：任务域变后 inode
- * SID 保持出生值（procfs 亦在 inode 创建期定格）。 */
+/* Like procfs task_to_inode, set both the xattr label and the inode
+ * SID used by AVC from the task credentials at inode creation.
+ * Each task has its own inode. Lookup hits leave it untouched.
+ * Global objects keep their table labels. As on procfs, the inode
+ * SID retains its initial value even if the task changes domains. */
 void isolview_face_born(struct iso_node *node)
 {
 	struct task_struct *t;
@@ -318,13 +318,13 @@ static int isolview_xattr_get(const struct xattr_handler *handler,
 	size_t len;
 
 	/*
-	 * FWD_LIVE：标签随进程域变（zygote -> untrusted_app）。inode 的
-	 * isec->sid 在首次访问时定格，此后陈旧——AVC 读的正是它。真机上
-	 * /proc/<pid> 目录标签全程等于任务当前上下文（实测 60 采样无一
-	 * 例外），故从 task 取实时 SID，不经 inode 缓存。
+	 * FWD_LIVE labels follow task domain changes (zygote to untrusted_app).
+	 * The cached inode isec->sid used by AVC can be stale after first access.
+	 * All 60 device samples of /proc/<pid> matched the current task context,
+	 * so read the SID directly from the task.
 	 *
-	 * 所属任务由 fwd_lookup 创建时定（fwd_pid），查询侧不解析 rel；
-	 * 不碰 procfs 私有结构（PROC_I）。
+	 * fwd_lookup records the owning task in fwd_pid at creation. No need
+	 * to parse rel or access private procfs data via PROC_I.
 	 */
 	if (node && node->obj->fwd_state == FWD_LIVE && node->obj->fwd_pid) {
 		struct task_struct *t;
@@ -371,7 +371,7 @@ static int isolview_xattr_get(const struct xattr_handler *handler,
 
 	if (!node)
 		return -ENODATA;
-	/* 非 selinux 的 security.*（capability 等）：代理 delta 件 */
+	/* Forward other security.* attributes, including capability. */
 	if (strcmp(name, "selinux"))
 		return isolview_xattr_get_delta(handler, dentry, inode, name,
 						buffer, size);
@@ -386,10 +386,10 @@ static int isolview_xattr_get(const struct xattr_handler *handler,
 	return (int)len;
 }
 
-/* security.* 写：先落 delta 件，security.selinux 再同步 node->obj->label。
- * LSM 的 in-kernel SID 由 VFS 在 handler->set 成功后自动调
- * security_inode_post_setxattr 承接，此处不调 security_inode_setsecurity
- * （那才是递归源）。 */
+/* Write security.* to delta first. For security.selinux also update
+ * node->obj->label. After handler->set succeeds, VFS calls
+ * security_inode_post_setxattr to update the in-kernel SID.
+ * Calling security_inode_setsecurity here would recurse. */
 static int isolview_xattr_set_security(const struct xattr_handler *handler,
 				       struct user_namespace *mnt_userns,
 				       struct dentry *dentry, struct inode *inode,
@@ -438,7 +438,7 @@ const struct xattr_handler *isolview_xattr_handlers[] = {
 	NULL,
 };
 
-/* i_op->listxattr：delta 件 xattr 列表 ∪ security.selinux（label 非空时） */
+/* List delta xattrs plus security.selinux if a label exists. */
 ssize_t isolview_listxattr(struct dentry *dentry, char *buf, size_t size)
 {
 	struct inode *inode = d_inode(dentry);
@@ -452,7 +452,7 @@ ssize_t isolview_listxattr(struct dentry *dentry, char *buf, size_t size)
 	if (!node)
 		return 0;
 
-	/* FWD_LIVE：委托真 fs；不支持时退化为 selinux 单列（与 get 同源） */
+	/* For live files, fall back to SELinux alone if listing is unsupported. */
 	if (node->obj->fwd_state == FWD_LIVE) {
 		struct path fp;
 

@@ -44,7 +44,7 @@
  * fields: no blocks/nid) and v2 (21: +blocks) for older captures.
  * A file mixing versions is invalid.
  *
- * HARD RULES (违反即退化成「瞎编」):
+ * Required invariants for reporting captured values:
  *  - every field is a real-device capture value.  no default, no
  *    derivation, no zero-fill.  missing capture = row absent = entry
  *    does not exist in the view (default deny).
@@ -62,7 +62,7 @@
  *  - SELinux label is NOT in this table: getxattr serves the captured
  *    label through the xattr channel.
  *
- * Instance rule (装配 N 挂载): one file per isolview mount.  The file
+ * Use one file per isolview mount. The file
  * carries exactly one M row (this mount's captured dev/s_id/statfs
  * identity) and the E rows of that mount's scope subtree, rebased so
  * the scope root row is the instance root.  The assembler splits the

@@ -1,69 +1,70 @@
-# serve_policy.tsv — 采集与委托规则表
-# 列：kind<TAB>entry<TAB>reason<TAB>iv_key
-# kind: I=身份面（snapcopy FORGE_PATHS，内容+stat 双采）；R=活体判类正则（serve_list 生成规则）；M=固定活体根（手补 L，生成器直出）
-# iv_key：I 行专用——委托区（pid 树等）按名拦截的规范树键（生成 serve_list 的 I 行）；直系子件无需拦截者留空
-# 白名单以本表为准；使用 t132_wl_gen.sh 生成 serve_list.txt，并用 wl_check.py 检查与 snapcopy.c 的一致性。
-# 不要直接编辑生成文件：重新生成时会覆盖手工修改。
-I	/proc/version	身份面（FORGE_PATHS）
-I	/proc/cmdline	身份面（FORGE_PATHS）
-I	/proc/modules	身份面（FORGE_PATHS）
-I	/proc/config.gz	身份面（FORGE_PATHS）
-I	/proc/filesystems	身份面（FORGE_PATHS）
-I	/proc/cpuinfo	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/osrelease	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/ostype	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/version	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/hostname	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/domainname	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/tainted	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/kptr_restrict	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/dmesg_restrict	身份面（FORGE_PATHS）
-I	/proc/sys/kernel/perf_event_paranoid	身份面（FORGE_PATHS）
-I	/proc/device-tree	身份面（FORGE_PATHS，整树）
-I	/sys/kernel/kheaders.tar.xz	身份面（FORGE_PATHS）
-I	/proc/kallsyms	身份面（FORGE_PATHS）
-I	/sys/kernel/osrelease	身份面（FORGE_PATHS）
-I	/sys/kernel/version	身份面（FORGE_PATHS）
-I	/proc/mounts	身份面（FORGE_PATHS）	/proc/self/mounts
-I	/proc/self/mountinfo	身份面（FORGE_PATHS）	/proc/self/mountinfo
-I	/proc/self/mountstats	身份面（FORGE_PATHS）	/proc/self/mountstats
-R	uuid$	实时读取
-R	entropy	实时读取
-R	cur_freq$	实时读取
-R	scaling_cur_freq$	实时读取
-R	dma_buf_gpu_mem$	实时读取
-R	total_gpu_mem$	实时读取
-R	full_scans$	实时读取
-R	/stats$	实时读取
-R	stats/reset$	统计复位接口
-R	lifetime_write_kbytes$	实时读取
-R	/usage$	实时读取
-R	/time$	实时读取
-R	_read_bytes$	实时读取
-R	_write_bytes$	实时读取
-R	/dirty_	实时读取
-R	/nr_	实时读取
-R	^/proc/sys/kernel/perf_event_max_sample_rate$	实时读取（精确路径）
-R	/cpu[0-9]+/online$	实时读取（CPU 在线状态）
-R	/mem_info$	实时读取
-R	/load$	实时读取
-R	autosuspend_delay_ms$	动态电源参数，语义待复核
-R	hint_power_on$	Mali 动态参数，语义待复核
-M	/sys/fs/selinux/commit_pending_bools	selinuxfs 活接口（setcon/AVC 链路）
-M	/sys/fs/selinux/disable	selinuxfs 活接口
-M	/sys/fs/selinux/load	selinuxfs 活接口
-M	/sys/fs/selinux/validatetrans	selinuxfs 活接口
-M	/sys/class/devlink	devlink 动态链接和设备属性
-M	/sys/devices/virtual/devlink	devlink 动态链接和设备属性
-M	/sys/devices/platform/10980000.hsi2c/i2c-14/14-0075/regulator	regulator 设备编号动态分配
-M	/sys/devices/platform/acpm_mfd_bus@15500000/i2c-7/7-001f/s2mpg14-regulator/regulator	regulator 设备编号动态分配
-M	/sys/devices/platform/reg-dummy/regulator	regulator 设备编号动态分配
-M	/sys/fs/ext4	文件系统实例统计，loop 设备编号可变
-M	/sys/fs/erofs	文件系统实例统计，loop 设备编号可变
-M	/sys/devices/system/exynos-adv-tracer-ehld	ehld 动态面
-M	/sys/devices/platform	平台设备目录，装载时作为委托根目录
-M	/sys/devices/virtual/bdi	bdi 统计面
-M	/sys/class/bdi	bdi 统计面
-M	/sys/dev/char	按主次设备号动态生成的字符设备链接
-M	/sys/dev/block	按主次设备号动态生成的块设备链接
-# 当前不提供「目录项随宿主变化、内容仍取快照」的独立模式。
+# Capture and forwarding policy. Columns: kind<TAB>entry<TAB>reason<TAB>iv_key
+# I captures content and stat metadata for snapcopy FORGE_PATHS.
+# R matches live paths by regex. M adds a fixed live root directly to the L list.
+# For I rows, iv_key names the canonical tree key to intercept in forwarded regions
+# such as the PID tree. Leave it empty for direct children that need no interception.
+# Generate serve_list.txt with t132_wl_gen.sh and check it against snapcopy.c with wl_check.py.
+# Edits to generated files are overwritten on regeneration.
+I	/proc/version	Identity data (FORGE_PATHS)
+I	/proc/cmdline	Identity data (FORGE_PATHS)
+I	/proc/modules	Identity data (FORGE_PATHS)
+I	/proc/config.gz	Identity data (FORGE_PATHS)
+I	/proc/filesystems	Identity data (FORGE_PATHS)
+I	/proc/cpuinfo	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/osrelease	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/ostype	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/version	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/hostname	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/domainname	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/tainted	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/kptr_restrict	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/dmesg_restrict	Identity data (FORGE_PATHS)
+I	/proc/sys/kernel/perf_event_paranoid	Identity data (FORGE_PATHS)
+I	/proc/device-tree	Identity data (FORGE_PATHS, entire subtree)
+I	/sys/kernel/kheaders.tar.xz	Identity data (FORGE_PATHS)
+I	/proc/kallsyms	Identity data (FORGE_PATHS)
+I	/sys/kernel/osrelease	Identity data (FORGE_PATHS)
+I	/sys/kernel/version	Identity data (FORGE_PATHS)
+I	/proc/mounts	Identity data (FORGE_PATHS)	/proc/self/mounts
+I	/proc/self/mountinfo	Identity data (FORGE_PATHS)	/proc/self/mountinfo
+I	/proc/self/mountstats	Identity data (FORGE_PATHS)	/proc/self/mountstats
+R	uuid$	Live reads
+R	entropy	Live reads
+R	cur_freq$	Live reads
+R	scaling_cur_freq$	Live reads
+R	dma_buf_gpu_mem$	Live reads
+R	total_gpu_mem$	Live reads
+R	full_scans$	Live reads
+R	/stats$	Live reads
+R	stats/reset$	Statistics reset interface
+R	lifetime_write_kbytes$	Live reads
+R	/usage$	Live reads
+R	/time$	Live reads
+R	_read_bytes$	Live reads
+R	_write_bytes$	Live reads
+R	/dirty_	Live reads
+R	/nr_	Live reads
+R	^/proc/sys/kernel/perf_event_max_sample_rate$	Live reads (exact path)
+R	/cpu[0-9]+/online$	Live CPU online status
+R	/mem_info$	Live reads
+R	/load$	Live reads
+R	autosuspend_delay_ms$	Live power parameters, semantics pending review
+R	hint_power_on$	Live Mali parameters, semantics pending review
+M	/sys/fs/selinux/commit_pending_bools	Live selinuxfs interface (setcon/AVC)
+M	/sys/fs/selinux/disable	Live selinuxfs interface
+M	/sys/fs/selinux/load	Live selinuxfs interface
+M	/sys/fs/selinux/validatetrans	Live selinuxfs interface
+M	/sys/class/devlink	Live devlink links and device attributes
+M	/sys/devices/virtual/devlink	Live devlink links and device attributes
+M	/sys/devices/platform/10980000.hsi2c/i2c-14/14-0075/regulator	Dynamically assigned regulator device numbers
+M	/sys/devices/platform/acpm_mfd_bus@15500000/i2c-7/7-001f/s2mpg14-regulator/regulator	Dynamically assigned regulator device numbers
+M	/sys/devices/platform/reg-dummy/regulator	Dynamically assigned regulator device numbers
+M	/sys/fs/ext4	Per-filesystem statistics with variable loop device numbers
+M	/sys/fs/erofs	Per-filesystem statistics with variable loop device numbers
+M	/sys/devices/system/exynos-adv-tracer-ehld	Live EHLD data
+M	/sys/devices/platform	Use the platform device directory as a forwarding root at mount time
+M	/sys/devices/virtual/bdi	Backing device statistics
+M	/sys/class/bdi	Backing device statistics
+M	/sys/dev/char	Character device links generated from major and minor numbers
+M	/sys/dev/block	Block device links generated from major and minor numbers
+# There is no separate mode for live directory entries with snapshot content.

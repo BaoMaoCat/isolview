@@ -27,13 +27,13 @@
 
 #define ISOLVIEW_MAGIC		0x69736f6c	/* "isol", internal only */
 #define ISOLVIEW_NAME_MAX	255
-/* delta 新件合成 ino 基址：与采集 ino（32 位域）天然隔离（④' 身份面） */
+/* Synthetic delta inode numbers start above the 32-bit capture range. */
 #define ISO_INO_SYNTH_BASE	(1ULL << 32)
-/* task 派生 pid 节点的 ino 号段（C9）：纯函数 of tgid，readdir 与 stat 必须同号。
- * 取 new_ino 计数器（自 0 递增）够不着的高位段，永不与 ISO_INO_SYNTH_BASE 段碰撞。 */
+/* Derive PID directory inode numbers from the tgid for both stat and readdir.
+ * Reserve high bits beyond the range of the zero-based new_ino counter. */
 #define ISO_INO_PID_BASE	(1ULL << 42)
 #define ISO_INO_PID(tgid)	(ISO_INO_PID_BASE + (u64)(tgid))
-/* 真机 pid_entry_nlink(tgid_base_stuff) = 2 + 7 个 DIR（base.c:4151）= 9 */
+/* pid_entry_nlink(tgid_base_stuff) = 2 + 7 directories on the test device. */
 #define ISO_PID_DIR_NLINK	9
 
 #define ISO_APK_PKG_MAX		64
@@ -131,77 +131,77 @@ struct iso_space {
 	atomic64_t	delta_inodes;		/* live delta entries */
 };
 
-/* node 生命周期单值态（#16 下半场）：合并原 delta_state × in_base 两 flag。
- * fwd_state 是正交委托叠层（可逆绑定），不入本枚举——namei 别名入口
- * 采集件可绑/解绑 FWD_LIVE，强行并入会丢 provenance。 */
+/* Track delta state and base provenance in one lifecycle state.
+ * Keep forwarding separate so an alias lookup can bind and unbind
+ * FWD_LIVE on a captured entry without losing its provenance. */
 enum node_state {
-	NODE_ABSENT = 0,	/* 无身份面（半成品/新建前） */
-	NODE_BASE,		/* 仅 base 快照（收集行，冻结） */
-	NODE_DELTA,		/* 仅 delta 层（新建/复活） */
-	NODE_BASE_DELTA,	/* base 行 + delta 件（ghost 物化/绑定升格） */
-	NODE_GONE,		/* 曾有 delta 件已删（D-10 不回落 base） */
+	NODE_ABSENT = 0,	/* No identity yet. */
+	NODE_BASE,		/* Frozen snapshot entry. */
+	NODE_DELTA,		/* New or revived delta entry. */
+	NODE_BASE_DELTA,	/* Base row with a materialized or promoted binding. */
+	NODE_GONE,		/* Delta deleted. Never fall back to base. */
 };
 
-/* node 级 FORWARD 绑定状态——单轴生命周期四态（D-9 真 fs bind 进树）：
- *   NONE 未绑 / LIVE 绑且内容活 / PERM 绑而内容冻（仅权限委托）/
- *   DEAD 已试无真件（负缓存，不再重走）。
- * 守恒式：fwd.dentry 非空 ⟺ state ∈ {LIVE, PERM} ⟺ 持有引用要放。 */
+/* Forwarding state is independent of node lifetime.
+ * NONE has no binding. LIVE forwards content. PERM forwards only
+ * permission checks. DEAD caches a miss to avoid repeating the lookup.
+ * A non-NULL fwd.dentry always holds a reference to release. */
 #define FWD_NONE	0
 #define FWD_LIVE	1
 #define FWD_PERM	2
 #define FWD_DEAD	3
-#define FWD_ALIAS	4	/* 视图树归一别名（casefold/ZWSP 变体）：
-				 * 权限经自身 raw 名 fwd 委托 live fs（如 FUSE
-				 * 放行 Android/\u{200B}data），内容/目录枚举/子查找
-				 * 恒归视图树规范节点 canon（防逃逸、不进父 ls） */
+#define FWD_ALIAS	4	/* Casefold or ZWSP alias. Check permissions
+				 * using its raw name on the live filesystem
+				 * (e.g. FUSE Android/<ZWSP>data). Use the canonical
+				 * node for data and lookup. Omit aliases from readdir. */
 
-/* 伺服标签权威源（单源口：xattr.c iso_label_take 唯一写点）。
- * backing 件 xattr 是 delta 自己的域标签（mt_delta_file），另一层，
- * 永不作为伺服标签源——换绑/扫描不得从它回填。 */
+/* Only iso_label_take() in xattr.c sets the label exposed to readers.
+ * The backing xattr identifies the delta domain (mt_delta_file).
+ * Never copy it into the view label during a rebind or scan. */
 enum iso_label_src {
-	ISO_LABEL_NONE = 0,	/* 无伺服标签 */
-	ISO_LABEL_T0,		/* 采集行——身份冻结，派生源永不可盖 */
-	ISO_LABEL_BIRTH,	/* 出生涂装（父类型继承，xattr.c） */
-	ISO_LABEL_LIVE,		/* 活体委托（fwd/face，随源刷新） */
-	ISO_LABEL_SET,		/* 显式 setxattr——挂载期内唯一可盖 T0 */
+	ISO_LABEL_NONE = 0,	/* No view label. */
+	ISO_LABEL_T0,		/* Frozen capture. Derived labels cannot replace it. */
+	ISO_LABEL_BIRTH,	/* Type inherited from parent at creation. */
+	ISO_LABEL_LIVE,		/* Refreshed from the live source. */
+	ISO_LABEL_SET,		/* Only explicit setxattr can override T0. */
 };
 
 /*
- * FWD_LIVE/FWD_ALIAS 委托面审计表（fwd_content_live 共享）—— 每加一口必须补行；漏口 = unlabeled / EIO /
- * 空目标 类 bug（xattr 漏口曾致 zygote 拿不到上下文、app 起不来）。
+ * Audit each new FWD_LIVE/FWD_ALIAS operation here. Missing forwarding can
+ * cause EIO, empty targets or missing labels that prevent zygote startup.
  *
  *   getattr        inode.c  vfs_getattr(&node->obj->fwd)
- *   lookup 族      namei.c  fwd_lookup(&parent->obj->fwd)
+ *   lookup         namei.c  fwd_lookup(&parent->obj->fwd)
  *   rename         namei.c  fwd_lookup(op/np)
  *   iterate        namei.c  iterate_dir(real)
  *   dir release    namei.c  fput(private_data)
  *   open           file.c   dentry_open(&node->obj->fwd) -> private_data
  *   file release   file.c   fput(private_data)
- *   read_iter      file.c   private_data（open 持真 file）
- *   write_iter     file.c   private_data（同上）
+ *   read_iter      file.c   private_data (real file held since open)
+ *   write_iter     file.c   private_data (same file)
  *   get_link       inode.c  ri->i_op->get_link(rd, ri, done)
- *   read_folio     file.c   read_mapping_folio(真 mapping)
- *   xattr get      xattr.c  node->obj->label，attach 时经
- *                          security_inode_getsecurity 取自真 inode
- *   listxattr      xattr.c  同上（node->obj->label 非空即列）
+ *   read_folio     file.c   read_mapping_folio(real mapping)
+ *   xattr get      xattr.c  node->obj->label from the real inode via
+ *                          security_inode_getsecurity at attach time
+ *   listxattr      xattr.c  list if node->obj->label is set
  *
- * 不变式：FWD_LIVE 节点的任何对外值（stat/内容/链接/标签）都必须来自
- * node->obj->fwd / 真 inode，不得读 node 自己的捕获字段。标签例外地在
- * attach 时一次性取（genfscon 不落盘 xattr，逐次 vfs_getxattr 拿不到）。
+ * For FWD_LIVE, get stat data, content, links and labels from the real
+ * inode via node->obj->fwd, never from captured fields. Cache the label
+ * at attach time since genfscon has no on-disk xattr for vfs_getxattr.
  */
 
-/* 路径边（link）前向声明：iso_object.home 回指规范链接 */
+/* iso_object.home points back to the canonical link. */
 struct iso_node;
 struct isolview_info;
 struct isolview_backend;
 struct mnt_namespace;
 
-/* 身份体（iso_object）：身份字段 + 可变状态 + 目录内容（D1 children 归身份）。
- * M1 阶段 1:1 随 link 分配；M2 起别名链接共享同一 obj（21 项快照随之消亡）。 */
+/* An object holds identity, mutable state and directory children.
+ * All links to the same object share these fields without copying them. */
 struct iso_object {
 	u64			ino;
 	u64			nid;	/* erofs content id (0 = no content;
-					 * 实测 mkfs nid != 源 ino，显式携带) */
+					 * mkfs may assign a nid different from ino) */
 	u32			mode;	/* stx_mode: type + perms */
 	u32			uid;
 	u32			gid;
@@ -217,33 +217,33 @@ struct iso_object {
 	u64			amask;
 	u32			rdev_major;
 	u32			rdev_minor;
-	dev_t			dev;	/* 所属真实 fs 的 dev（D-12 per-mount），
-					 * 来自 mountinfo 字段3；无 devmap 时回落 M 行 */
-	enum node_state		state;	/* 生命周期单值态（挂载期唯一真相） */
-	/* bind_lock：binding 状态族（delta_d/state/fwd）的唯一并发点（A）。
-	 * 写者（delta_bind/node_kill/fwd 绑定/解绑）锁内做指针+状态原子
-	 * 迁移，可睡的 dput/path_put 恒锁外；读者经 delta_dget/fwd_get
-	 * 持引用采样。锁序恒为 VFS dir 锁 → bind_lock，无反向、不嵌套
-	 * tree_lock。dget 可入自旋锁（原子计数），dput 不可（可睡）。 */
+	dev_t			dev;	/* Real device from mountinfo field 3.
+					 * Fall back to the M row without a devmap. */
+	enum node_state		state;	/* Authoritative state during this mount. */
+	/* bind_lock guards delta_d, state and fwd. Binding, unbinding and
+	 * node_kill update pointers and state together. Readers take references
+	 * via delta_dget or fwd_get. Take the VFS directory lock first and
+	 * never nest with tree_lock. Only dget is safe under the spinlock.
+	 * Run dput and path_put after unlocking as both can sleep. */
 	spinlock_t		bind_lock;
-	struct dentry		*delta_d;	/* 绑定真 dentry（LIVE 时持有） */
+	struct dentry		*delta_d;	/* Referenced backing dentry. */
 	char			*target;/* symlink target or NULL */
-	char			*label;		/* 伺服 SELinux 上下文（§1.6 R2） */
-	u8			label_src;	/* ISO_LABEL_* 权威源 */
+	char			*label;		/* SELinux context exposed to readers. */
+	u8			label_src;	/* Authoritative ISO_LABEL_* source. */
 	struct inode		*inode;	/* current generation, under bind_lock */
 	u32			inode_count; /* all generations, under tree_lock */
 	u32			detached_children; /* pins the parent of open unlinks */
 	bool			private_leaf; /* created here, never shared */
 	bool			alias_exposed; /* borrowed outside the canonical dir lock */
 	bool			detached; /* removed from rb tree, awaiting last inode */
-	struct path		fwd;		/* FORWARD：真 fs 对象（dentry+mnt） */
+	struct path		fwd;		/* Real dentry and mount. */
 	u8			fwd_state;	/* FWD_* */
 	u8			casefold;	/* 0=unknown 1=no 2=yes（live IS_CASEFOLDED） */
-	pid_t			fwd_pid;	/* 所属任务（创建时定，见 fwd_lookup） */
+	pid_t			fwd_pid;	/* Task fixed at creation by fwd_lookup. */
 	struct rb_root		children;
-	/* D4 face per-task 变体身份（procfs task_to_inode 同构）：
-	 * 变体 obj 按 (name, tgid, start_time) 区分，iget5 test 据此
-	 * 分流 per-task inode；start_time 挡 pid 复用串号。 */
+	/* Per-task faces follow the procfs task_to_inode model.
+	 * iget5 distinguishes objects by name, tgid and start_time.
+	 * The start time prevents matches after PID reuse. */
 	u8			baseline; /* ISO_BASE_*: per-view read-only override */
 	const char		*override_data; /* borrowed from info->snapshot */
 	size_t			override_len;
@@ -256,11 +256,11 @@ struct iso_object {
 	u8			face_idx;
 	pid_t			face_tgid;
 	u64			face_start;
-	/* M5 生命周期面（与采集 nlink/stat 面无关）：
-	 * nlinks = 持本 obj 的 iso_node 数（home + 别名），drop 时减；
-	 * home = 规范链接，canon 判定 O(1)：node == node->obj->home；
-	 * link = info->objects 平铺链，teardown 身份层平铺收（含搁浅体）；
-	 * backend = 所属区域，随对象创建确定，别名共享。
+	/* Object lifetime is independent of the captured stat link count.
+	 * nlinks counts nodes (home and aliases) and drops with each link.
+	 * home identifies the canonical link in O(1) via node == node->obj->home.
+	 * link tracks every object, including orphans, for teardown.
+	 * backend identifies the region chosen at creation and shared by aliases.
 	 */
 	u32			nlinks;
 	struct iso_node		*home;
@@ -271,10 +271,10 @@ struct iso_object {
 	struct isolview_backend	*backend;
 };
 
-/* 路径边（link）：一条名字 = 一个 node。name/parent/rb 属路径层；
- * rel 按需构造（iso_node_rel_dup），rename 不再级联重算（F5 债消亡）。
- * M5：别名判定反转到身份体（node != node->obj->home 即别名链接），
- * node 侧不再持指针。 */
+/* Each path component has a node with its own name, parent and rb link.
+ * iso_node_rel_dup builds relative paths on demand so rename need not
+ * update descendants. An alias has node != node->obj->home and needs
+ * no separate pointer to the canonical link. */
 struct iso_node {
 	struct rb_node		rb;	/* sibling linkage in parent */
 	struct iso_node		*parent;
@@ -291,8 +291,8 @@ static inline bool fwd_is_live(const struct iso_object *obj)
 	return obj->fwd_state == FWD_LIVE;
 }
 
-/* 内容活判据（仅 FWD_LIVE）：FWD_ALIAS 的内容/枚举归视图树规范节点，
- * 仅权限经自身 fwd 委托（彻底收口宿主枚举逃逸与 D9 private_data 二型风险）。 */
+/* Only FWD_LIVE forwards content. FWD_ALIAS delegates permission checks
+ * only. Use the canonical node for data and listings to keep reads in view. */
 static inline bool fwd_content_live(const struct iso_object *obj)
 {
 	return obj->fwd_state == FWD_LIVE;
@@ -303,15 +303,15 @@ static inline bool fwd_is_bound(const struct iso_object *obj)
 	return obj->fwd.dentry != NULL;
 }
 
-/* T0 面变异拒判单点（全族归位）。
- * 名面（unlink/rmdir/rename/link）：T0 名不可变 → op 层 -EROFS
- *   （VFS 契约：victim 只在 op 层可见；pre-DAC victim 通道
- *   IS_IMMUTABLE=EPERM≠ro 同源，弃用）。
- * 内容面（write-open/setattr materialize）：捕获内容件只读 →
- *   permission 层 -EROFS（pre-DAC 仿 sb_permission 位次，
- *   真机 ro 挂载同貌：mnt_want_write 先于 DAC）。
- * 两谓词分立是有意的：T0 目录（nid=0）的 create/chmod 走 delta
- * 语义不拒；名仍不可变。 */
+/* Keep T0 name and content protection separate.
+ * Reject unlink, rmdir, rename and link with -EROFS at the operation
+ * layer where the victim is known. IS_IMMUTABLE would instead return
+ * -EPERM before DAC checks.
+ * Reject write opens and setattr materialization on captured content
+ * with -EROFS in the permission hook, before DAC, matching the order
+ * of sb_permission and mnt_want_write on a read-only mount.
+ * T0 directories (nid == 0) still support create and chmod in the
+ * delta layer even though their names remain immutable. */
 static inline bool t0_name_immutable(struct iso_node *node)
 {
 	return node->obj->state == NODE_BASE ||
@@ -324,9 +324,9 @@ static inline bool t0_content_ro(struct iso_node *node)
 	       node->obj->dyn_kind != ISO_DYN_NONE;
 }
 
-/* i_private 持 obj（与 inode 同寿，M3 iget 键=obj）——不再持 node，
- * 根治「home 消亡悬垂 i_private」（硬链接删 home panic 实证）。
- * 要 node 一律走 obj->home（canonical，home 移交后恒为活边）。 */
+/* Store the object (the iget key) in i_private for the inode lifetime.
+ * A hard link can outlive the original home node. Resolve the current
+ * node via obj->home so removing that link leaves no stale pointer. */
 static inline struct iso_object *iso_inode_obj(const struct inode *inode)
 {
 	return inode->i_private;
@@ -340,22 +340,22 @@ static inline struct iso_node *iso_inode_node(const struct inode *inode)
 }
 
 
-/* mountinfo 字段0/3/5：挂载点 → 所属真实 fs 的 dev + 采集 mount id
- * （D-12 per-mount 归属 + D-13 ⑤出口对位的 golden mnt_id） */
+/* Map each mount point to its real device and captured mount ID
+ * for consistent reporting across mountinfo and inode queries. */
 struct isolview_devent {
 	dev_t		dev;
 	char		*path;	/* unescaped mount point */
-	int		mnt_id;	/* 采集口径 mount id（回放/呈现口同源） */
+	int		mnt_id;	/* Captured ID used for replay and reporting. */
 	bool		readonly;	/* mountinfo field 4 contains "ro" */
 };
 
-/* 身份面伺服点（serve_list I 行）：委托区按 basename 拦截，伺服规范捕获
- * 节点（E 行，nid>0）。mountinfo/mountstats/mounts 类命名空间身份文本
- * 不得随 pid 树委托漏出活体挂载面（fstype 自证为假）。与 L 同构：
- * 装载期盖章、查询纯读。 */
+/* For serve_list I rows, intercept basenames under forwarded directories
+ * and serve the captured E node (nid > 0). Do not forward mountinfo,
+ * mountstats or mounts from the live PID tree. Like L entries, these
+ * mappings are populated at load time and read only during lookup. */
 struct isolview_face {
-	char		*name;	/* basename，如 "mountinfo" */
-	struct iso_node	*node;	/* 规范节点 */
+	char		*name;	/* Basename, e.g. "mountinfo". */
+	struct iso_node	*node;	/* Canonical node. */
 };
 
 /* M row: captured mount identity of this instance */
@@ -387,41 +387,41 @@ struct isolview_backend {
 	char			*scope;	  /* unescaped, e.g. "/data" or "/" */
 	char			*nodes_str;	/* mount opt: nodes= (.mnt.fixed) */
 	char			*live_str;	/* mount opt: live= (delegate root) */
-	u8			casefold_default; /* 1=实例面恒归一（FUSE 标记） */
+	u8			casefold_default; /* Fold all names on this FUSE instance. */
 	struct isolview_mnt	mnt;
 	struct path		base_root;	/* pinned EROFS content source */
 	struct path		statfs_root;	/* optional, falls back to M row */
 	char			*delta_abs;	/* view-wide delta directory */
-	char			*delta_root_str; /* 全路径键：delta_abs⊕scope 前缀 */
-	struct path		delta_root;	/* 绑定解析根（fill_super 持有） */
-	struct path		live_root; /* 真 procfs 根（live= 选项，pid 树委托源） */
-	struct file		*live_root_file; /* filp_open 钉住，move 后不受影响 */
+	char			*delta_root_str; /* Absolute delta path plus scope. */
+	struct path		delta_root;	/* Lookup root held by fill_super. */
+	struct path		live_root; /* procfs root for PID forwarding (live=). */
+	struct file		*live_root_file; /* Pinned across moves by filp_open. */
 };
 
 struct isolview_info {
 	struct iso_node		*root;	/* scope node == instance root */
-	/* tree_lock：children rb 与 nodes/objects 双链的唯一并发序列化点
-	 * （M5fix-1）。fwd_lookup 在共享 dir 锁下 lazy attach——变异发生在
-	 * ->lookup 契约（共享进入、原样返回）之下，dir 锁消不掉竞态，fs
-	 * 内部锁是被 VFS 契约强制的。不变式：
-	 *   - 锁内只做指针级 rb/链操作与 kfree，禁睡眠（alloc 与
-	 *     iso_obj_free 的 path_put/dput 恒在锁外）；
-	 *   - 锁序恒为 VFS dir 锁 → tree_lock，无反向；
-	 *   - 装载期（fill_super 单线程）与 teardown 期（put_super 在
-	 *     shrink/evict 后）无并发，豁免持锁。 */
+	/* tree_lock protects the child rb trees and node and object lists.
+	 * fwd_lookup can attach nodes under a shared directory lock. The VFS
+	 * requires ->lookup to return with that lock still shared, so the
+	 * filesystem must serialize its own changes.
+	 *   - Only change tree/list pointers and call kfree under the lock.
+	 *     Allocate and run iso_obj_free (path_put/dput) outside it.
+	 *   - Always take the VFS directory lock before tree_lock.
+	 *   - Single-threaded fill_super and put_super after shrink and
+	 *     eviction need no locking. */
 	spinlock_t		tree_lock;
-	struct list_head	nodes;	/* 全部 iso_node 平铺链（M5 两平铺收） */
-	struct list_head	objects;/* 全部 iso_object 平铺链 */
+	struct list_head	nodes;	/* All nodes for teardown. */
+	struct list_head	objects;/* All objects for teardown. */
 	dev_t			anon_dev; /* get_anon_bdev value, restored at kill */
 	const char		*servelist_str;	/* mount opt: servelist= (NULL if off) */
 	struct mnt_namespace	*view_ns; /* S12/MC: ns this view was mounted
 					 * into; gate accounting hold/drop.
 					 * Pinned by the view entry. */
-	atomic64_t		new_ino;  /* 合成 ino 序列（delta 新件） */
-	const struct cred	*cred;	  /* 挂载者凭证：真文件操作用（ovl 同型） */
-	struct path		real_root; /* 真根引用（挂载期捕获）：base 件
-					    * 真对照解析（quota 归属转发 #12） */
-	struct isolview_face	*faces;		/* serve_pass 盖章：basename→规范节点 */
+	atomic64_t		new_ino;  /* Inode sequence for new delta entries. */
+	const struct cred	*cred;	  /* Mounter credentials for backing I/O. */
+	struct path		real_root; /* Real root pinned at mount for quota
+					    * lookup of captured files. */
+	struct isolview_face	*faces;		/* serve_pass basename to node map. */
 	int			n_faces;
 	struct isolview_res	*res;
 	u64			view_cookie;
@@ -493,7 +493,7 @@ static inline bool iso_node_is_root_named(struct iso_node *node,
 }
 
 bool isolview_pid_visible(struct isolview_info *info, struct task_struct *task);
-/* namei.c：task 派生 pid 目录判定（C9）——getattr 身份面据此不走 live 委托 */
+/* getattr skips live forwarding for task-derived PID directories. */
 bool iso_node_is_pid_dir(struct iso_node *node);
 
 /* tree.c */
@@ -548,7 +548,7 @@ void isolview_tree_free(struct isolview_info *info);
 struct iso_node *iso_node_find(struct iso_node *dir, const char *name);
 struct iso_node *iso_name_collides(struct isolview_info *info,
 			      struct iso_node *dir, const char *name);
-/* FWD_ALIAS 规范节点动态解析：无裸指针，经父树按归一名实时定位，防 canon 删改 UAF */
+/* Resolve FWD_ALIAS by folded name under its parent to avoid stale pointers. */
 static inline struct iso_node *iso_alias_canon(struct isolview_info *info,
 					       struct iso_node *alias)
 {
@@ -558,7 +558,7 @@ static inline struct iso_node *iso_alias_canon(struct isolview_info *info,
 }
 char *iso_node_rel_dup(struct iso_node *node);
 char *iso_rel_into(struct iso_node *node, const char *leaf, char *buf, size_t size);
-/* fs/internal.h 的导出面（namei.c EXPORT_SYMBOL）：相对 dentry-mnt 解析 */
+/* fs/internal.h helper exported by namei.c for dentry/mount-relative lookup. */
 extern int vfs_path_lookup(struct dentry *, struct vfsmount *, const char *,
 			   unsigned int, struct path *);
 char *iso_rel_join(struct iso_node *parent, const char *name);
@@ -680,12 +680,12 @@ extern struct inode *erofs_iget(struct super_block *sb, u64 nid);
 
 /* delta.c (V2) */
 char *delta_path_dup(struct iso_node *node);
-/* binding 读者助手（A）：锁内持引用采样，调用方用毕 dput/path_put。
- * 无状态读者（xattr/getattr/mmap 采样/quota/open 采样）必须经此——
- * 裸取 obj->delta_d / obj->fwd 的写法是 UAF 面。 */
+/* Take binding references under lock and release with dput/path_put.
+ * Use these helpers for xattr, getattr, mmap, quota and open to avoid
+ * dereferencing stale obj->delta_d or obj->fwd pointers. */
 struct dentry *delta_dget(struct iso_object *obj);
-/* P1 面化绑定：view dentry 的捕获面（open 期 stamp）与 fd 读的 private_data
- * 同源——旧名 fd 的 detached 面消灭 read/fstat 分裂。无面回落当前绑定。 */
+/* Use the binding saved on open so read and fstat agree after detach.
+ * Fall back to the current binding when the dentry has no saved face. */
 struct dentry *delta_dget_face(struct iso_node *node,
 				   struct dentry *view_dentry);
 void delta_face_stamp(struct dentry *view_dentry, struct dentry *real);
@@ -705,32 +705,32 @@ int delta_rename(struct isolview_info *info, struct iso_node *bind,
 		 char *src_rel, struct iso_node *dst_parent,
 		 const char *dst_rel, unsigned int flags);
 int delta_materialize(struct isolview_info *info, struct iso_node *node);
-/* 标死留活件（#20 B 形态）：只记 NODE_GONE（名死），**保留 delta_d 绑定**
- * 伺服僵尸 fd（fstat/ftruncate/xattr 经绑定走真件）。灭失点在
- * iso_obj_free 的 dput（tree.c）。 */
+/* Mark the name NODE_GONE but retain delta_d for fstat, ftruncate
+ * and xattr operations on open descriptors. iso_obj_free in tree.c
+ * releases the final backing reference via dput. */
 void node_kill(struct iso_node *node);
 
-/* 存在判据：委托活体 ∨ 生命周期在位（ABSENT/GONE 即不存在） */
+/* Live forwarding or a state other than ABSENT or GONE implies existence. */
 static inline bool node_exists(struct iso_node *s)
 {
 	return s->obj->fwd_state == FWD_LIVE ||
 	       (s->obj->state != NODE_ABSENT && s->obj->state != NODE_GONE);
 }
 
-/* delta 件在位判据（生命周期）：物化门用——GONE 绑定在但拒物化（禁复活） */
+/* GONE may retain a binding but cannot be materialized again. */
 static inline bool delta_backed(struct iso_node *s)
 {
 	return s->obj->state == NODE_DELTA ||
 	       s->obj->state == NODE_BASE_DELTA;
 }
 
-/* 绑定事实（#20）：delta_d 在位即可伺服（含 GONE 僵尸），刷新/委托用 */
+/* Refresh and forwarding can use delta_d even after unlink. */
 static inline bool delta_bound(struct iso_node *s)
 {
 	return s->obj->delta_d != NULL;
 }
 
-/* state 读者助手（D1）：锁内采样——与 delta_dget 同口径，决策读禁裸取 */
+/* Sample state under the same lock as delta_dget before making decisions. */
 static inline enum node_state iso_node_state(struct iso_node *s)
 {
 	enum node_state st;
@@ -740,13 +740,13 @@ static inline enum node_state iso_node_state(struct iso_node *s)
 	spin_unlock(&s->obj->bind_lock);
 	return st;
 }
-/* 物化+预绑定：挂载对账 / 变异点刷新 / inode 同步 */
+/* Materialization, mount reconciliation, mutation refresh and inode sync. */
 int delta_scan_root(struct isolview_backend *be);
 void delta_refresh(struct isolview_info *info, struct iso_node *node);
 void delta_revive_dir(struct isolview_info *info, struct iso_node *node);
 void isolview_inode_sync(struct iso_node *node);
 
-/* xattr.c：SELinux 标签通道（§1.6 R2） */
+/* SELinux label helpers in xattr.c. */
 extern const struct xattr_handler *isolview_xattr_handlers[];
 ssize_t isolview_listxattr(struct dentry *dentry, char *buf, size_t size);
 void node_paint_live(struct iso_node *node, struct kstat *st);
@@ -754,7 +754,7 @@ void node_paint_attach(struct iso_node *node, struct inode *src,
 		       struct kstat *st);
 void node_paint_label(struct inode *inode, struct inode *dir,
 		      struct iso_node *node, const struct qstr *name);
-/* 伺服标签单源口（xattr.c）：take 接管 kmalloc 串所有权，写口内部裁决 */
+/* Take ownership of a kmalloc string and enforce label precedence. */
 bool iso_label_take(struct iso_node *node, char *owned,
 		    enum iso_label_src src);
 void iso_label_clear(struct iso_node *node);

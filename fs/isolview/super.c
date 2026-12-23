@@ -121,7 +121,7 @@ struct isolview_opts {
 	char *live;
 	char *mntinfo;
 	char *servelist;
-	u32 casefold;	/* 1 = 实例面恒归一（FUSE 面手动标记） */
+	u32 casefold;	/* 1 enables normalization for the whole instance. */
 	char *apk_pkgs[ISO_APK_PKG_MAX];
 	unsigned int nr_apk_pkgs;
 	char *pt_paths[ISO_PT_RULE_MAX];
@@ -239,7 +239,7 @@ static int isolview_parse_param(struct fs_context *fc, struct fs_parameter *para
 	if (opt < 0)
 		return opt;
 
-	/* casefold=1：实例面恒归一（FUSE 面手动标记，D8-B） */
+	/* Normalize names throughout a FUSE region marked casefold=1. */
 	if (opt == Opt_casefold) {
 		o->casefold = result.uint_32;
 		return 0;
@@ -472,7 +472,7 @@ static int isolview_statfs(struct dentry *dentry, struct kstatfs *buf)
 		return -ESTALE;
 	be = iso_inode_obj(inode)->backend;
 
-	/* D-12/14 身份面：挂载身份恒 M 行采集值（type/fsid/flags 涂装） */
+	/* Report the captured M-row mount type, fsid and flags. */
 	buf->f_type = be->mnt.f_type;
 	buf->f_fsid.val[0] = be->mnt.fsid[0];
 	buf->f_fsid.val[1] = be->mnt.fsid[1];
@@ -502,11 +502,11 @@ static int isolview_statfs(struct dentry *dentry, struct kstatfs *buf)
 	}
 
 	/*
-	 * 容量/状态面（b+L2，S7 语义回归）：真源直供 Bnow + 外容器加回——
-	 *   bfree_v = Bnow + Σ_加回清单(curspace/4096)
-	 * 单容器隔离：自身写入经 Bnow 显示、外容器写入加回后不可见、
-	 * 系统/框架噪声透出（真机同貌）。bavail 同步加回保持内洽；
-	 * f_files/f_ffree 真值（S8f 原案）。真源不可达降级 M 行采集值。
+	 * Start with the backing filesystem's current free space and add back
+	 * the blocks charged to other containers (sum of curspace / 4096).
+	 * This keeps the view's own writes and system activity visible.
+	 * Adjust bavail by the same amount. Use live f_files and f_ffree.
+	 * Fall back to the captured M row if the backing source is unavailable.
 	 */
 	if (be->statfs_root.dentry &&
 	    !vfs_statfs(&be->statfs_root, &live)) {
@@ -568,8 +568,8 @@ static int isolview_show_options(struct seq_file *m, struct dentry *root)
 
 static void isolview_put_super(struct super_block *sb);
 
-/* 配额归属转发（#12）：只挂 resolve 面；get_dqblk=NULL → 无转发回落
- * ENOSYS（与无 qcop 同款）。判定树归内核，本层只答「真件在哪」 */
+/* Resolve only the backing path. The kernel handles quota decisions.
+ * Without forwarding or get_dqblk, queries fall back to ENOSYS. */
 static const struct quotactl_ops isolview_qops = {
 	.resolve_quota_target	= isolview_quota_target,
 };
@@ -907,7 +907,7 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (ret)
 		goto out_err;
 
-	ret = isolview_serve_pass(info);	/* 清单物化，唯一盖章点 */
+	ret = isolview_serve_pass(info);	/* Apply the manifest once. */
 	isolview_serve_free(info);
 	if (ret)
 		goto out_err;
@@ -950,7 +950,7 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	if (i == info->nr_backends)
 		sb->s_flags |= SB_RDONLY;
-	/* 物化对账：扫 delta 目录绑定既有内容（挂载期禁旁路契约的起点） */
+	/* Bind existing delta entries before enforcing exclusive access at mount time. */
 	for (i = 0; i < info->nr_backends; i++) {
 		struct isolview_backend *region = &info->backends[i];
 
@@ -988,12 +988,12 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* D-12: instance identity is the captured mount identity.  The
 	 * anon dev handed out by get_anon_bdev must be given back under
 	 * its own number at kill_sb (kill_anon_super frees s_dev).
-	 * 涂装起为最后失败点之后——out_err 不涉 s_dev（kill_sb 入口还原）。 */
+	 * Override s_dev only after the last fallible step. Restore it in kill_sb. */
 	info->anon_dev = sb->s_dev;
 	sb->s_dev = MKDEV(be->mnt.dev_major, be->mnt.dev_minor);
 	strscpy(sb->s_id, be->mnt.s_id, sizeof(sb->s_id));
-	/* 真根捕获（#12）：T6 装配 mount 早于 mount --move，此刻 / 即真根。
-	 * 捕获失败则 base 件 quota 转发回落 ENOSYS */
+	/* Before mount --move, / still names the host root. Save it for base
+	 * quota queries, which fall back to ENOSYS if capture fails. */
 	if (kern_path("/", 0, &info->real_root))
 		info->real_root.dentry = NULL;
 	sb->s_qcop = &isolview_qops;
@@ -1008,7 +1008,7 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 	return ret;
 
 out_err:
-	/* 失败路径与 put_super 共用同一 teardown——清理体无从漂移 */
+	/* Share teardown with put_super so both paths release the same resources. */
 	sb->s_fs_info = NULL;
 	isolview_opts_free(o);
 	isolview_info_release(info);
@@ -1022,7 +1022,7 @@ static int isolview_get_tree(struct fs_context *fc)
 
 static void isolview_free_fc(struct fs_context *fc)
 {
-	/* 与 fill_super 同一 opts teardown（单一真相源，补漏 live/mntinfo/servelist） */
+	/* Use the fill_super cleanup for all options, including live, mntinfo and servelist. */
 	isolview_opts_free(fc->s_fs_info);
 }
 
@@ -1043,20 +1043,20 @@ static int isolview_init_fs_context(struct fs_context *fc)
 	return 0;
 }
 
-/* teardown 模型对齐 ovl（fs/overlayfs/super.c）：
- * - kill_anon_super（super.c:2214 形态）绕开 d_genocide 簿记环；
- * - fs 私有数据由 put_super 在 shrink/evict 之后收（ovl_put_super 形态，
- *   super.c:431），teardown 期 i_private 不悬垂（所有权表 §4#1）。 */
+/* Follow the overlayfs teardown order (fs/overlayfs/super.c).
+ * kill_anon_super avoids the d_genocide bookkeeping cycle.
+ * Like ovl_put_super, release private data only after shrinking and
+ * evicting inodes so i_private stays valid throughout eviction. */
 static void isolview_put_super(struct super_block *sb)
 {
 	struct isolview_info *info = sb->s_fs_info;
 
 	if (info) {
 		sb->s_fs_info = NULL;
-		/* s_dev 还原已在 kill_sb 入口（kill_anon_super 先抓号）。
-		 * teardown 与 fill_super 失败路径共用 isolview_info_release（B）：
-		 * view_ns drop / devmap / faces / tree / cred / 五 path_put（含
-		 * 此前成功路径也漏的 live_root）/ 三 kfree。 */
+		/* kill_sb has already restored s_dev for kill_anon_super.
+		 * Share isolview_info_release with the fill_super error path
+		 * to release view_ns, devmap, faces, the tree, credentials,
+		 * all path references (including live_root) and allocated buffers. */
 		isolview_info_release(info);
 	}
 }
@@ -1066,9 +1066,9 @@ static void isolview_kill_sb(struct super_block *sb)
 	struct isolview_info *info = sb->s_fs_info;
 
 	/*
-	 * kill_anon_super 先抓 dev=s_dev 再 shutdown（super.c:1130），
-	 * 还原必须在入口做：s_dev 此刻是采集值（D-12 涂装），放行会
-	 * free 错号（ida_free(20) WARN / 与他实例互踩）。
+	 * kill_anon_super saves s_dev before shutdown. Restore the allocated
+	 * anonymous device number here to avoid freeing the captured number,
+	 * which may belong to another instance or trigger an ida_free warning.
 	 */
 	if (info)
 		sb->s_dev = info->anon_dev;
@@ -1086,7 +1086,7 @@ static struct file_system_type isolview_fs_type = {
 	.owner		= THIS_MODULE,
 };
 
-/* ========== instance readout iterator (D件) ==========
+/* ========== Instance readout iterator ==========
  * Walk live isolview instances mounted into @ns and report each one's
  * mount-option identity (scope, base, delta) plus its anon dev.  Zero
  * ownership crossing: every field is the info's own, read while the

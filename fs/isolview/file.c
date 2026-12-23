@@ -3,15 +3,14 @@
  * IsolView: Android kernel-level filesystem view isolation
  * Copyright (C) 2026 BaoMaoCat
  *
- * isolview file: open/read/write/release.
+ * Open, read, write and release.
  *
- * read_iter streams by EROFS content length, not by our i_size --
- * procfs semantics are "stat lies, read streams" (真机 /proc/version
- * stat=0/read=326), and our i_size holds the captured (lying) value.
- * mmap keeps the generic path (i_size-bounded), same as real procfs.
+ * read_iter streams the EROFS content independently of the captured
+ * i_size. For example, /proc/version can report size zero but return
+ * 326 bytes on read. Generic mmap remains bounded by i_size.
  *
- * V2: delta-backed files read/write through their REAL file (live);
- * write to a base node triggers copy-up first (ovl 触发形态).
+ * Delta entries use their backing file for reads and writes.
+ * Immutable base snapshots reject writes.
  */
 #include <linux/fs.h>
 #include <linux/file.h>
@@ -107,7 +106,7 @@ int isolview_open(struct inode *inode, struct file *file)
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 	bool write = (file->f_flags & O_ACCMODE) != O_RDONLY;
 
-	/* FWD_ALIAS 文件打开归位视图树规范节点（内容走 erofs/delta，不逃逸宿主） */
+	/* Resolve aliases to the canonical EROFS or delta node within the view. */
 	if (node->obj->fwd_state == FWD_ALIAS) {
 		node = iso_alias_canon(info, node);
 		if (!node)
@@ -168,17 +167,21 @@ int isolview_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 
 	if (node->obj->dyn_kind)
 		return 0;
-	/* base 件快照不可写（write_iter 拒 + mmap SHARED 写拒），无脏页可刷。
-	 * delta/FWD 件委托真文件真 fsync（journal commit + flush）——
-	 * 通用路径只做 writeback 不进真 fs，落盘保证不成立 */
+	/*
+	 * Base snapshots reject writes and writable shared mappings, so no pages
+	 * need flushing. For delta and forwarded files, call the backing fsync to
+	 * commit the journal and flush beyond generic writeback.
+	 */
 	if (!real)
 		return 0;
 	return vfs_fsync_range(real, start, end, datasync);
 }
 
-/* fallocate 委托 private_data（同 fsync 口径）：预分配/打洞落真 fs。
- * base 件快照不可写，拒；mode 语义（KEEP_SIZE/PUNCH_HOLE…）由真 fs 校验。
- * 变异点契约（同 write_iter）：真变后 delta_refresh 刷 node/inode 活体字段 */
+/*
+ * As for fsync, use the backing file in private_data. Reject base snapshots and let
+ * the backing filesystem validate modes such as KEEP_SIZE and PUNCH_HOLE. Refresh
+ * live node and inode fields after mutation as in write_iter.
+ */
 long isolview_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 {
 	struct inode *inode = file_inode(file);
@@ -202,9 +205,11 @@ long isolview_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 	return ret;
 }
 
-/* 配额归属转发（#12）：视图件的 quota 查询归真 sb，判定树由内核原生
- * 执行（零复刻零漂移）。FWD/delta 走绑定；base 件经真根按采集路径
- * 解析出真对照（真机同款答案的来源）。返回 0 时 *target 持引用。 */
+/*
+ * Let the backing superblock handle quota queries using native kernel rules. Use
+ * bindings for forwarded and delta entries. For base entries, resolve the captured
+ * path from the backing root. On success *target holds a reference.
+ */
 int isolview_quota_target(const struct path *path, struct path *target)
 {
 	struct inode *inode = d_inode(path->dentry);
@@ -219,8 +224,10 @@ int isolview_quota_target(const struct path *path, struct path *target)
 	node = iso_inode_node(inode);
 	info = inode->i_sb->s_fs_info;
 
-	/* 持引用采样（A）：fwd_get/delta_dget 的 ref 转移给 target
-	 * （调用方按「返回 0 时 *target 持引用」契约 path_put）。 */
+	/*
+	 * Transfer the fwd_get or delta_dget reference to *target. The caller must
+	 * call path_put on success.
+	 */
 	if (node->obj->fwd_state == FWD_LIVE && node->obj->fwd.dentry) {
 		if (fwd_get(node->obj, target))
 			return 0;
@@ -256,16 +263,13 @@ int isolview_quota_target(const struct path *path, struct path *target)
 
 /* ---------- read ---------- */
 
-/* kernel_read/kernel_write 收裸缓冲（fs.h:3152 已核），iov_iter 经 bounce */
+/* kernel_read and kernel_write take raw buffers rather than an iov_iter. */
 /*
- * 真文件 I/O：把用户态 iov 直接交给真文件的原生入口，不做 bounce buffer。
- *
- * kernel_read()/kernel_write() 只接受 *_iter（fs/read_write.c 明说
- * .read/.write 与 *_iter 并存属语义混乱），而 procfs 全系只有
- * ->read/->write 且签名是 __user 指针（seq_read /
- * proc_pid_attr_write ...）。任何 bounce 到内核缓冲的委托都对不上：
- * *_iter 路径吃不到 kvec，.read/.write 路径只认 __user。转发用户 iov
- * 则两种形态天然通——连 I/O 缓冲都属于活体委托。
+ * Pass the user iov directly to the backing file's native I/O methods.
+ * kernel_read() and kernel_write() require iterator methods and reject ambiguous
+ * combinations with ->read or ->write (fs/read_write.c). Procfs callbacks such as
+ * seq_read and proc_pid_attr_write expect __user pointers. Passing the original
+ * user buffers supports both interfaces without a kernel bounce buffer.
  */
 static ssize_t fwd_io(struct file *real, struct iov_iter *iter, loff_t *pos,
 		      bool wr)
@@ -467,13 +471,16 @@ ssize_t isolview_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	done = fwd_io(real, from, &pos, true);
 	iocb->ki_pos = pos;
 	if (done > 0 && delta_bound(node))
-		/* 变异点物化：真写后刷新 node/inode 活体字段（#20：GONE
-		 * 僵尸写后同刷，涂装值保新鲜）。FWD 件 stat 由 fwd 现取 */
+		/*
+		 * Refresh live fields after backing writes, including on open GONE
+		 * entries. Forwarded stat reads the current backing values
+		 * directly.
+		 */
 		delta_refresh(info, node);
 	return done;
 }
 
-/* ---------- a_ops (mmap 路径，V1.6) ---------- */
+/* ---------- Address space operations for mmap ---------- */
 
 static int iso_folio_finish(struct inode *inode, struct folio *folio,
 			    struct folio *efolio)
@@ -676,7 +683,7 @@ static int iso_delta_setattr(struct isolview_info *info, struct iso_node *node,
 
 	if (iso_node_state(node) == NODE_ABSENT)
 		return -ENOENT;
-	/* 0009：捕获件身份恒冻结（stat-lies-by-design）——chown 显式拒。 */
+	/* Reject chown to preserve the captured identity. */
 	if ((attr->ia_valid & (ATTR_UID | ATTR_GID)) &&
 	    node->obj->ino && node->obj->ino < ISO_INO_SYNTH_BASE)
 		return -EPERM;
@@ -761,7 +768,7 @@ static int isolview_read_folio(struct file *file, struct folio *folio)
 	int err;
 
 	err = iso_node_ops(node)->read_folio(info, node, file, folio);
-	/* A1：filemap_read_folio 契约「The read will unlock the page」——错误口同样必须解锁。 */
+	/* filemap_read_folio requires the page to be unlocked even on failure. */
 	folio_unlock(folio);
 	return err;
 }

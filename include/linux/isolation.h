@@ -26,7 +26,7 @@ extern const struct super_operations isolview_sops;
  * mount; this returns the owning mount's captured dev. */
 dev_t isolview_inode_dev(struct inode *inode);
 
-/* isolview instance readout (D件): iterate the live isolview instances
+/* Iterate over live isolview instances
  * mounted into @ns.  @fn receives each instance's option identity;
  * the callback runs in process context with the superblock pinned
  * (may sleep) and must not be called under isolation_views_lock. */
@@ -85,11 +85,11 @@ const struct path *isolation_disk_src(void);
  * the final unmount releases it so a later assembly can reload files.
  */
 struct isolview_res {
-	char		*baseline;	/* base= 指向的 erofs（内容源） */
-	char		*mntmap;	/* nodes= 挂载映射表 */
-	char		*delta;		/* delta= 写层目录 */
-	char		*mntinfo;	/* 可选：挂载 id 基线 */
-	char		*servelist;	/* 可选：身份面伺服清单 */
+	char		*baseline;	/* base= EROFS content source */
+	char		*mntmap;	/* nodes= mount map */
+	char		*delta;		/* delta= writable directory */
+	char		*mntinfo;	/* Optional mount ID baseline */
+	char		*servelist;	/* Optional identity replay manifest */
 	refcount_t	refs;
 	struct mutex	snapshot_lock;
 	struct isolview_snapshot *snapshot;
@@ -179,8 +179,8 @@ static inline bool isolview_hide_sibling_app(const struct path *path)
 }
 #endif
 
-/* D-13: golden mnt_id 对位（⑤出口同源）。devmap 装载期幂等登记；
- * 查询内置 S12 读者门控（宿主 -1 见真值）。 */
+/* Register captured mount IDs idempotently when loading the device map.
+ * Return -1 for host readers so they use the actual mount ID. */
 struct path;
 void isolation_golden_register_dev(dev_t dev, int mnt_id);
 int isolation_golden_mnt_id(struct path *path);

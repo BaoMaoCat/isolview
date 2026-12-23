@@ -4,10 +4,10 @@
  * Copyright (C) 2026 BaoMaoCat
  *
  * isolview delta (V2): per-container writable layer = REAL directory
- * tree (ovl-upper 形态, D-5).  copy-up writes a temp sibling then
- * vfs_rename into place (overlay-style copy-up).
+ * tree (like an overlayfs upper layer). Link unnamed files into place
+ * with vfs_link for sparse materialization.
  *
- * 路径缓冲一律堆分配（FRAME_WARN 2048，大缓冲不上栈）。
+ * Allocate path buffers on the heap to stay within FRAME_WARN (2048).
  */
 #include <linux/fs.h>
 #include <linux/namei.h>
@@ -22,18 +22,18 @@
 
 #include "isolview.h"
 
-/* ---------- delta 路径解析收口（γ：锚显式入参） ----------
- * 解析结果必须从锚可达：delta 树内符号链接逃逸（如别名 symlink
- * 残留）会把 walk 带出 delta 层，绑定后快路径直通真盘（2026-11-21 真穿
- * 事件根因，probe_escape.sh 确定性复现）。契约随解析器走——锚是每个
- * 解析调用的显式参数（运行期传 be->delta_root.dentry，bootstrap 传
- * delta_abs），新调用点无从绕过也不可忘传。
- * 锚 dentry（非 mount 拓扑）：生产链的 delta 路径经
- * rbind / mount --move 解析，vfsmount 与 fill_super 捕获的
- * delta_root.mnt 不同（同 dentry 树、异 struct mount）——
- * mount 走查会全判逃逸（T18 误伤实证）。is_subdir 对 bind
- * 包裹免疫；逃逸到锚外的 dentry（symlink 逃逸）仍拒。
- * 错误码口径：逃逸 = -EACCES（不静默转真件）。 */
+/* Resolve delta paths relative to an explicit anchor.
+ * Every result must be reachable from the anchor. A stale alias symlink
+ * can take the walk outside the delta tree. Binding that result would
+ * let later fast-path accesses reach the host directly.
+ * Require each caller to supply the anchor: be->delta_root.dentry at
+ * runtime, or the dentry for delta_abs during bootstrap.
+ * Check dentry ancestry rather than mount topology. Production paths
+ * pass through recursive bind mounts and mount --move, so the vfsmount
+ * can differ from the delta_root.mnt saved by fill_super even though
+ * the dentry tree is the same. is_subdir tolerates these bind mounts
+ * while rejecting symlinks that resolve outside the anchor.
+ * Return -EACCES on escape. Never fall back to the host file. */
 static bool delta_contained(struct dentry *anchor, struct dentry *d)
 {
 	return is_subdir(d, anchor);
@@ -114,11 +114,11 @@ static struct file *delta_filp_open(struct path *root, const char *root_abs,
 	return f;
 }
 
-/* 父位解析：结果须为目录（lookup 父 / tmpfile 父 / mkdir 段）。
- * kern_path 不跟末段——symlink 会被原样返回并当 lookup 父用，
- * __lookup_slow 间接调 NULL 的 i_op->lookup（CFI 探针 panic，
- * comm:mkdir PC:__lookup_slow 实证）。symlink 位于中间段的逃逸
- * 由 delta_kern_path 的容器契约拒；位于末段的非目录由这里拒。 */
+/* Lookup, tmpfile and mkdir require a directory as the parent.
+ * kern_path without LOOKUP_FOLLOW can return a final symlink.
+ * Using it as a parent would make __lookup_slow call a NULL
+ * i_op->lookup. delta_kern_path rejects intermediate symlinks
+ * that escape the tree. Reject non-directory final components here. */
 static int delta_kern_path_dir(struct path *root, const char *root_abs,
 			       const char *path, struct path *out)
 {
@@ -159,9 +159,9 @@ char *delta_path_dup(struct iso_node *node)
 		return ERR_PTR(-ENOMEM);
 	}
 	if (!rel[0]) {
-		/* 浮动节点（face 变体，parent=NULL 无树挂接）rel 空——
-		 * 无 delta 路径可言，拒之。原「退化为 delta 根」会静默
-		 * 开出目录 fd（EISDIR 源，000G 探针实证）。 */
+		/* Detached nodes (face variants with no parent) have no
+		 * relative delta path. Falling back to the delta root
+		 * would open a directory fd and cause EISDIR. */
 		kfree(buf);
 		kfree(rel);
 		return ERR_PTR(-ENOENT);
@@ -183,8 +183,8 @@ static struct file *delta_open_impl(struct isolview_info *info,
 	char *path;
 	struct file *f;
 
-	/* 预绑定快路径：活体件免路径重走。delta_dget 持引用（A）——
-	 * dentry_open 持自身引用后即可放。 */
+	/* Reuse a live binding instead of walking the path. Drop the
+	 * delta_dget reference once dentry_open holds its own. */
 	if (delta_backed(node)) {
 		struct dentry *bd = delta_dget(node->obj);
 
@@ -207,7 +207,7 @@ static struct file *delta_open_impl(struct isolview_info *info,
 			    path, flags, mode);
 	kfree(path);
 	if (!IS_ERR(f)) {
-		f->f_flags |= O_NOATIME;	/* 读不漂 atime；open 权限已过 */
+		f->f_flags |= O_NOATIME;	/* Preserve atime after access checks. */
 		if (!delta_backed(node)) {
 			delta_bind_revive(info, node, f->f_path.dentry);
 			delta_refresh(info, node);
@@ -243,11 +243,11 @@ static int delta_child(struct isolview_backend *be, const char *rel,
 		kfree(path);
 		return ret;
 	}
-	/* lookup_one_len 要求父 inode 锁在手（namei.c:2740 WARN） */
+	/* lookup_one_len requires the parent inode lock. */
 	inode_lock(pp.dentry->d_inode);
 	d = lookup_one_len(slash + 1, pp.dentry, strlen(slash + 1));
 	inode_unlock(pp.dentry->d_inode);
-	kfree(path);	/* slash 指向 path 内部——name 用毕才放 */
+	kfree(path);	/* Keep path alive until done with the name after slash. */
 	if (IS_ERR(d)) {
 		path_put(&pp);
 		return PTR_ERR(d);
@@ -276,9 +276,9 @@ static int delta_mkdir_at(struct path *root, const char *root_abs,
 		kfree(parent);
 		return -EINVAL;
 	}
-	/* 空 parent 边（A③ 同族加固）：单段绝对路径（"/x"）的 parent
-	 * 是真实根 "/"，不是空串——空串解析语义未定义且曾喂出
-	 * 「delta path escaped: %s」空串怪相 */
+	/* For a single-component absolute path such as "/x", the parent
+	 * is "/". Passing an empty string instead leaves lookup undefined
+	 * and produces an empty path in containment diagnostics. */
 	if (slash == parent)
 		*(slash + 1) = '\0';
 	else
@@ -289,17 +289,17 @@ static int delta_mkdir_at(struct path *root, const char *root_abs,
 		return ret;
 	}
 	inode_lock(pp.dentry->d_inode);
-	/* plumbing=共享管线段（auto 祖先）：统一使用挂载者凭证 mounter_cred
-	 * （info->cred，与 ovl creator_cred 同构：uid=0 且持挂载域 SELinux
-	 * 上下文，避免切 init_cred 触发 u:r:kernel:s0 对 mt_delta_file 的拒判）。
-	 * root 属主 + 01777 sticky——成员不可改权（防首写者 chmod 锁死兄弟 app）、
-	 * sticky 防互删；leaf=mkdir 目标自身不动（创建者+0755，显式私有目录语义）。
-	 * umask 会啃位（app 0077：01777→01700）故 mkdir 后强制回属性；
-	 * EEXIST=存量不回改（装配垫板管存量）。 */
+	/* Create shared ancestors under mounter credentials (info->cred),
+	 * like overlayfs creator_cred. UID 0 in the mount domain avoids
+	 * SELinux denials for u:r:kernel:s0 on mt_delta_file under init_cred.
+	 * Root ownership prevents the first writer from locking out peers
+	 * with chmod. The sticky bit restricts deletion by other apps.
+	 * Restore 01777 after mkdir since umask 0077 would leave 01700.
+	 * Leave existing paths and caller-owned 0755 leaves alone. */
 	if (plumbing && mounter_cred)
 		old = override_creds(mounter_cred);
 	nd = lookup_one_len(slash + 1, pp.dentry, strlen(slash + 1));
-	kfree(parent);	/* d_alloc 已拷名，lookup 后方可释放 */
+	kfree(parent);	/* d_alloc has copied the name by now. */
 	if (IS_ERR(nd)) {
 		ret = PTR_ERR(nd);
 	} else {
@@ -349,8 +349,8 @@ static bool delta_existing_dir(struct isolview_backend *be, const char *rel,
 }
 
 /*
- * @self=false: 祖先链目录就位（文件 copy-up 用）
- * @self=true:  含 @node 自身（mkdir 用）
+ * @self=false: prepare ancestors only for file copy-up
+ * @self=true:  include @node itself for mkdir
  */
 static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node, bool self)
 {
@@ -439,7 +439,7 @@ done:
 	return ret;
 }
 
-/* M4：node 版 delta_child——rel 按需构造后转调（4 个变异点共用） */
+/* Build the relative path on demand for the four delta_child callers. */
 static int delta_child_node(struct iso_node *node,
 			    struct path *pp, struct dentry **d)
 {
@@ -476,7 +476,7 @@ static int delta_child_node(struct iso_node *node,
 
 static int delta_unlink_impl(struct isolview_info *info, struct iso_node *node)
 {
-	/* 状态翻转归删除动作本身——调用方不管 */
+	/* Update state here as part of deletion. */
 	struct path pp;
 	struct dentry *d;
 	int ret;
@@ -492,11 +492,11 @@ static int delta_unlink_impl(struct isolview_info *info, struct iso_node *node)
 	dput(d);
 	path_put(&pp);
 	if (!ret)
-		iso_name_dead(node, true);	/* 末名留树伺服 revive；多名只消名边 */
+		iso_name_dead(node, true);	/* Retain the last name for reuse. */
 	return ret;
 }
 
-/* rmdir：delta 目录本体删除（非空 ENOTEMPTY 由 vfs_rmdir 复刻） */
+/* Remove the delta directory. vfs_rmdir returns ENOTEMPTY if needed. */
 static int delta_rmdir_impl(struct isolview_info *info, struct iso_node *node)
 {
 	struct path pp;
@@ -518,8 +518,8 @@ static int delta_rmdir_impl(struct isolview_info *info, struct iso_node *node)
 	return ret;
 }
 
-/* symlink 变异点：delta 层落符号链 + 绑定 + 物化刷新（mode=S_IFLNK 随
- * refresh 入 node；target 由调用方落 node->obj->target——创建侧闭合旧债#3） */
+/* Create and bind a delta symlink. Refresh sets S_IFLNK and the caller
+ * stores the link target in node->obj->target. */
 static int delta_symlink_impl(struct isolview_info *info, struct iso_node *node,
 			      const char *symname)
 {
@@ -539,7 +539,7 @@ static int delta_symlink_impl(struct isolview_info *info, struct iso_node *node,
 		ret = -EEXIST;
 	inode_unlock(pp.dentry->d_inode);
 	if (!ret) {
-		delta_bind_revive(info, node, d); /* bind 先于 dput（内部 dget） */
+		delta_bind_revive(info, node, d); /* Bind takes a reference. */
 		delta_refresh(info, node);
 	}
 	dput(d);
@@ -548,9 +548,9 @@ static int delta_symlink_impl(struct isolview_info *info, struct iso_node *node,
 }
 
 /*
- * 材料化：幽灵件（nid=0）稀疏直落——tmpfile 就位 + 按捕获 size 稀疏成形，
- * 零拷贝；内容拷已禁用（见下，仅 root/测试可达面，一律拒绝）。
- * O_TMPFILE 无名 temp -> vfs_link 就位（构造名零存在）。
+ * Materialize metadata-only entries (nid == 0) as sparse files of the
+ * captured size without copying data. Content copy-up is disabled.
+ * Link the unnamed O_TMPFILE directly into place with vfs_link.
  */
 static int delta_materialize_impl(struct isolview_info *info, struct iso_node *node)
 {
@@ -566,12 +566,12 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 	if (!be->delta_abs)
 		return -ENODEV;
 
-	/* ---------- 内容拷（copy_up COW）：仅 root/测试可达，已禁用 ----------
-	 * 可达面（2026-11-28 审查实证）：T0 表 uid=10025 且 nid>0 的行数 = 0
-	 * （data.mnt/root.mnt），app 经 may_open 权限面不可达；触达者仅
-	 * root/测试工具。产品语义：base 有内容件 = 只读面，一律拒绝——
-	 * 拒绝点 = 权限效验通过后、内容拷执行前。原拷贝实现保留于下（注释），
-	 * 测试场景可恢复。 */
+	/* Content-bearing base files are read-only, even for root.
+	 * In the tested data.mnt and root.mnt tables, no T0 entry had
+	 * both uid 10025 and nid > 0. Only root and test tools reached
+	 * this point past may_open in that setup. Reject copy-up after
+	 * permission checks but before copying any data. The old copy
+	 * loop below is retained for testing. */
 	if (t0_content_ro(node)) {
 		return -EROFS;
 		/*
@@ -610,10 +610,10 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 		*/
 	}
 
-	/* 幽灵件（nid=0，T0 结构行）稀疏直落：tmpfile 就位后按捕获 size
-	 * 稀疏成形（空洞=零，内容本就不可读）。零拷贝；材料化在观测面
-	 * 等价（stat size 不变）；POSIX 部分写/append 的 size 语义由稀疏
-	 * 件天然保持。 */
+	/* For a metadata-only T0 entry (nid == 0), extend the unnamed
+	 * file to its captured size without copying unreadable data.
+	 * Holes read as zeros. This preserves the reported size and
+	 * normal POSIX size semantics for partial writes and appends. */
 	ret = delta_mkdir_p(info, node, false);
 	if (ret)
 		return ret;
@@ -628,7 +628,7 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 		kfree(rel);
 		return -ENOMEM;
 	}
-	/* 父目录绝对路径（temp 无名：O_TMPFILE） */
+	/* Absolute parent path for the unnamed O_TMPFILE. */
 	if (base == rel)
 		n = snprintf(ppath, DELTA_PATH_MAX, "%s",
 			     be->delta_root_str);
@@ -653,8 +653,8 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 		return ret;
 	}
 
-	/* mode 须带 S_IFREG：vfs_prepare_mode 的 type 位取自入参，
-	 * shmem 按 S_ISREG 分支挂 f_op（缺 type → f_op NULL → -ENXIO） */
+	/* vfs_prepare_mode takes the type bits from mode. Without S_IFREG,
+	 * shmem skips f_op setup and open fails with -ENXIO. */
 	out = vfs_tmpfile_open(&init_user_ns, &ppp,
 			       S_IFREG | (node->obj->mode & 0777),
 			       O_WRONLY, current_cred());
@@ -663,7 +663,7 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 		goto out_mnt;
 	}
 
-	/* link 就位（无名 temp → 最终名，D-10 构造名零存在） */
+	/* Link the unnamed file directly under its final name. */
 	inode_lock(ppp.dentry->d_inode);
 	nd = lookup_one_len(node->name, ppp.dentry, strlen(node->name));
 	if (IS_ERR(nd)) {
@@ -676,11 +676,11 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 	inode_unlock(ppp.dentry->d_inode);
 	if (!ret) {
 		/*
-		 * 口径 c（ovl_copy_up_meta 形状）：就位后回填采集
-		 * atime/mtime（须 ATTR_*_SET，否则 notify_change 改
-		 * now）；ctime 属 VFS 不可显式设置（POSIX：状态变更
-		 * 即 now，utimes 同）。属主保持写者，身份 uid 由
-		 * getattr 层画。
+		 * Restore captured atime and mtime after linking, as in
+		 * ovl_copy_up_meta. Without ATTR_*_SET, notify_change uses
+		 * the current time. VFS owns ctime and updates it on status
+		 * changes. Leave the backing file owned by the writer.
+		 * getattr supplies the UID visible in the view.
 		 */
 		struct iattr attr = {
 			.ia_valid = ATTR_ATIME | ATTR_MTIME |
@@ -700,7 +700,7 @@ static int delta_materialize_impl(struct isolview_info *info, struct iso_node *n
 			delta_bind(info, node, nd);
 			delta_refresh(info, node);
 		} else {
-			/* 回填失败回滚：不留无主件（否则下次 copy-up 撞 EEXIST） */
+			/* Roll back or the next copy-up would hit EEXIST. */
 			inode_lock(ppp.dentry->d_inode);
 			vfs_unlink(&init_user_ns, ppp.dentry->d_inode, nd,
 				   NULL);
@@ -738,10 +738,10 @@ static bool delta_rename_parent(struct isolview_backend *be, char *src_rel,
 	return found;
 }
 
-/* rename inside delta；base 源先 copy-up。
- * F5 单 node 语义：delta 件搬到 (dst_parent, new_name)，绑定回 bind
- * （调用方随后 rekey，同 node 承接名字——同 ino 延续）。src_rel 显式
- * 传入（正向=源 node 现 rel；补偿回滚=已搬去的目标 rel）。 */
+/* Rename within delta, copying up a base source first.
+ * Move the file to (dst_parent, new_name) and rebind it to bind.
+ * The caller rekeys the same node, preserving its inode number.
+ * src_rel names the current source, or the moved target on rollback. */
 static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 			     char *src_rel, struct iso_node *dst_parent,
 			     const char *dst_rel, unsigned int flags)
@@ -755,10 +755,10 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 	if (!be->delta_abs)
 		return -ENODEV;
 
-	/* B：T0 源名判据——T0 名不可变（write/chmod/unlink/rmdir/rename
-	 * 全拒，B4 面同构收齐）；delta 自生名正常搬。原 D2 whiteout 留痕
-	 * 机制随此拒判整体拆除（T0 名无死亡即无复活）。采样须在
-	 * materialize/bind 之前——bind 会把 BASE 翻成 BASE_DELTA。 */
+	/* T0 names are immutable, just as for write, chmod, unlink and
+	 * rmdir. Only names created in delta can move, so no whiteout is
+	 * needed to track deleted T0 names. Test before materialization
+	 * or binding, which changes BASE to BASE_DELTA. */
 	if (t0_name_immutable(bind))
 		return -EROFS;
 	if (!delta_backed(bind)) {
@@ -798,9 +798,9 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 	ret = delta_child(be, src_rel, &op, &od);
 	if (ret)
 		return ret;
-	/* 源必须存在——与 do_renameat2 的 source-must-exist 同口径。
-	 * lookup_one_len 对缺失名返负 dentry（ret=0）；内层 vfs_rename
-	 * 对双负会 NULL==NULL 静默返 0，随后 bind 负 dentry 解引用崩溃 */
+	/* Require a source like do_renameat2. lookup_one_len may return a
+	 * negative dentry. With two negative dentries, vfs_rename can see
+	 * NULL == NULL and succeed, leaving bind without a source inode. */
 	if (d_is_negative(od)) {
 		dput(od);
 		path_put(&op);
@@ -827,8 +827,8 @@ rename_locked:
 	unlock_rename(np.dentry, op.dentry);
 
 	if (!ret) {
-		delta_bind(info, bind, od);	/* od 经 d_move 跟到目标名；
-						 * bind 自带旧绑定替换，无需瞬态解绑 */
+		delta_bind(info, bind, od);	/* d_move moved od to the target.
+						 * Bind replaces the old reference. */
 		delta_refresh(info, bind);
 	}
 	dput(nd);
@@ -844,14 +844,14 @@ unlock_parent:
 	return ret;
 }
 
-/* ---------- 物化 + 预绑定缓存 ----------
- * node->obj->delta_d/state 是挂载期唯一真相（禁旁路写契约）；变异点绑定/
- * 解绑 + node_paint_stat + isolview_inode_sync，查询路径经 delta_dget
- * 持引用读（A：无状态读者禁裸取指针）。 */
+/* Materialization and cached delta bindings.
+ * During the mount, node->obj->delta_d and state are authoritative.
+ * Mutations update the binding, call node_paint_stat and sync via
+ * isolview_inode_sync. Readers must take a reference via delta_dget. */
 
-/* D1 API 拆分：delta_bind=活体绑定（拒 GONE）；delta_bind_revive=名复活
- * 专用口（GONE→DELTA，create/symlink/open 建名族）。不变量在函数名，
- * 调用方无参数可误传。 */
+/* delta_bind rejects GONE nodes. Only delta_bind_revive may transition
+ * GONE to DELTA when creating a name via create, symlink or open.
+ * Separate entry points keep this choice out of the caller's flags. */
 static void delta_bind(struct isolview_info *info, struct iso_node *node,
 		       struct dentry *d)
 {
@@ -864,8 +864,8 @@ static void delta_bind_revive(struct isolview_info *info, struct iso_node *node,
 	__delta_bind(info, node, d, true);
 }
 
-/* P1 面捕获：open 期把当前绑定钉成该 view dentry 的面（一次成形）。
- * 复活重绑换 obj->delta_d 不动已捕获面——旧 fd 从此自带时代。 */
+/* Pin the binding once per view dentry at open. Replacing obj->delta_d
+ * on name reuse must leave existing descriptors on their original file. */
 void delta_face_stamp(struct dentry *view_dentry, struct dentry *real)
 {
 	struct iso_node *node = iso_inode_node(view_dentry->d_inode);
@@ -880,8 +880,8 @@ void delta_face_stamp(struct dentry *view_dentry, struct dentry *real)
 	spin_unlock(&node->obj->bind_lock);
 }
 
-/* P1 面化采样：捕获面优先（旧名 fd 的 detached 面），无面回落当前绑定。
- * 调用方用毕 dput。 */
+/* Prefer the binding captured by the open dentry, even after unlink.
+ * Otherwise use the current binding. The caller must dput the result. */
 struct dentry *delta_dget_face(struct iso_node *node,
 			       struct dentry *view_dentry)
 {
@@ -901,8 +901,8 @@ struct dentry *delta_dget_face(struct iso_node *node,
 	return delta_dget(node->obj);
 }
 
-/* binding 读者助手（A）：锁内 dget 采样——指针在持引用期间不可被释放。
- * dget 入自旋锁安全（原子计数）；调用方用毕 dput。 */
+/* Take a reference under the spinlock. dget is atomic and keeps
+ * the sampled dentry alive until the caller drops it with dput. */
 struct dentry *delta_dget(struct iso_object *obj)
 {
 	struct dentry *d;
@@ -925,40 +925,40 @@ static void __delta_bind(struct isolview_info *info, struct iso_node *node,
 	u64 prev_blocks;
 	bool did_create = false;
 
-	/* 调用方契约：d 必正且从 delta_root 可达（与解析收口同谓词同
-	 * mount 口径）。负 dentry 无 inode；逃逸 dentry 绑入 = 快路径
-	 * 直通真盘（sink 兜底，解析收口在上游） */
+	/* Recheck the resolver's containment rule before binding. A negative
+	 * dentry has no inode, and one outside delta_root would give the
+	 * fast path direct access to the host filesystem. */
 	if (WARN_ON_ONCE(d_is_negative(d)))
 		return;
 	if (WARN_ON_ONCE(!delta_contained(iso_backend(node)->delta_root.dentry, d)))
 		return;
 	spin_lock(&obj->bind_lock);
-	/* D1 禁复活能力隔离：GONE→DELTA 只经 revive 口（create/symlink/
-	 * open 建名族）；物化/刷新/换绑面物理上无复活能力 */
+	/* Only name creation may revive a GONE node. Materializing,
+	 * refreshing or replacing a binding cannot revive it. */
 	if (!revive && obj->state == NODE_GONE) {
 		spin_unlock(&obj->bind_lock);
 		return;
 	}
-	/* 复活重绑（#20）：unlink 的 node_kill 不 rb_erase——GONE 节点
-	 * 留树，create/refresh 找回它并重绑新件（换绑可达，write-once
-	 * 断言曾误拒）。换绑锁内原子、旧引用锁外放——读者经 delta_dget
-	 * 持引用，UAF 窗口由引用防护闭合，非由禁换绑。 */
+	/* Unlink leaves the GONE node in the tree for later name reuse.
+	 * A new file can replace its binding. Swap references under the
+	 * lock and drop the old one outside it. Readers hold their own
+	 * delta_dget references across the replacement. */
 	old = obj->delta_d;
 	dget(d);
 	obj->delta_d = d;
-	/* 000B：复生=新生（inode 私有快照契约）——GONE 复活发新合成
-	 * ino 并摘下旧 inode（归僵尸 fd）：iget5 按 ino 拒陈代，新名得
-	 * 新 inode（新 ino/新 mapping/无 S_DEAD），僵尸 fd 持旧 inode
-	 * 快照冻结（mapping 换绑不触达）。身份面「出生即定」扩展为
-	 * 「出生/复生即定」（0009 合同修订）。 */
+	/* Each revival starts a new inode generation. Allocate a synthetic
+	 * inode number and detach the old inode so iget5 rejects it.
+	 * The new name gets a fresh inode and mapping without S_DEAD.
+	 * Existing descriptors keep the old inode and its mapping, which
+	 * must remain unchanged when the node is rebound. */
 	if (revive && obj->state == NODE_GONE) {
 		obj->ino = ISO_INO_SYNTH_BASE +
 			   atomic64_inc_return(&info->new_ino);
 		obj->inode = NULL;
 	}
-	/* 生命周期转移：base 面升 BASE_DELTA，余者立 DELTA（新建/复活）。
-	 * delta_d 先于 state 发布——读者序（先 state 后 delta_d）不会
-	 * 看到 state=已绑但 delta_d 仍空。 */
+	/* Promote BASE to BASE_DELTA and use DELTA for new or revived
+	 * nodes. Publish delta_d before state so readers checking state
+	 * first never see a bound node with a missing dentry. */
 	prev_state = obj->state;
 	prev_blocks = obj->blocks;
 	if (obj->state == NODE_BASE) {
@@ -979,9 +979,9 @@ static void __delta_bind(struct isolview_info *info, struct iso_node *node,
 					       prev_state, prev_blocks);
 	if (old)
 		dput(old);
-	/* copy-up 场景：inode 已存在，冲旧页再切映射（方案 B）。
-	 * 锁外做——filemap_invalidate_lock 可睡；write-once 保证映射
-	 * 源 dentry 不被提前释放（换绑被拒）。 */
+	/* On copy-up, flush old pages before switching the inode mapping.
+	 * Do this outside the spinlock because filemap_invalidate_lock
+	 * may sleep. Keep the source dentry alive through the switch. */
 	if (inode) {
 		struct address_space *mapping = inode->i_mapping;
 
@@ -997,8 +997,8 @@ static void __delta_bind(struct isolview_info *info, struct iso_node *node,
 
 void node_kill(struct iso_node *node)
 {
-	/* 僵尸标记（#20）：名死绑定活。多一名时体不死——统一决策见
-	 * iso_name_dead（此口仅剩末名 GONE，nlinks 守卫防误伤余名）。 */
+	/* Keep the binding when the last name disappears. iso_name_dead
+	 * handles aliases. Check nlinks to protect any remaining names. */
 	struct iso_object *obj = node->obj;
 	struct inode *inode = NULL;
 	enum node_state prev_state = NODE_ABSENT;
@@ -1036,8 +1036,8 @@ void delta_refresh(struct isolview_info *info, struct iso_node *node)
 	struct dentry *d;
 	const struct cred *old = override_creds(info->cred);
 
-	/* 刷新用绑定事实（delta_bound，含 GONE 僵尸）而非物化门
-	 * （delta_backed 对 GONE 恒 false，会误走重绑致僵尸涂装停滞） */
+	/* Refresh retained bindings even for GONE nodes. delta_backed
+	 * rejects them and would trigger a futile attempt to rebind. */
 	if (!delta_bound(node)) {
 		char *path = delta_path_dup(node);
 
@@ -1077,11 +1077,11 @@ out:
 	revert_creds(old);
 }
 
-/* 000A：建名族复活口（mkdir 落 backing 后）——GONE→DELTA 换绑新件。
- * 与 delta_symlink_impl / delta_open_impl 的 bind_revive 同口径。
- * 病灶：node_kill 不 rb_erase（僵尸留树伺服旧 fd），mkdir 找回 GONE
- * 件重建 backing 后若不 revive，node 留 GONE → lookup 切负 → 其内
- * 建件恒 ENOENT（rm→同名重建）。 */
+/* After mkdir creates the backing directory, revive its name just as
+ * delta_symlink_impl and delta_open_impl do. node_kill leaves a GONE
+ * node in the tree for open descriptors. Without an explicit revival,
+ * lookup would still return a negative dentry after recreating the
+ * directory, and every child creation would fail with ENOENT. */
 void delta_revive_dir(struct isolview_info *info, struct iso_node *node)
 {
 	struct path pp;
@@ -1092,9 +1092,9 @@ void delta_revive_dir(struct isolview_info *info, struct iso_node *node)
 	if (delta_child_node(node, &pp, &d))
 		return;
 	if (!d_is_negative(d)) {
-		delta_bind_revive(info, node, d); /* bind 先于 dput（内部 dget） */
-		/* 000C：S_DEAD 双清已撤——000B 代际（iget_test 拒陈代）后
-		 * 复生恒发新 inode，清 flag 成死代码 */
+		delta_bind_revive(info, node, d); /* Bind takes a reference. */
+		/* iget_test rejects the old generation. Revival always
+		 * gets a fresh inode, so there is no S_DEAD bit to clear. */
 		delta_refresh(info, node);
 	}
 	dput(d);
@@ -1145,8 +1145,8 @@ static bool scan_actor(struct dir_context *ctx, const char *name,
 	return true;
 }
 
-/* 挂载对账：扫真 delta 目录，把既有内容物化成 node 绑定（O(delta 内容)）。 */
-/* 扫描 work 项：目录任务（迭代驱动，替代递归——22 层 lbuf[256] 爆栈实证） */
+/* At mount, scan delta and bind existing files in linear time. */
+/* Use directory work items. Recursion with lbuf[256] overflowed at depth 22. */
 struct scan_work {
 	struct list_head link;
 	struct iso_node *dirn;
@@ -1195,7 +1195,7 @@ static int delta_scan_one(struct isolview_info *info, struct iso_node *dirn,
 			continue;
 		}
 		child = iso_node_find(dirn, sc.names[i]);
-		/* D1：别名链接不绑 delta——绑定归规范节点，防止双绑 */
+		/* Bind only the canonical node to avoid duplicate bindings. */
 		if (child && (child->obj->pt_rule ||
 			      iso_backend(child) != be || child != child->obj->home)) {
 			dput(d);
@@ -1209,9 +1209,9 @@ static int delta_scan_one(struct isolview_info *info, struct iso_node *dirn,
 				goto out;
 			}
 		}
-		/* 树结构即类型：有子节点必为 dir。delta 侧类型冲突 = 状态污染
-		 * （别名 symlink 残留类）——涂成 symlink 会让 VFS 跟随走出视图
-		 * （非根挂载点，2026-11-21 真穿事件形态）。冲突则不绑不涂。 */
+		/* A node with children must remain a directory. A conflicting
+		 * delta entry, such as a stale alias symlink, could redirect
+		 * VFS outside the view. Skip both binding and metadata updates. */
 		if (!RB_EMPTY_ROOT(&child->obj->children) &&
 		    !S_ISDIR(d->d_inode->i_mode)) {
 			pr_warn("isolview: scan type-conflict: %s\n", sc.names[i]);
@@ -1244,13 +1244,13 @@ static int delta_scan_one(struct isolview_info *info, struct iso_node *dirn,
 		delta_bind(info, child, d);
 		node_paint_stat(info, child, &st);
 		isolview_inode_sync(child);
-		/* T0 冻结/显式 SET 不动（身份面④'「采集行值恒冻结」）；
-		 * 骨架件（无伺服标签）走出生涂装（父类型继承）。
-		 * backing 件 xattr 是 delta 域标签（mt_delta_file），另一层，
-		 * 永不回填伺服面——此处原「出身即来源」覆盖是层级泄漏源。 */
+		/* Keep captured T0 and explicit SET labels. Unlabelled
+		 * skeleton entries inherit the parent's type at creation.
+		 * Never expose the backing xattr here. It describes the
+		 * delta domain (mt_delta_file), not the view. */
 		if (child->obj->label_src == ISO_LABEL_NONE)
 			iso_label_birth(child, dirn, child->obj->inode);
-		/* symlink target 身份恢复（readlink/get_link 同源伺服的源） */
+		/* Restore the shared target for readlink and get_link. */
 		if (S_ISLNK(in->i_mode) && !child->obj->target) {
 			struct delayed_call done;
 			const char *lnk = vfs_get_link(d, &done);
@@ -1270,7 +1270,7 @@ static int delta_scan_one(struct isolview_info *info, struct iso_node *dirn,
 				goto out;
 			}
 			w->dirn = child;
-			w->real_dir = d;	/* 接管 d 引用 */
+			w->real_dir = d;	/* Take ownership of the reference. */
 			list_add_tail(&w->link, work);
 			continue;
 		}
@@ -1314,9 +1314,9 @@ static int delta_scan_dir(struct isolview_info *info, struct iso_node *dirn,
 	return ret;
 }
 
-/* 锚下逐段补 rel（scope 后缀，绝对形如 "/data"）——A③ bootstrap：
- * 每段 parent ≥ 锚，逃逸守卫全程有效；不重建锚前缀链（前缀链是
- * 锚存在的必要条件，重走反而把守卫锚定问题踩成空串怪相）。 */
+/* Create the scope suffix (e.g. "/data") component by component below
+ * the anchor. Each parent must stay at or below it. The anchor already
+ * exists, so do not walk its prefix or attempt an empty parent lookup. */
 static int delta_mkdir_p_rel(struct path *anchor, const char *anchor_abs,
 			     const char *rel, const struct cred *mounter_cred)
 {
@@ -1352,14 +1352,14 @@ int delta_scan_root(struct isolview_backend *be)
 
 	if (!be->delta_abs)
 		return 0;
-	/* 全路径键：scope 根缺则补建（键=delta_abs⊕scope） */
+	/* Create the scope root at delta_abs plus scope if missing. */
 	ret = kern_path(be->delta_root_str, 0, &be->delta_root);
 	if (ret == -ENOENT) {
 		struct path anchor;
 
-		/* A③：补建前先锚定 delta_abs（守卫契约全程成立），只补
-		 * 锚后缀段；完成后登记真锚。delta_abs 缺失=配置错，响亮
-		 * 失败（挂载契约件）。 */
+		/* Anchor the walk at delta_abs before creating the suffix.
+		 * Register the final anchor once the scope exists. A missing
+		 * delta_abs violates the mount contract and must fail. */
 		ret = kern_path(be->delta_abs, 0, &anchor);
 		if (ret)
 			return ret;
@@ -1377,28 +1377,28 @@ int delta_scan_root(struct isolview_backend *be)
 	return delta_scan_dir(info, be->root, be->delta_root.dentry);
 }
 
-/* ---------- 凭证口径（ovl 同型，copy_up.c override_creds） ----------
- * 既有件操作以挂载者凭证执行（真件属主不拦路）；新件创建走写者凭证
- * （真件属主+标签=写者，身份跨挂载持久——K2：出生涂装取真件 kstat）。
- * delta 目录管理仍与容器 uid 无关；视图身份面由 getattr 层画（④'）。
- * wrapper-split 保证 revert 不漏。 */
+/* Credential handling follows the overlayfs override_creds pattern.
+ * Use mounter credentials for existing files regardless of backing owner.
+ * Create as the writer so owner and label survive remounts. Initial view
+ * metadata comes from kstat. Delta management is independent of container
+ * UID. getattr supplies the view identity. Wrappers always revert credentials. */
 struct file *delta_open(struct isolview_info *info, struct iso_node *node,
 			int flags, umode_t mode)
 {
 	struct file *f;
 
 	if (delta_backed(node)) {
-		/* 既有件：挂载者代开（真件属主不拦路，读写既有内容） */
+		/* Open existing files as the mounter regardless of backing owner. */
 		const struct cred *old = override_creds(info->cred);
 
 		f = delta_open_impl(info, node, flags, mode);
 		revert_creds(old);
 	} else {
-		/* 新件创建：写者凭证落真件（K2）——真件属主 + fscreate 标签
-		 * = 写者，跨挂载出生涂装（扫描 kstat，node_paint_stat 出生
-		 * 即定）取到正确身份与标签，重开权限不再被挂载者属主覆写
-		 * （SharedPreferences 二次保存 EACCES 的根因）。对齐
-		 * delta_materialize 的 current_cred 口径。 */
+		/* Create as the writer, as in delta_materialize. Preserve
+		 * the writer's ownership and fscreate label so a remount
+		 * can initialize view metadata from the backing kstat via
+		 * node_paint_stat. Mounter ownership would deny later opens,
+		 * for example on the second SharedPreferences save. */
 		f = delta_open_impl(info, node, flags, mode);
 	}
 	return f;
@@ -1467,8 +1467,8 @@ static int delta_link_impl(struct isolview_info *info, struct iso_node *src,
 	return ret;
 }
 
-/* O_TMPFILE：树内占位名 .tmpfile，背盘无名（VFS tmpfile 语义）。
- * 直打 vfs_tmpfile_open——零字符串路径解析，凭证走 info->cred（同 delta）。 */
+/* O_TMPFILE has a .tmpfile placeholder in the tree but no backing name.
+ * Call vfs_tmpfile_open directly under info->cred without a path walk. */
 int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
 		  umode_t mode)
 {
@@ -1482,7 +1482,7 @@ int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
 		return -ENODEV;
 	if (!parent)
 		return -ENOENT;
-	/* 父应在扫描期已绑（delta_dget）；未绑 = 无背盘可建临时 */
+	/* The scan must have bound the parent before tmpfile creation. */
 	pd = delta_dget(parent->obj);
 	if (!pd)
 		return -ENOENT;
@@ -1508,7 +1508,7 @@ int delta_link(struct isolview_info *info, struct iso_node *src,
 int delta_symlink(struct isolview_info *info, struct iso_node *node,
 		  const char *symname)
 {
-	/* 符号链=新建名恒走写者凭证（同 delta_open 新件口径，K2 同类） */
+	/* Create symlinks as the writer, just like new files in delta_open. */
 	return delta_symlink_impl(info, node, symname);
 }
 
@@ -1517,8 +1517,8 @@ int delta_materialize(struct isolview_info *info, struct iso_node *node)
 	const struct cred *old;
 	int ret;
 
-	/* 禁复活（#20）：GONE 僵尸绑定在伺服 fd，绝不物化重建（早检，
-	 * 提交面由 delta_bind 拒 GONE 兜底——能力隔离双层） */
+	/* A GONE node still serves existing descriptors. Never recreate
+	 * its backing file. delta_bind also rejects GONE at commit time. */
 	if (iso_node_state(node) == NODE_GONE)
 		return -ENOENT;
 	old = override_creds(info->cred);

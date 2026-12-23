@@ -1368,11 +1368,11 @@ static const struct proc_ops isolation_proj_pops = {
 	.proc_write	= isolation_proj_write,
 };
 
-/* ========== D-13: golden mnt_id 对位（⑤出口同源：statx/fdinfo/回放） ==========
- * 呈现口 mnt_id 恒采集口径，与回放 mountinfo 的 mount id 天然 1:1。
- * 键 = sb->s_dev（D-12 涂装后视图实例与真实挂载同号；bind 共享 sb 自然
- * 同键）。devmap 装载期幂等登记（七实例同表）。
- * 读者门控（S12）：宿主读者返回 -1（见真值），视图读者查表。 */
+/* Keep mount IDs consistent across statx, fdinfo and mountinfo replay.
+ * Index the captured IDs by sb->s_dev. View instances use the captured
+ * device number, and bind mounts share their superblock's key.
+ * Multiple instances can register the same device map idempotently.
+ * Look up IDs for view readers only. Host readers get -1 to use native IDs. */
 #define GOLDEN_MNT_MAX 256
 static struct {
 	dev_t	dev;
@@ -1678,7 +1678,7 @@ static int status_bind_rows(struct seq_file *m, const char *targets, bool emit)
 	return hitn;
 }
 
-/* I-row printer for isolview_iter_instances (D件). */
+/* Print an I row for isolview_iter_instances. */
 static int status_instance_row(const struct isolview_inst_info *inst, void *ctx)
 {
 	struct seq_file *m = ctx;

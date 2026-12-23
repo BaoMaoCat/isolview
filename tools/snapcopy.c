@@ -1039,9 +1039,9 @@ static int run_entries(void)
 	return 0;
 }
 /* ---------- Base capture: statx, readlink and labels; no file-content reads ----------
- * 采集范围：结构全量 statx+readlink；内容只读 FORGE 清单（forge 子命令）。
- * 产出 = isolview 节点表行（v3 + 尾挂 label，nid=0 占位由 fill_nids 回填）。
- * 跳过 BASE_FORBID 列出的设备和内核接口。 */
+ * Capture statx and readlink metadata throughout the tree. The forge
+ * command reads content only for FORGE paths. Emit v3 rows with labels
+ * and nid=0 for fill_nids. Skip devices and kernel interfaces in BASE_FORBID. */
 static const char *const BASE_FORBID[] = {
 	"/sys/devices/system/exynos-adv-tracer-ehld",
 	"/proc/kcore",
@@ -1094,7 +1094,7 @@ static void base_emit(const char *path, FILE *out)
 		entries_escape(lab, labesc, sizeof(labesc));
 	}
 
-	/* v3 行 + 尾挂 label：E path t mode uid gid nlink ino size blocks
+	/* v3 row with trailing label: E path t mode uid gid nlink ino size blocks
 	 * nid  ts*4  mask attr amask rdev [label] [link-target] */
 	fprintf(out,
 		"E %s %c %u %u %u %u %llu %llu %llu 0 "

@@ -36,12 +36,12 @@ int iso_getattr_painted(struct iso_node *node, struct user_namespace *mnt_userns
 	spin_lock(&node->obj->bind_lock);
 	generic_fillattr(mnt_userns, node->obj->inode ?: inode, stat);
 	spin_unlock(&node->obj->bind_lock);
-	/* D-3 冻结语义：四时戳恒取采集值。 */
+	/* Keep all four timestamps at their captured values. */
 	stat->atime = node->obj->atime;
 	stat->mtime = node->obj->mtime;
 	stat->ctime = node->obj->ctime;
 	stat->btime = node->obj->btime;
-	stat->dev = node->obj->dev;	/* D-12 per-mount 归属，覆盖 sb 级 s_dev */
+	stat->dev = node->obj->dev;	/* Use the mount's device, not s_dev. */
 	stat->attributes = node->obj->attr;
 	stat->attributes_mask = node->obj->amask;
 	stat->result_mask |= STATX_BASIC_STATS | STATX_BTIME;
@@ -56,7 +56,7 @@ int iso_getattr_unhashed_or_painted(struct iso_node *node,
 	if (iso_node_state(node) == NODE_ABSENT)
 		return -ENOENT;
 
-	/* P1 面伺服：旧名未哈希 dentry（被删 fd 的 detached 面）精确伺服其捕获件。 */
+	/* An unhashed dentry can still serve its captured metadata to an open fd. */
 	if (d_unhashed(path->dentry)) {
 		struct dentry *face = delta_dget_face(node, path->dentry);
 
@@ -82,11 +82,11 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 {
 	struct iso_node *node = iso_inode_node(d_inode(path->dentry));
 
-	/* C9 task 派生 pid 目录：身份面恒取 node，不随 live 委托。 */
+	/* Task-derived PID directories keep the node's identity even when forwarded. */
 	if (iso_node_is_pid_dir(node))
 		return iso_getattr_painted(node, mnt_userns, path, stat);
 
-	/* FWD_ALIAS：身份/时间戳归位视图树规范节点，与 stat(规范名) 严格一致。 */
+	/* Use the canonical node's identity and timestamps for both alias and target. */
 	if (node->obj->fwd_state == FWD_ALIAS) {
 		node = iso_alias_canon(iso_backend(node)->info, node);
 		if (!node)
@@ -97,8 +97,8 @@ static int isolview_getattr(struct user_namespace *mnt_userns,
 					   request_mask, flags);
 }
 
-/* setattr 变异点：由策略表分派（passthrough 直穿 / delta&erofs 物化+刷新）。
- * 锁序恒为 视图 inode（VFS 持）→ 真件 inode。 */
+/* Dispatch setattr by policy. Forward it or materialize and refresh the node.
+ * Lock the backing inode after the view inode, which the VFS already holds. */
 static int isolview_setattr(struct user_namespace *mnt_userns,
 			    struct dentry *dentry, struct iattr *attr)
 {
@@ -112,8 +112,8 @@ static int isolview_setattr(struct user_namespace *mnt_userns,
 	return iso_node_ops(node)->setattr(info, node, mnt_userns, dentry, attr);
 }
 
-/* 变异点把 node 活体字段同步进已物化的 inode（捕获件身份字段不动；
- * 合成 ino 件身份随 0009 分层同步——getattr 走 generic_fillattr 读 inode）。 */
+/* Sync mutable fields to the cached inode. Preserve captured identity, but
+ * update synthetic inode numbers for getattr's generic_fillattr path. */
 void isolview_inode_sync(struct iso_node *node)
 {
 	struct inode *inode;
@@ -208,10 +208,10 @@ static int isolview_permission(struct user_namespace *mnt_userns,
 	return ret;
 }
 
-/* A② serve-typed（SOCK/FIFO）：stat 型字保真，无内容面/无变异面。
- * open 恒 -ENXIO——socket 与真机同貌；fifo 无端时 O_NONBLOCK 形态同貌，
- * 阻塞形态以 ENXIO 代防挂死（冻结件永无对端）。setattr 走 VFS
- * simple_setattr 回落（chmod 内存态，近真机）。 */
+/* Snapshot sockets and FIFOs retain their type but have no live peer.
+ * Return -ENXIO on open, including blocking FIFO opens that would otherwise
+ * wait forever. The VFS falls back to simple_setattr for metadata changes,
+ * so chmod affects only the in-memory inode. */
 static int isolview_special_open(struct inode *inode, struct file *file)
 {
 	return -ENXIO;
@@ -337,7 +337,7 @@ static const char *iso_link_target(struct iso_node *node,
 			return name;
 		}
 	}
-	/* 拿不到目标就报错，绝不回落空串假链接（A30②） */
+	/* Propagate the error instead of returning an empty link target. */
 	return node->obj->target ? node->obj->target : ERR_PTR(-ENOENT);
 }
 
@@ -369,14 +369,14 @@ static const char *isolview_get_link(struct dentry *dentry, struct inode *inode,
 }
 
 /*
- * VFS 两口分工：readlink() 走 .readlink，路径解析走 .get_link。
- * procfs 的 .get_link 用 nd_jump_link（只在 nameidata 上下文安全），
- * readlink() 场景无 nameidata，落到它会解引用空指针。委托件 readlink
- * 直接走 VFS 通用口 vfs_readlink（带真 dentry，proc_get_link 内部按
- * dentry->d_sb 推 pid ns，传视图 dentry 会取到 isolview 的 sb；procfs
- * 自带 .readlink，kernfs 落 i_link/get_link 纯串口）。冻结件与 get_link
- * 同源（iso_link_target），不再 -EINVAL——两口伺服不同串即可被
- * ls/readlink 与 follow 互证为假。
+ * The VFS calls .readlink for readlink() and .get_link for path walks.
+ * procfs .get_link uses nd_jump_link, which requires a nameidata context.
+ * Calling it directly from readlink() would dereference a NULL pointer.
+ * Pass the backing dentry to vfs_readlink so proc_get_link can derive the
+ * PID namespace from the procfs superblock. A view dentry has the wrong sb.
+ * procfs supplies .readlink, while kernfs can return a string via i_link
+ * or get_link. For frozen links, use iso_link_target for both operations
+ * so readlink and path traversal agree on the target.
  */
 static int isolview_readlink(struct dentry *dentry, char __user *buf,
 			     int buflen)
@@ -392,7 +392,7 @@ static int isolview_readlink(struct dentry *dentry, char __user *buf,
 	if (node->obj->fwd_state == FWD_LIVE) {
 		struct path fp;
 
-		/* fwd_get 持引用采样（A）：vfs_readlink 期间绑定稳 */
+		/* Pin the binding with fwd_get across vfs_readlink. */
 		if (!fwd_get(node->obj, &fp))
 			return -EINVAL;
 		if (!fp.dentry->d_inode) {
@@ -421,11 +421,11 @@ const struct inode_operations isolview_symlink_inode_ops = {
 };
 
 /*
- * 复验：FWD_LIVE 节点的标签 = 所属任务的当前上下文（procfs pid_revalidate
- * 同款，fs/proc/base.c 经 pid_update_inode -> security_task_to_inode）。
- * inode 的 isec->sid 首次初始化后不再跟域变（zygote -> untrusted_app），
- * 不复验则 app 连自己 /proc/<pid> 都 search 不了（/proc/self/exe 等全
- * EACCES）。任务死则返 0 作废 dentry，与真机死 pid 查无同向。
+ * Refresh the label of a live PID inode from the task's current context,
+ * as procfs does via pid_revalidate, pid_update_inode and security_task_to_inode.
+ * A cached isec->sid can outlive a domain transition from zygote to untrusted_app.
+ * A stale label can deny the app search access to its own /proc/<pid> and
+ * cause EACCES on /proc/self/exe. Invalidate the dentry if the task is gone.
  */
 static int isolview_d_revalidate(struct dentry *dentry, unsigned int flags)
 {
@@ -434,11 +434,11 @@ static int isolview_d_revalidate(struct dentry *dentry, unsigned int flags)
 	struct task_struct *task;
 
 	/*
-	 * RCU 道直通：冻结件与非 pid 转发件身份不变，缓存有效性无需
-	 * 重量级复验，返 1 让路径行走留在 lookup_fast/RCU 快速道（原先
-	 * 无条件 -ECHILD 把视图所有行走踢出 RCU，每组件多付 ref-walk）。
-	 * pid 转发件需任务查验并写 inode 标签（不可在 RCU 下做），退回
-	 * ref-walk 慢道。负项语义与 ref-walk 同（恒有效）。
+	 * Frozen entries and non-PID forwards have stable identities. Keep them
+	 * on the lookup_fast RCU path instead of forcing a ref-walk per component.
+	 * PID forwards must check the task and update the inode label, so they
+	 * need a ref-walk. Negative dentries remain valid in either walk mode.
+	 * Return -ECHILD only when revalidation needs the slow path.
 	 */
 	if (flags & LOOKUP_RCU) {
 		inode = d_inode_rcu(dentry);
@@ -491,10 +491,10 @@ static int isolview_d_revalidate(struct dentry *dentry, unsigned int flags)
 		return 0;
 	}
 	security_task_to_inode(task, inode);
-	/* 真 inode 同样保鲜：fwd_lookup 经 lookup_one_len 对真父目录做
-	 * MAY_EXEC（fs/namei.c lookup_one_common），真标签定格在 setcon 期
-	 * 则在此误拒。同一 LSM 钩子、同一语义（标签=任务当前上下文），
-	 * 与 procfs pid_update_inode 同源。fwd_get 持引用采样（A）。 */
+	/* Refresh the backing inode as well. lookup_one_len checks MAY_EXEC
+	 * on the backing parent in lookup_one_common. A stale label from setcon
+	 * could deny this lookup. Pin the binding with fwd_get and use the same
+	 * LSM hook as procfs pid_update_inode to apply the current task context. */
 	{
 		struct path fp;
 
@@ -511,7 +511,7 @@ static int isolview_d_revalidate(struct dentry *dentry, unsigned int flags)
 
 static void isolview_d_release(struct dentry *dentry)
 {
-	/* P1 面生命周期：dentry 死期收捕获面（与 fd 读的文件引用并行存活） */
+	/* Release captured metadata with the dentry. Open files hold their own refs. */
 	if (dentry->d_fsdata) {
 		dput(dentry->d_fsdata);
 		dentry->d_fsdata = NULL;
@@ -561,9 +561,9 @@ static int isolview_iget_set(struct inode *inode, void *data)
 	return 0;
 }
 
-/* A6 卫生账：evict 即清——inode 亡时撤 obj->inode（否则悬垂：
- * 覆盖 rename 的 d_delete→iput 后无人清，早释判据与 inode_sync 面
- * 都可能踩到陈尸）。 */
+/* Clear obj->inode on eviction. After a replacing rename, d_delete may
+ * drop the last inode reference. Leaving the pointer in place would let
+ * early release checks or inode sync access a freed inode. */
 void isolview_evict_inode(struct inode *inode)
 {
 	struct iso_object *obj = iso_inode_obj(inode);
@@ -595,8 +595,8 @@ void isolview_evict_inode(struct inode *inode)
 	iso_obj_put_inode(obj);
 }
 
-/* maps(/proc/self/maps) 读 i_sb->s_dev（sb 级），看不见 getattr 涂装。
- * 对 isolview inode 改读 node->obj->dev，与 stat 同源，避免自相矛盾。 */
+/* /proc/self/maps normally reads i_sb->s_dev directly. Use the per-node
+ * device for isolview inodes so maps and stat report the same value. */
 dev_t isolview_inode_dev(struct inode *inode)
 {
 	struct iso_node *node;
@@ -656,7 +656,7 @@ static void isolview_inode_fill(struct inode *inode, struct iso_node *node)
 	} else if (S_ISLNK(node->obj->mode)) {
 		inode->i_op = &isolview_symlink_inode_ops;
 	} else if (S_ISSOCK(node->obj->mode) || S_ISFIFO(node->obj->mode)) {
-		/* A② serve-typed：按型伺服（stat 保真），open ENXIO */
+		/* Preserve the type for stat and fail open with -ENXIO. */
 		inode->i_op = &isolview_special_inode_ops;
 		inode->i_fop = &isolview_special_ops;
 	} else if ((S_ISCHR(node->obj->mode) || S_ISBLK(node->obj->mode)) &&
@@ -669,9 +669,9 @@ static void isolview_inode_fill(struct inode *inode, struct iso_node *node)
 	} else {
 		inode->i_op = &isolview_file_inode_ops;
 		inode->i_fop = &isolview_file_ops;
-		/* 映射委托：delta/FWD 件直用真实文件页缓存（方案 B）。
-		 * 不变量：i_mapping->host 永不外泄到用户态。
-		 * 持引用采样（A）：映射源 dentry 在采样期间稳。 */
+		/* Delta and forwarded files share the backing page cache.
+		 * Never expose i_mapping->host to userspace. Pin the source
+		 * dentry while sampling its mapping. */
 		{
 			struct dentry *bd = delta_dget(node->obj);
 			struct path fp;
@@ -722,11 +722,11 @@ struct inode *isolview_iget(struct super_block *sb, struct iso_node *node)
 	return inode;
 }
 
-/* D4 face 变体：iget5 缓存即注册表——test 比对 (face_idx, tgid,
- * start_time) 三元身份（face_iget_test），命中即共享同一 per-task
- * inode；miss 时 set 挂上变体 node（iget5 语义：命中时 data 不被
- * set 消费，调用方释放 spare 变体）。evict 释放变体（生命周期=
- * inode），与 iget 由 inode 缓存锁天然串行，无独立锁面。 */
+/* Use the iget5 cache as the registry for per-task variants. Match
+ * (face_idx, tgid, start_time) in face_iget_test to share an inode.
+ * Only a miss calls the set callback and consumes the spare node.
+ * The caller frees unused spares. Eviction frees the attached variant.
+ * The inode cache lock serializes lookup and eviction. */
 static int face_iget_test(struct inode *inode, void *data)
 {
 	struct iso_node *n = iso_inode_node(inode);
@@ -760,12 +760,12 @@ struct inode *isolview_face_iget(struct super_block *sb, struct iso_node *node)
 		return ERR_PTR(-ENOMEM);
 	}
 	if (!(inode->i_state & I_NEW)) {
-		/* 命中：spare 变体未被挂用，释放 */
+		/* Cache hit. The set callback did not consume the spare. */
 		iso_face_node_free(node);
 		return inode;
 	}
 	isolview_inode_fill(inode, node);
-	/* D4 出生口：SID/label = 任务上下文（A① 刷移驻出生点，运行期零写） */
+	/* Set the SID from the task context at creation and leave it unchanged. */
 	isolview_face_born(node);
 	unlock_new_inode(inode);
 	return inode;

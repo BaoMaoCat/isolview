@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # IsolView: Android kernel-level filesystem view isolation
 # Copyright (C) 2026 BaoMaoCat
-# 从策略表和采集清单生成 serve_list。
-# L = serve_policy.tsv（R 规则扫表 + M 固定根，去重）；F = serve_frozen_F.txt（钉死数据）
-# 用法：sh t132_wl_gen.sh [apply]   默认只生成+集合比对；apply 才覆盖 serve_list.txt
-# F 使用随附的冻结路径清单：当前 probe_list 只覆盖原始样本的子集。
+# Generate serve_list from the policy and capture inventory.
+# Deduplicate L entries from R matches and fixed M roots in serve_policy.tsv.
+# sh t132_wl_gen.sh [apply] generates and compares sets. Only apply replaces serve_list.txt.
+# Use serve_frozen_F.txt for F entries because probe_list covers only part of the original sample.
 P=/data/local/tmp/cap
 POL=$P/serve_policy.tsv
 FF=$P/serve_frozen_F.txt

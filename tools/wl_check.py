@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # IsolView: Android kernel-level filesystem view isolation
 # Copyright (C) 2026 BaoMaoCat
-"""wl_check.py — 白名单单源化对账器（2026-11-18）
+"""Check the allowlist against its source policy.
 
-对账三件事：
-  1. snapcopy.c FORGE_PATHS == serve_policy.tsv 的 I 行集合
-  2. serve_policy.tsv 的 R/M 行无重复、正则可编译
-  3. （可选）设备 serve_list.txt 的 L 固定根 ⊆ M 行集合——传入本地副本路径
+Compare snapcopy.c FORGE_PATHS with the I rows in serve_policy.tsv.
+Check R and M rows for duplicates and validate the regular expressions.
+Optionally check that fixed L roots in a device copy of serve_list.txt
+are covered by M rows.
 
-用法：
-  python3 wl_check.py [serve_list.txt 副本]
-退出码：0=全绿；1=有漂移（明细打 stdout）
+Usage: python3 wl_check.py [local-copy-of-serve_list.txt]
+Exit with 0 on success or 1 on drift. Diagnostics go to stdout.
 """
 import re
 import sys
@@ -80,7 +79,7 @@ def main():
         manual = set(pol["M"])
         l_lines = {ln.split(" ", 1)[1].strip() for ln in sl.read_text(encoding="utf-8").splitlines()
                    if ln.startswith("L ")}
-        # 固定根（含 / 的非正则特征路径）必须有 M 行；逐文件 L 由 R 规则覆盖，不在此查
+        # Check fixed roots against M rows. R rules cover individual L files separately.
         for p in sorted(l_lines):
             if p in manual:
                 continue

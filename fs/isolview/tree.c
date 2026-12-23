@@ -73,11 +73,11 @@ static char *iso_unescape(const char *in, size_t len)
 
 /* ---------- tree ---------- */
 
-/* 锁内 rb 遍历（M5fix-1）：调用方持 tree_lock，或装载/teardown 单线程期。 */
-/* ---------- D8-B: casefold 门控归一 ----------
- * 宿主 f2fs encoding=UTF-8 只在 casefold 目录归一（Default_Ignorable
- * 剥除，U+200B 等）。视图对齐：casefold 目录用 utf8_strncasecmp，否则 strcmp。
- * casefold 态懒探测（live inode IS_CASEFOLDED），可睡眠——锁外调用。 */
+/* Traverse under tree_lock except during serial load and teardown. */
+/* Match the host's UTF-8 f2fs policy. Only casefolded directories
+ * ignore Default_Ignorable characters such as U+200B. Compare names
+ * with utf8_strncasecmp there and strcmp elsewhere. Lazy detection
+ * via IS_CASEFOLDED on the live inode can sleep, so probe outside locks. */
 static void iso_dir_probe_casefold(struct iso_node *dir)
 {
 	struct isolview_backend *be = iso_backend(dir);
@@ -86,7 +86,7 @@ static void iso_dir_probe_casefold(struct iso_node *dir)
 
 	if (dir->obj->casefold)
 		return;
-	/* 实例面恒归一（FUSE 手动标记，D8-B） */
+	/* Honor the explicit instance-wide FUSE setting. */
 	if (be->casefold_default) {
 		dir->obj->casefold = 2;
 		return;
@@ -110,7 +110,7 @@ static void iso_dir_probe_casefold(struct iso_node *dir)
 	}
 	kfree(prel);
 
-	/* FUSE 面全量 casefold（实测：daemon/FUSE 归一），自动标记 */
+	/* Automatically enable casefolding for FUSE as observed on the device. */
 	if (lp.mnt->mnt_sb->s_magic == FUSE_SUPER_MAGIC) {
 		dir->obj->casefold = 2;
 		path_put(&lp);
@@ -155,13 +155,13 @@ static int iso_name_cmp_map(struct unicode_map *um, const char *n1,
 	return utf8_strncasecmp(um, &q1, &q2);
 }
 
-/* D10-fix：归一碰撞判定（真机 f2fs 同名语义）。casefold 目录下，与存活
- * 子名「归一等价」（大小写 + Default_Ignorable 折叠）即同名——建名族
- * 必须 -EEXIST，否则视图会造出真机不存在的第二节点（foo/Foo、
- * foo/ZWSP-foo 实测分歧）。字节等价由 iso_node_find_raw 判（byte
- * miss 后才进这里）；GONE/ABSENT 名死可复用，不参与碰撞（000A
- * revive 复建不受影响）。unicode map 预载在锁外（utf8_load 可睡眠），
- * 锁内仅 utf8_strncasecmp（不睡）；rb 遍历与变异同锁（M5fix-1）。 */
+/* Match f2fs collision rules after iso_node_find_raw misses an exact name.
+ * In a casefolded directory, reject creation with -EEXIST if a live child
+ * matches after folding case and ignoring Default_Ignorable characters.
+ * Otherwise foo, Foo and a ZWSP-prefixed foo could become separate nodes.
+ * Ignore GONE and ABSENT entries so their names can be reused.
+ * Load the Unicode map before locking since utf8_load can sleep. Only
+ * run utf8_strncasecmp under the lock shared with tree updates. */
 struct iso_node *iso_name_collides(struct isolview_info *info,
 			      struct iso_node *dir, const char *name)
 {
@@ -206,8 +206,8 @@ static struct iso_node *iso_node_find_raw(struct iso_node *dir,
 {
 	struct rb_node *n;
 
-	/* D8-fix: byte-exact 查找, raw_name 独立追踪（ZWSP 变体不并入）。
-	 * 归一由 live fs (f2fs casefold) 做, 节点各持原名供权限判定。 */
+	/* Keep byte-exact names, including ZWSP variants, for permission
+	 * checks. Leave normalization to the live filesystem. */
 	n = dir->obj->children.rb_node;
 	while (n) {
 		struct iso_node *s = rb_entry(n, struct iso_node, rb);
@@ -228,11 +228,11 @@ struct iso_node *iso_node_find(struct iso_node *dir, const char *name)
 	struct isolview_info *info = iso_backend(dir)->info;
 	struct iso_node *node;
 
-	/* 懒探测 casefold（可睡眠，锁外） */
+	/* Probe outside the lock since this can sleep. */
 	iso_dir_probe_casefold(dir);
-	/* M2：children 随身份体共享，别名目录直查即中，委托消亡。
-	 * M5fix-1：rb 遍历与 insert/drop 的 rb 变异同锁（共享 dir 锁下
-	 * 并发 lookup 可同树读写，dir 锁消不掉）。 */
+	/* Directory aliases share their object's children. Parallel lookups
+	 * under a shared directory lock can also modify the tree, so use
+	 * the same lock for traversal, insertion and removal. */
 	spin_lock(&info->tree_lock);
 	node = iso_node_find_raw(dir, name);
 	spin_unlock(&info->tree_lock);
@@ -308,17 +308,17 @@ char *iso_node_rel_dup(struct iso_node *node)
 	return iso_rel_snapshot(node, NULL);
 }
 
-/* 身份体摘链：持 tree_lock（链变异锁内，M5fix-1）。 */
+/* Caller holds tree_lock while unlinking the object. */
 static void iso_obj_unchain(struct iso_object *obj)
 {
 	list_del(&obj->link);
 }
 
-/* 身份体释放（含睡眠型解绑）：锁外调用——path_put/dput 可睡眠。
- * 别名持共享体时不经此路（home 不早释，drop 只在 nlinks==1 收）。 */
+/* Release outside tree_lock since path_put and dput can sleep.
+ * Drop frees an object only at its last link, never while aliases remain. */
 static void iso_obj_release(struct iso_object *obj)
 {
-	/* 守恒式：fwd.dentry 非空 ⟺ 持有引用要放 */
+	/* A non-NULL dentry holds a reference. */
 	if (obj->fwd.dentry)
 		path_put(&obj->fwd);
 	kfree(obj->target);
@@ -515,9 +515,9 @@ static bool iso_private_leaf(struct iso_node *node)
 	       !obj->detached_children;
 }
 
-/* 路径边单收（link/name/node）：持 tree_lock——摘链锁内，kfree 自旋安全。
- * 身份体不经此路——drop 早释锁内摘链、锁外 iso_obj_free；umount 由
- * obj 平铺链收（两平铺收）。 */
+/* Free just the node and name under tree_lock. kfree cannot sleep.
+ * Drop unlinks the object under lock and frees it after unlocking.
+ * Unmount walks the separate object list. */
 static void iso_node_free(struct iso_node *node)
 {
 	list_del(&node->link);
@@ -532,7 +532,7 @@ static struct iso_node *iso_node_insert(struct isolview_backend *be,
 	struct rb_node **p, *q = NULL;
 	struct iso_node *s, *node;
 
-	/* 先分配后入链（M5fix-1）：锁内禁睡眠，alloc 恒在锁外 */
+	/* Allocate before taking the spinlock to link the node. */
 	node = kzalloc(sizeof(*node), GFP_KERNEL);
 	if (!node)
 		return NULL;
@@ -548,10 +548,10 @@ static struct iso_node *iso_node_insert(struct isolview_backend *be,
 		return NULL;
 	}
 	node->parent = parent;
-	node->obj->dev = parent ? parent->obj->dev : 0;	/* delta 新件随父归属 */
-	/* D10c：casefold 出生即随父（f2fs 子目录继承 encoding 语义）。
-	 * 懒探测的坏首访会被永久缓存（casefold 一锤定音），新生子树的
-	 * 归一碰撞判定随之失明——出生涂装从根上绕开探测缓存。 */
+	node->obj->dev = parent ? parent->obj->dev : 0;	/* Inherit the parent device. */
+	/* Inherit casefolding like an f2fs subdirectory. A failed first
+	 * probe would otherwise cache a negative result permanently and
+	 * disable folded-name collision checks across the new subtree. */
 	if (parent && iso_backend(parent) == be)
 		node->obj->casefold = parent->obj->casefold;
 	node->obj->children = RB_ROOT;
@@ -575,7 +575,7 @@ static struct iso_node *iso_node_insert(struct isolview_backend *be,
 				p = &q->rb_right;
 			else {
 				spin_unlock(&info->tree_lock);
-				/* dup：shell 未入链，原样释放 */
+				/* Duplicate. Free the unlinked node. */
 				kfree(node->name);
 				kfree(node->obj);
 				kfree(node);
@@ -599,10 +599,10 @@ struct iso_node *iso_node_attach(struct iso_node *parent, const char *name)
 	return iso_node_insert(iso_backend(parent), parent, name);
 }
 
-/* F5 rename：node 从 (old parent, old name) 挂到 (np, new_name)——
- * 单 node 语义（同 ino 延续，与真机 d_move 对齐）。目标位必须空
- * （覆盖目标由调用方先摘）。alloc 先行：失败树不动。rel 惰性：
- * 只动 parent/name 两字段，子树零重算（F5 级联债消亡）。 */
+/* Move this node to (np, new_name), keeping its inode as d_move does.
+ * The caller must detach any existing target first. Allocate before
+ * changing the tree so failure leaves it intact. Relative paths are
+ * built lazily, so only the parent and name change. */
 int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 		   const char *new_name)
 {
@@ -612,7 +612,7 @@ int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 	char *nname;
 
 	np = np->obj->home;
-	nname = kstrdup(new_name, GFP_KERNEL);	/* alloc 锁外（M5fix-1） */
+	nname = kstrdup(new_name, GFP_KERNEL);	/* Allocate outside tree_lock. */
 	if (!nname)
 		return -ENOMEM;
 	spin_lock(&info->tree_lock);
@@ -643,17 +643,17 @@ int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 	return 0;
 }
 
-/* F5 rename 覆盖目标 / 半成品回滚：摘树让位。早释条件 = nlinks==1（无别名）
- * 且所有代际 inode 均已回收且无子树；否则标死留活（unlinked-but-open / 非空防御 /
- * 别名存活——home 不早释，A2 共享体搁浅 UAF 候选关闭）。标死件挂 node
- * 平铺链，umount 平铺收必达（旧树遍历收不到 rb_erase 后的僵尸边，
- * 「umount 收尸」自此与实现相符）。 */
-/* 名亡唯一口（D1 口径：名边归名、体归体、home=拥有者标签）。
- *   别名/硬链接余名 → 消本名边，obj 不动（home 仅移交）
- *   末名+inode      → 僵尸 GONE（keep_in_tree 伺服 revive/僵尸 fd）
- *   末名+无引用      → 释放 obj
- * keep_in_tree：unlink 末名留树伺服 000A revive；drop（rename 覆盖/
- * 回滚）彻底消名。判断只在此一处，调用方不重复。 */
+/* Detach a rename victim or roll back a partial insertion. Only free
+ * an object immediately if it has no aliases, no remaining inodes of
+ * any generation and no children. Retained nodes stay on the flat list
+ * so unmount can reach them even after rb_erase. This also protects
+ * open files and objects still shared by aliases. */
+/* Centralize name removal and home transfer here.
+ *   Other names remain: remove only this link and transfer home if needed.
+ *   Last name with a live inode: retain the binding for open files.
+ *   Last name without references or children: free the object.
+ * keep_in_tree allows reuse of the last unlinked name. Rename replacement
+ * and rollback remove it from the tree entirely. */
 void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 {
 	struct iso_object *obj = node->obj;
@@ -662,7 +662,7 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 
 	spin_lock(&info->tree_lock);
 	if (node != obj->home || obj->nlinks > 1) {
-		/* 别名 或 硬链接余名仍在：只消本名边，共享体不动 */
+		/* Another link still references this object. Remove only this name. */
 		if (node == obj->home) {
 			struct iso_node *it, *other = NULL;
 
@@ -700,11 +700,11 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 		iso_obj_unchain(obj);
 		free_obj = true;
 	} else if (READ_ONCE(obj->delta_d) || READ_ONCE(obj->state) == NODE_GONE) {
-		/* 僵尸（#20）：名死绑定活，delta_d 留给 fd 伺服。
-		 * GONE 写走 node_kill（bind_lock 口径），不在此裸写 state。 */
+		/* Keep delta_d for open files after unlink. Mark the object
+		 * GONE through node_kill so bind_lock protects the change. */
 		if (!keep_in_tree) {
 			rb_erase(&node->rb, &node->parent->obj->children);
-			/* node 留 info->nodes 平铺链，umount 收 */
+			/* Keep on info->nodes for unmount. */
 		}
 		spin_unlock(&info->tree_lock);
 		node_kill(node);
@@ -712,18 +712,18 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 	}
 	spin_unlock(&info->tree_lock);
 	if (free_obj)
-		iso_obj_free(obj);	/* 睡眠型解绑，锁外（M5fix-1） */
+		iso_obj_free(obj);	/* Release outside the lock. This can sleep. */
 }
 
 void iso_node_drop(struct iso_node *node)
 {
-	/* rename 覆盖/半成品回滚：彻底消名（不留 revive 口） */
+	/* Rename replacement and rollback leave no name to revive. */
 	iso_name_dead(node, false);
 }
 
-/* 运行期别名（硬链接同构）：D1 口径——node 持路径边、obj 归 home、
- * nlinks 计名。插入新名→弃空壳 obj→挂共享体→nlinks++。
- * 仅对新名调用（VFS ->link 保证负 dentry）；装载期走 iso_make_alias。 */
+/* Create a runtime alias like a hard link. Insert a new node, discard
+ * its empty object, share the target object and increment nlinks.
+ * VFS ->link supplies a negative dentry. Use iso_make_alias at load time. */
 struct iso_node *iso_node_alias(struct isolview_info *info,
 				struct iso_node *parent, const char *name,
 				struct iso_node *target)
@@ -749,13 +749,13 @@ struct iso_node *iso_node_alias(struct isolview_info *info,
 	return node;
 }
 
-/* D1 双别名：把 (parent, name) 挂成 target 的第二条路径（别名链接）。
- * M2：别名与规范节点共享同一身份体（21 项快照消亡）——children/inode/
- * delta_d/label/fwd 天然同体。身份体归规范节点收（node == obj->home），
- * 别名链接只持路径边（node != obj->home）；drop 别名只消名不伤身份。
- * 双名经共享生命周期态同死（角例，真机挂载点 rmdir=EBUSY
- * 不可观测，保留）。假设：make_alias 只对新名字调用（install_data_aliases
- * 对既有行早退），接管既有节点的 obj 置换不可达。 */
+/* Add (parent, name) as another path to target. Both links share the
+ * same children, inode, delta_d, label and forwarding state. The home
+ * link is node == obj->home. Dropping an alias removes just its name.
+ * Both names observe the same object lifetime, though rmdir on a real
+ * mount point returns EBUSY before this matters. Only call this for
+ * new names. iso_install_data_aliases skips existing entries so we
+ * never replace an existing object's identity. */
 static struct iso_node *iso_make_alias(struct iso_node *parent, const char *name,
 				       struct iso_node *target)
 {
@@ -768,8 +768,8 @@ static struct iso_node *iso_make_alias(struct iso_node *parent, const char *name
 	}
 	target = target->obj->home;
 	if (node->obj != target->obj) {
-		/* insert 出生的空壳弃掉，改持共享体（快照语义消亡）。
-		 * 装载期单线程豁免持锁（不变式），unchain 仍照做。 */
+		/* Replace the new empty object with the shared one. Unlink
+		 * it even during single-threaded load when no lock is needed. */
 		iso_obj_unchain(node->obj);
 		iso_obj_free(node->obj);
 		node->obj = target->obj;
@@ -778,8 +778,8 @@ static struct iso_node *iso_make_alias(struct iso_node *parent, const char *name
 	return node;
 }
 
-/* 绝对路径定位：仅查不建（D-3 缺段即 NULL，不发明中间节点）。
- * scope 前缀剥离后逐段 find_raw。 */
+/* Strip the scope prefix and look up each component with find_raw.
+ * Return NULL on a miss without creating intermediate nodes. */
 struct iso_node *iso_find_abs(struct iso_node *root, const char *scope,
 				     const char *abspath)
 {
@@ -812,10 +812,10 @@ struct iso_node *iso_find_abs(struct iso_node *root, const char *scope,
 	return cur;
 }
 
-/* D1：/data/user/0 与 /data/data 是同一 inode 的 bind 双名。
- * 采集行已在 iso_parse_e 折叠成单树；此处补挂第二条路径链接。
- * F1 别名目标=/data/data 节点；F2 /data/user 只查不涂（真节点身份不动）；
- * F3 两路径组件必须真实存在，缺任一静默不装（绝不发明 /user）。 */
+/* Android bind mounts expose the same inode at /data/user/0 and
+ * /data/data. iso_parse_e already merged both paths into one tree.
+ * Add a link to /data/data without changing the identity of /data/user.
+ * Skip the alias if either node is absent. Never synthesize /data/user. */
 static int iso_install_data_aliases(struct isolview_info *info)
 {
 	struct iso_node *root = info->root;
@@ -840,10 +840,10 @@ void isolview_tree_free(struct isolview_info *info)
 	struct iso_node *node, *nnode;
 	struct iso_object *obj, *nobj;
 
-	/* 两平铺收：路径层（info->nodes）与身份层（info->objects）各走平铺链。
-	 * 递归 free_all 与别名守卫（children 共享双走 = UAF/双放）一并退役；
-	 * drop 标死的僵尸边挂 node 链，umount 必达。teardown 单线程豁免
-	 * 持锁（put_super 不变式），摘链仍照做（防二次 tree_free 走悬挂头）。 */
+	/* Walk the node and object lists separately. Recursing through shared
+	 * children could free them twice and miss detached nodes. put_super
+	 * runs without concurrent users, but still unlink each entry so a
+	 * second call to tree_free cannot follow a stale list head. */
 	list_for_each_entry_safe(node, nnode, &info->nodes, link)
 		iso_node_free(node);
 	list_for_each_entry_safe(obj, nobj, &info->objects, link) {
@@ -864,7 +864,7 @@ struct iso_row {
 	char t;
 	char *path;	/* unescaped */
 	char *target;	/* unescaped or NULL */
-	char *label;	/* u:object_r:...:s0（§1.6 R2）或 NULL */
+	char *label;	/* u:object_r:...:s0 or NULL */
 };
 
 static void iso_row_release(struct iso_row *r)
@@ -971,7 +971,7 @@ static int iso_tok_int(char **cur, int *dst)
 	return 0;
 }
 
-/* ---------- dev map (D-12 per-mount 归属) ----------
+/* ---------- Map devices by mount ----------
  *
  * The view flattens many real filesystems into one superblock, so
  * i_sb->s_dev is the instance's M-row dev and is wrong for nodes that
@@ -1217,7 +1217,7 @@ static int isolview_devmap_load(struct isolview_snapshot *snap, const char *path
 		if (nl)
 			*nl = '\0';
 
-		/* mountinfo 前 6 字段位置固定（optional fields 在其后）：
+		/* The first six mountinfo fields precede all optional fields:
 		 * 0=mount_id 1=parent 2=maj:min 3=root 4=mount_point 5=mount_opts */
 		cur = p;
 		mp = NULL;
@@ -1281,7 +1281,7 @@ static int isolview_devmap_load(struct isolview_snapshot *snap, const char *path
 		mbuf = NULL;
 	}
 
-	/* 最长前缀优先：sort by descending path length */
+	/* Sort by descending path length for longest-prefix matching. */
 	for (i = 1; i < snap->ndevmap; i++) {
 		struct isolview_devent key = snap->devmap[i];
 		int j = i - 1;
@@ -1553,8 +1553,8 @@ iso_backend_for_path(struct isolview_info *info, const char *path)
 /* returns 0 (row parsed), 1 (skip: outside scope), negative (error).
  * @esc is a caller-owned 4096B scratch (kmalloc(4096) in tree_load;
  * 4K buffers stay off the stack: FRAME_WARN).  Row versions: v1 (no
- * blocks/nid), v2 (+blocks), v3 (+nid = erofs content id; 实测 mkfs
- * nid != 源 ino，显式携带). */
+ * blocks/nid), v2 (+blocks), v3 (+nid = EROFS content ID, stored
+ * explicitly because mkfs can assign a different ID from the source ino). */
 static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 		       struct iso_row *r, char *esc)
 {
@@ -1579,11 +1579,11 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 	    iso_tok_u64(&cur, &r->ino) ||
 	    iso_tok_u64(&cur, &r->size))
 		return -EINVAL;
-	/* 伺服集白名单（#25；A② serve-typed 放宽）：类型真源是 mode 的
-	 * S_IFMT，不信类型字标签。七型伺服：五型（REG/DIR/LNK/CHR/BLK）
-	 * 全量 + SOCK/FIFO 按型伺服（stat 保真——T0 瞬态件呈现语义；
-	 * open 恒 -ENXIO，见 isolview_special_open）。mode=0/未知型仍拒
-	 * （损坏行响亮失败，不静默）。 */
+	/* Determine type from mode & S_IFMT, never the textual type column.
+	 * Accept REG, DIR, LNK, CHR and BLK, plus SOCK and FIFO for faithful
+	 * stat results on transient snapshot entries. Opening the latter two
+	 * returns -ENXIO via isolview_special_open. Reject zero mode and
+	 * unknown types so corrupt rows fail explicitly. */
 	switch (r->mode & S_IFMT) {
 	case S_IFREG:
 	case S_IFDIR:
@@ -1614,10 +1614,10 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 	if (!r->path)
 		return -ENOMEM;
 
-	/* Android 包数据双名折叠（D1）：/data/user/0 与 /data/data 是同一
-	 * inode 的 bind 双名（真机同 ino 必互见）。路径解析前折进规范路径，
-	 * 使 base 行不可能造出两棵独立子树；第二条名字由
-	 * iso_install_data_aliases 以别名链接补挂。 */
+	/* Fold /data/user/0 into /data/data before path resolution. The two
+	 * bind paths refer to the same inode and must share one subtree even
+	 * when captured separately. iso_install_data_aliases adds the second
+	 * link after loading the canonical tree. */
 	if (!strncmp(r->path, "/data/user/0", 12) &&
 	    (r->path[12] == '\0' || r->path[12] == '/')) {
 		char *canon = kasprintf(GFP_KERNEL, "/data/data%s",
@@ -1631,7 +1631,7 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 		r->path = canon;
 	}
 
-	/* 可选 label 列（rdev 后、target 前）：u: 开头 token（§1.6 R2） */
+	/* Optional u: label between rdev and target. */
 	{
 		char *lp = cur;
 		size_t ll;
@@ -1647,8 +1647,8 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 		}
 	}
 
-	/* 跟 mode 走（#25）：类型字冗余列无行为权，target 解析以
-	 * 实体类型为准（t='l'+mode=非LNK 的 target 注入面随之关闭） */
+	/* Parse the target only if mode identifies a symlink. A stray
+	 * type letter 'l' must not supply a target for another file type. */
 	if (S_ISLNK(r->mode)) {
 		char *tp = cur;
 
@@ -1669,7 +1669,7 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 }
 
 /* resolve the node for a row path under the scope root.  Intermediates
- * must already have rows (D-3: 缺采集项 = 条目不进树，禁止发明);
+ * must already have rows. Skip paths with missing ancestors since
  * only the final component may be created. */
 static struct iso_node *iso_resolve(struct isolview_backend *be,
 				    struct iso_node *root, const char *path,
@@ -1741,7 +1741,7 @@ static void iso_paint(struct iso_node *node, struct iso_row *r)
 	node->obj->mask = r->mask;
 	node->obj->attr = r->attr;
 	node->obj->amask = r->amask;
-	/* 采集口：attr bit30 = FS_CASEFOLD_FL（f2fs 自动，D8-B） */
+	/* Captured attribute bit 30 is FS_CASEFOLD_FL on f2fs. */
 	if (r->attr & (1ULL << 30))
 		node->obj->casefold = 2;
 	node->obj->rdev_major = r->rdev >> 20;
@@ -1749,7 +1749,7 @@ static void iso_paint(struct iso_node *node, struct iso_row *r)
 	kfree(node->obj->target);
 	node->obj->target = r->target;
 	r->target = NULL;
-	/* T0 捕获标签：身份冻结源（iso_label_take 接管行串所有权） */
+	/* iso_label_take owns the captured label and freezes its source. */
 	iso_label_take(node, r->label, ISO_LABEL_T0);
 	r->label = NULL;
 }
@@ -1972,10 +1972,10 @@ static bool iso_face_override(const struct isolview_snapshot *snap,
 	return false;
 }
 
-/* serve_list L 项物化：清单即树的输入（与表行同级，出生即定）。
- * 每条确保节点存在（缺则建，中间段须有行——D-3 禁发明）、绑真、
- * 取真 SID 标签（行缺失根无采集标签时）、标 FWD_LIVE。
- * 装载后单遍执行，唯一盖章点；子树经 try_fwd 级联跟随。 */
+/* Process serve_list L rows once after loading the tree. Create missing
+ * leaves only under existing ancestors. Bind the real path, obtain its
+ * SID label if no captured root label exists and mark it FWD_LIVE.
+ * try_fwd propagates forwarding to descendants. */
 int isolview_serve_pass(struct isolview_info *info)
 {
 	const struct isolview_snapshot *snap = info->snapshot;
@@ -2010,7 +2010,7 @@ int isolview_serve_pass(struct isolview_info *info)
 			node = iso_node_find(cur, seg);
 			if (!node) {
 				if (next && *next) {
-					/* 中间段缺行：D-3 禁发明 */
+					/* Never invent missing parents. */
 					pr_err("isolview: serve mid-miss: %s\n", path);
 					ok = false;
 					break;
@@ -2026,7 +2026,7 @@ int isolview_serve_pass(struct isolview_info *info)
 		}
 		kfree(buf);
 		if (!ok)
-			continue;	/* 中段缺失，整条跳过 */
+			continue;	/* Skip paths with missing parents. */
 		if (!fwd_bind_live(cur)) {
 			struct kstat st;
 
@@ -2042,8 +2042,8 @@ int isolview_serve_pass(struct isolview_info *info)
 	if (ret)
 		return ret;
 
-	/* I 项：身份面规范节点盖章。树键须已有 E 行（禁发明，D-3），
-	 * 只记 basename→node，查询侧按名拦截伺服。 */
+	/* For I rows, map the basename to a canonical node for lookup.
+	 * Require an existing E row at the tree key. */
 	if (snap->n_face_rels) {
 		info->faces = kcalloc(snap->n_face_rels,
 				      sizeof(*info->faces), GFP_KERNEL);
@@ -2293,7 +2293,7 @@ static void snapshot_free_lists(struct isolview_snapshot *snap)
 	snap->n_face_rels = 0;
 }
 
-/* 查询期状态收尾（put_super 调用） */
+/* Release lookup state from put_super. */
 void isolview_faces_free(struct isolview_info *info)
 {
 	int i;
@@ -2307,14 +2307,14 @@ void isolview_faces_free(struct isolview_info *info)
 	info->n_faces = 0;
 }
 
-/* ---------- D4：face per-task 变体（procfs task_to_inode 同构） ----------
- * face 伺服节点按 (face_idx, tgid, start_time) 实例化独立身份体：内容
- * 共享模板 nid（同一采集文本），inode 身份 per-task（SID/label 建即定，
- * 运行期零写、跨读者竞态消失——A① 的 lookup-hit 刷随之退役）。
- * 变体是浮动节点（parent=NULL 不进 rb 树），仅挂 nodes/objects 平铺链；
- * 生命周期=inode（evict 即释放，pid 翻转不积累）。iget5 缓存即注册表
- * （face_iget_test 比对身份字段，见 inode.c）：find/evict 由 inode 缓存
- * 锁天然串行，无独立锁面。start_time 挡 pid 复用串号。 */
+/* Per-task faces follow the procfs task_to_inode model.
+ * Each (face_idx, tgid, start_time) gets its own object and inode
+ * but shares the template nid and captured text. Set SID and label
+ * once at creation so concurrent readers never race on refresh.
+ * These parentless nodes live only on the node and object lists.
+ * Free on eviction to bound memory as PIDs churn. The iget5 cache
+ * serializes lookup and eviction using face_iget_test in inode.c.
+ * The start time distinguishes tasks that reuse a PID. */
 static struct iso_node *iso_face_node_clone(struct iso_node *tpl,
 					    int face_idx, pid_t tgid, u64 ts)
 {
@@ -2352,8 +2352,8 @@ static struct iso_node *iso_face_node_clone(struct iso_node *tpl,
 	return node;
 }
 
-/* D4 变体单收（evict 命中 / iget 命中时的 spare）：浮动节点无树挂接，
- * 平铺链摘除后 node/obj 两清（iso_obj_free 睡眠型，锁外）。 */
+/* Release a detached face at eviction or a spare after an iget hit.
+ * Unlink both list entries and run iso_obj_free outside the lock. */
 void iso_face_node_free(struct iso_node *node)
 {
 	struct isolview_info *info = iso_backend(node)->info;
@@ -2380,8 +2380,8 @@ struct inode *isolview_face_inode_get(struct isolview_info *info,
 	u64 ts = 0;
 	pid_t tgid;
 
-	/* 全局件（parent 无 fwd_pid）不实例化——返 NULL，调用方回落
-	 * 模板伺服（行标签，拒读=真机同貌 #9） */
+	/* Global entries have no parent fwd_pid. Return NULL to use the
+	 * template label and preserve the original read restrictions. */
 	if (!tpl || !t0_content_ro(tpl) || !parent->obj->fwd_pid)
 		return NULL;
 	tgid = parent->obj->fwd_pid;
