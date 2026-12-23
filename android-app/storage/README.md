@@ -6,6 +6,14 @@ English | [简体中文](README.zh-CN.md)
 
 `isolview-storage` gives each named view its own `/storage/emulated` mount. The current implementation targets Android user 0. Apps that access files by path read from and write to the view's storage backend. The host still provides system services, the media database, and Binder.
 
+## Licensing
+
+- The original `isolview-storage` code uses [AGPL-3.0-only](../LICENSE).
+- Upstream fuser 0.22.0 code retains its [MIT license](vendor/fuser/LICENSE.md). Keep the original copyright and permission notices when redistributing it.
+- BaoMaoCat licenses the added `ReplyEntry::entry_android_backing` method and `android_backing_lookup_wire` test in [reply.rs](vendor/fuser/src/reply.rs) under [AGPL-3.0-only](../LICENSE).
+
+The modified fuser [manifest](vendor/fuser/Cargo.toml) uses `MIT AND AGPL-3.0-only`. Both licenses apply when distributing the combined copy. This notice leaves permissions already granted for earlier versions intact.
+
 ## Build
 
 From this directory on Linux or WSL, use a toolchain that supports Rust 2024, the Android NDK, and cargo-ndk. The verified build used NDK 27.0.12077973, targeting arm64-v8a at API level 31. Set `ANDROID_NDK_HOME` to the NDK root. The first build requires network access or a local dependency cache.

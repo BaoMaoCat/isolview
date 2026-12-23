@@ -45,8 +45,10 @@ See android-app/NOTICE for the list of files and licensing details.
 
 5. Independent storage (android-app/storage/)
 --------------------------------------------
-Original project code is covered by android-app/LICENSE. The bundled
-modified version of fuser 0.22.0 retains its MIT license and copyright
-notice in android-app/storage/vendor/fuser/LICENSE.md.
+The daemon's original code uses AGPL-3.0-only (android-app/LICENSE).
+Upstream fuser 0.22.0 code retains its MIT license and copyright notices
+in android-app/storage/vendor/fuser/LICENSE.md. In that crate's src/reply.rs,
+BaoMaoCat's additions, ReplyEntry::entry_android_backing and the
+android_backing_lookup_wire test, use AGPL-3.0-only (android-app/LICENSE).
 Cargo resolves the remaining Rust dependencies. See android-app/storage/Cargo.lock
 for the versions.

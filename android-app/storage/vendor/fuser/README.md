@@ -3,7 +3,7 @@
 ![CI](https://github.com/cberner/fuser/actions/workflows/ci.yml/badge.svg)
 [![Crates.io](https://img.shields.io/crates/v/fuser.svg)](https://crates.io/crates/fuser)
 [![Documentation](https://docs.rs/fuser/badge.svg)](https://docs.rs/fuser)
-[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/cberner/fuser/blob/master/LICENSE.md)
+[Upstream MIT license](LICENSE.md) · [IsolView modifications](#license)
 [![dependency status](https://deps.rs/repo/github/cberner/fuser/status.svg)](https://deps.rs/repo/github/cberner/fuser)
 
 ## About
@@ -156,7 +156,11 @@ Developed and tested on Linux. Tested under [Linux][FUSE for Linux], [FreeBSD][F
 
 ## License
 
-Licensed under [MIT License](LICENSE.md), except for those files in `examples/` that explicitly contain a different license.
+This is IsolView’s modified copy of fuser 0.22.0. Upstream code retains the
+[MIT license](LICENSE.md) and its original copyright notices. In [src/reply.rs](src/reply.rs),
+BaoMaoCat licenses the added `ReplyEntry::entry_android_backing` method and
+`android_backing_lookup_wire` test under [AGPL-3.0-only](../../../LICENSE).
+See the [storage licensing notes](../../README.md#licensing) for the scope of both licenses.
 
 ## Contribution
 

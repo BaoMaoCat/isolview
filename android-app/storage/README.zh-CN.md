@@ -6,6 +6,14 @@
 
 `isolview-storage` 为命名视图提供独立的 `/storage/emulated` 挂载。当前实现针对 Android 用户 0。应用通过文件路径读写视图后端。系统服务、媒体数据库和 Binder 仍由宿主提供。
 
+## 许可范围
+
+- `isolview-storage` 自有代码采用 [AGPL-3.0-only](../LICENSE)。
+- 随附的 fuser 0.22.0 上游代码继续适用 [MIT 许可](vendor/fuser/LICENSE.md)。分发时请保留原作者的版权声明及许可全文。
+- BaoMaoCat 在 [reply.rs](vendor/fuser/src/reply.rs) 中新增的 `ReplyEntry::entry_android_backing` 方法和 `android_backing_lookup_wire` 测试采用 [AGPL-3.0-only](../LICENSE)。
+
+修改版 fuser 的 [Cargo.toml](vendor/fuser/Cargo.toml) 使用 `MIT AND AGPL-3.0-only`。分发包含这两部分的版本时须同时遵守两份许可，不能任选其一。本次声明保留此前版本已授予的许可。
+
 ## 构建
 
 在 Linux 或 WSL 下进入本目录，使用支持 Rust 2024 的工具链、Android NDK 和 cargo-ndk。验证环境使用 NDK 27.0.12077973，目标为 arm64-v8a，平台级别 31。设置 `ANDROID_NDK_HOME` 指向 NDK 根目录。首次构建需有网络或本地依赖缓存。

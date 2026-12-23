@@ -30,7 +30,7 @@ Android prevents an in-place update when two builds share the same application I
 
 ## License
 
-The project's own Rust code under `storage/` uses the same license as the manager. The bundled fuser code and third-party dependencies retain their respective licenses. See [NOTICE](NOTICE).
+The original daemon code in `storage/` and IsolView’s Android Backing reply method and test in fuser use [AGPL-3.0-only](LICENSE). Upstream fuser 0.22.0 code retains its [MIT license](storage/vendor/fuser/LICENSE.md). See [storage licensing](storage/README.md#licensing) and [NOTICE](NOTICE).
 
 Copyright (C) 2026 BaoMaoCat
 

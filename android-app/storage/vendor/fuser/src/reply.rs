@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT AND AGPL-3.0-only
+// Upstream fuser 0.22.0 code remains under MIT. See ../LICENSE.md.
+// Modified by BaoMaoCat for IsolView. Licensing notice updated 2026-12-14.
+// Copyright (C) 2026 BaoMaoCat. Only the two marked additions below are
+// licensed under AGPL-3.0-only. See ../../../../LICENSE.
+
 //! Filesystem operation reply
 //!
 //! A reply is passed to filesystem operation implementations and must be used to send back the
@@ -267,6 +273,7 @@ impl Reply for ReplyEntry {
 }
 
 impl ReplyEntry {
+    // IsolView addition (AGPL-3.0-only).
     /// Reply to an authorized LOOKUP on kernels with Android FUSE backing support.
     /// Descendants use backing operations without an inherited BPF filter.
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -1469,6 +1476,7 @@ mod test {
         (ReplySender::Capture(sent.clone()), sent)
     }
 
+    // IsolView addition (AGPL-3.0-only).
     #[cfg(any(target_os = "android", target_os = "linux"))]
     #[test]
     fn android_backing_lookup_wire() -> std::io::Result<()> {

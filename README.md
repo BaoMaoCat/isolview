@@ -76,7 +76,8 @@ Copyright (C) 2026 BaoMaoCat.
 | --- | --- |
 | Original kernel code, patches, and tools | [GPL-2.0-only](LICENSE) |
 | Original manager, storage daemon, and test code under `android-app/` | [AGPL-3.0-only](android-app/LICENSE) |
-| Modified fuser 0.22.0 | [MIT](android-app/storage/vendor/fuser/LICENSE.md) |
+| Upstream fuser 0.22.0 code | [MIT](android-app/storage/vendor/fuser/LICENSE.md) |
+| [IsolView’s Android Backing reply method and test](android-app/storage/README.md#licensing) | [AGPL-3.0-only](android-app/LICENSE) |
 
 Third-party components retain their original licenses. Kyant's liquid glass components and adaptations remain under Apache-2.0. See the [manager notice](android-app/NOTICE) and [repository notice](NOTICE).
 

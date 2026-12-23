@@ -90,7 +90,8 @@ isolview/
 | --- | --- |
 | 内核、补丁与配套工具中的项目自有代码 | [GPL-2.0-only](LICENSE) |
 | `android-app/` 中的管理端、存储守护进程自有代码及测试 | [AGPL-3.0-only](android-app/LICENSE) |
-| 修改过的 fuser 0.22.0 | [MIT](android-app/storage/vendor/fuser/LICENSE.md) |
+| fuser 0.22.0 上游代码 | [MIT](android-app/storage/vendor/fuser/LICENSE.md) |
+| [IsolView 新增的 Android Backing 回复方法及测试](android-app/storage/README.zh-CN.md#许可范围) | [AGPL-3.0-only](android-app/LICENSE) |
 
 第三方组件保留原有许可。Kyant 的液态玻璃组件及其改编文件沿用 Apache-2.0，详见[前端声明](android-app/NOTICE)和[仓库声明](NOTICE.zh-CN)。
 

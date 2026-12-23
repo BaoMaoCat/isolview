@@ -30,7 +30,7 @@
 
 ## 许可证
 
-`storage/` 下的项目自有 Rust 源码沿用本目录许可。随附的 fuser 及第三方依赖按各自许可分发，见 [NOTICE](NOTICE)。
+`storage/` 下的守护进程自有代码及 IsolView 对 fuser 新增的 Android Backing 回复方法和测试采用 [AGPL-3.0-only](LICENSE)。fuser 0.22.0 上游代码保留 [MIT 许可](storage/vendor/fuser/LICENSE.md)。详见[存储组件许可范围](storage/README.zh-CN.md#许可范围)和 [NOTICE](NOTICE)。
 
 Copyright (C) 2026 BaoMaoCat
 

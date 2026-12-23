@@ -44,6 +44,9 @@ IsolView 管理端自有代码按 AGPL-3.0-only 分发，全文见 android-app/L
 
 5. 独立存储（android-app/storage/）
 ----------------------------------------------
-项目自有代码沿用 android-app/LICENSE。随附 fuser 0.22.0 的修改版本，
-其 MIT 许可和版权声明见 android-app/storage/vendor/fuser/LICENSE.md。
+守护进程自有代码采用 AGPL-3.0-only（android-app/LICENSE）。
+fuser 0.22.0 上游代码保留 MIT 许可及原作者版权声明，见
+android-app/storage/vendor/fuser/LICENSE.md。BaoMaoCat 在该库的 src/reply.rs
+中新增的 ReplyEntry::entry_android_backing 方法及 android_backing_lookup_wire
+测试采用 AGPL-3.0-only（android-app/LICENSE）。
 其余 Rust 依赖由 Cargo 解析，版本见 android-app/storage/Cargo.lock。

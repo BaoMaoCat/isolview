@@ -3,10 +3,13 @@ Copyright (C) 2026 BaoMaoCat
 
 The project-owned source in storage/ is covered by the same AGPL-3.0-only
 license as the manager. The Rust executable is built separately from the APK.
-storage/vendor/fuser/ contains a modified copy of fuser 0.22.0 (MIT).
+storage/vendor/fuser/ contains a modified copy of fuser 0.22.0.
 Upstream: https://github.com/cberner/fuser
-The Android backing reply extension is in src/reply.rs. The original
-copyright and permission notice is included in storage/vendor/fuser/LICENSE.md.
+The upstream code retains its MIT license and the original copyright
+and permission notices in storage/vendor/fuser/LICENSE.md.
+In storage/vendor/fuser/src/reply.rs, BaoMaoCat licenses the added
+ReplyEntry::entry_android_backing method and android_backing_lookup_wire
+test under AGPL-3.0-only. See LICENSE.
 Cargo.lock records the separately fetched dependencies.
 
 IsolView's own Android source and tests are licensed under the GNU Affero

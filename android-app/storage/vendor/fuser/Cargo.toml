@@ -38,7 +38,8 @@ categories = [
     "filesystem",
     "os::unix-apis",
 ]
-license = "MIT"
+# Upstream fuser is MIT. IsolView additions in src/reply.rs are AGPL-3.0-only.
+license = "MIT AND AGPL-3.0-only"
 repository = "https://github.com/cberner/fuser"
 
 [package.metadata.docs.rs]
