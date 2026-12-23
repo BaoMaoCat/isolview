@@ -37,8 +37,10 @@
 
 /* ---------- per-CPU lock-order guards & dedicated slab caches ---------- */
 
+#ifdef CONFIG_ISOLVIEW_DEBUG
 DEFINE_PER_CPU(int, iso_tree_depth);
 DEFINE_PER_CPU(int, iso_bind_depth);
+#endif
 
 static struct kmem_cache *iso_obj_cache;
 static struct kmem_cache *iso_node_cache;

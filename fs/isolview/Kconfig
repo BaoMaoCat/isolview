@@ -11,3 +11,14 @@ config ISOLVIEW
 	  to erofs.  Each instance covers a subtree of one mount.
 	  Say M to build isolview as a module or Y to build it into the
 	  kernel. If unsure, say N.
+
+config ISOLVIEW_DEBUG
+	bool "isolview runtime lock-order and atomic-sleep checks"
+	depends on ISOLVIEW
+	default n
+	help
+	  Enable KMI-safe per-CPU lock-order guards on tree_lock/bind_lock
+	  and in_atomic()/irqs_disabled()/rcu_preempt_depth() sleep checks
+	  in sleeping isolview helpers. Dedicated isolview_obj and
+	  isolview_node slab caches and live object/node counters remain
+	  enabled regardless of this option.

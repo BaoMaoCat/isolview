@@ -465,7 +465,9 @@ struct isolview_info {
 	struct isolview_backend	backends[];
 };
 
-/* Pure in-module lock-order and atomic-sleep guards (KMI-safe). */
+/* Pure in-module lock-order and atomic-sleep guards (KMI-safe).
+ * Compiles to plain spin_lock/spin_unlock when CONFIG_ISOLVIEW_DEBUG=n. */
+#ifdef CONFIG_ISOLVIEW_DEBUG
 DECLARE_PER_CPU(int, iso_tree_depth);
 DECLARE_PER_CPU(int, iso_bind_depth);
 
@@ -506,6 +508,31 @@ static inline void iso_might_sleep(void)
 {
 	WARN_ON_ONCE(in_atomic() || irqs_disabled() || rcu_preempt_depth());
 }
+#else
+static inline void iso_tree_lock(struct isolview_info *info)
+{
+	spin_lock(&info->tree_lock);
+}
+
+static inline void iso_tree_unlock(struct isolview_info *info)
+{
+	spin_unlock(&info->tree_lock);
+}
+
+static inline void iso_bind_lock(struct iso_object *obj)
+{
+	spin_lock(&obj->bind_lock);
+}
+
+static inline void iso_bind_unlock(struct iso_object *obj)
+{
+	spin_unlock(&obj->bind_lock);
+}
+
+static inline void iso_might_sleep(void)
+{
+}
+#endif
 
 int isolview_cache_init(void);
 void isolview_cache_destroy(void);

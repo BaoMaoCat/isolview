@@ -91,10 +91,10 @@ index bde28918e..43fb859ab 100644
  	init_dent_inode(dir, inode, fname, page);
 diff --git a/fs/isolview/Kconfig b/fs/isolview/Kconfig
 new file mode 100644
-index 000000000..a2e8ee253
+index 000000000..33e49b02f
 --- /dev/null
 +++ b/fs/isolview/Kconfig
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,24 @@
 +# SPDX-License-Identifier: GPL-2.0
 +# IsolView: Android kernel-level filesystem view isolation
 +# Copyright (C) 2026 BaoMaoCat
@@ -108,6 +108,17 @@ index 000000000..a2e8ee253
 +	  to erofs.  Each instance covers a subtree of one mount.
 +	  Say M to build isolview as a module or Y to build it into the
 +	  kernel. If unsure, say N.
++
++config ISOLVIEW_DEBUG
++	bool "isolview runtime lock-order and atomic-sleep checks"
++	depends on ISOLVIEW
++	default n
++	help
++	  Enable KMI-safe per-CPU lock-order guards on tree_lock/bind_lock
++	  and in_atomic()/irqs_disabled()/rcu_preempt_depth() sleep checks
++	  in sleeping isolview helpers. Dedicated isolview_obj and
++	  isolview_node slab caches and live object/node counters remain
++	  enabled regardless of this option.
 diff --git a/fs/isolview/Makefile b/fs/isolview/Makefile
 new file mode 100644
 index 000000000..390b65bb2
@@ -4943,10 +4954,10 @@ index 000000000..ce7c118a1
 +}
 diff --git a/fs/isolview/isolview.h b/fs/isolview/isolview.h
 new file mode 100644
-index 000000000..24973a497
+index 000000000..c1131fc73
 --- /dev/null
 +++ b/fs/isolview/isolview.h
-@@ -0,0 +1,832 @@
+@@ -0,0 +1,859 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -5414,7 +5425,9 @@ index 000000000..24973a497
 +	struct isolview_backend	backends[];
 +};
 +
-+/* Pure in-module lock-order and atomic-sleep guards (KMI-safe). */
++/* Pure in-module lock-order and atomic-sleep guards (KMI-safe).
++ * Compiles to plain spin_lock/spin_unlock when CONFIG_ISOLVIEW_DEBUG=n. */
++#ifdef CONFIG_ISOLVIEW_DEBUG
 +DECLARE_PER_CPU(int, iso_tree_depth);
 +DECLARE_PER_CPU(int, iso_bind_depth);
 +
@@ -5455,6 +5468,31 @@ index 000000000..24973a497
 +{
 +	WARN_ON_ONCE(in_atomic() || irqs_disabled() || rcu_preempt_depth());
 +}
++#else
++static inline void iso_tree_lock(struct isolview_info *info)
++{
++	spin_lock(&info->tree_lock);
++}
++
++static inline void iso_tree_unlock(struct isolview_info *info)
++{
++	spin_unlock(&info->tree_lock);
++}
++
++static inline void iso_bind_lock(struct iso_object *obj)
++{
++	spin_lock(&obj->bind_lock);
++}
++
++static inline void iso_bind_unlock(struct iso_object *obj)
++{
++	spin_unlock(&obj->bind_lock);
++}
++
++static inline void iso_might_sleep(void)
++{
++}
++#endif
 +
 +int isolview_cache_init(void);
 +void isolview_cache_destroy(void);
@@ -10218,10 +10256,10 @@ index 000000000..aafb5237a
 +EXPORT_SYMBOL_GPL(isolview_uts_fill);
 diff --git a/fs/isolview/tree.c b/fs/isolview/tree.c
 new file mode 100644
-index 000000000..775abe85e
+index 000000000..87567f5d9
 --- /dev/null
 +++ b/fs/isolview/tree.c
-@@ -0,0 +1,3142 @@
+@@ -0,0 +1,3144 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -10261,8 +10299,10 @@ index 000000000..775abe85e
 +
 +/* ---------- per-CPU lock-order guards & dedicated slab caches ---------- */
 +
++#ifdef CONFIG_ISOLVIEW_DEBUG
 +DEFINE_PER_CPU(int, iso_tree_depth);
 +DEFINE_PER_CPU(int, iso_bind_depth);
++#endif
 +
 +static struct kmem_cache *iso_obj_cache;
 +static struct kmem_cache *iso_node_cache;
