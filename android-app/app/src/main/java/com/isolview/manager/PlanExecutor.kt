@@ -8,17 +8,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-internal enum class PlanOperationKind(val label: String) {
-    Mount("装配"),
-    Umount("拆卸"),
+internal enum class PlanOperationKind(private val labelRes: Int) {
+    Mount(R.string.exec_mount),
+    Umount(R.string.exec_unmount);
+
+    val label: String get() = appText(labelRes)
 }
 
-internal enum class ExecutionStepStatus(val label: String) {
-    Pending("待执行"),
-    Running("执行中"),
-    Succeeded("完成"),
-    Skipped("跳过"),
-    Failed("失败"),
+internal enum class ExecutionStepStatus(private val labelRes: Int) {
+    Pending(R.string.exec_pending),
+    Running(R.string.exec_running),
+    Succeeded(R.string.exec_done),
+    Skipped(R.string.exec_skipped),
+    Failed(R.string.exec_failed);
+
+    val label: String get() = appText(labelRes)
 }
 
 internal data class ExecutionStepRecord(
@@ -63,22 +67,22 @@ internal object PlanScriptBuilder {
     }
 
     fun initialMountSteps(): List<ExecutionStepRecord> = listOf(
-        ExecutionStepRecord("0", "0. 前置校验（只读）"),
-        ExecutionStepRecord("1", "1. 拆除旧视图 (!0)"),
-        ExecutionStepRecord("2", "2. 准备写层 delta 父骨架"),
-        ExecutionStepRecord("3", "3. 准备外部存储"),
-        ExecutionStepRecord("4", "4. 建 holder + 注册 ns + 写入内核策略"),
-        ExecutionStepRecord("5", "5. 单块 nsenter 视图即根装配 + move"),
-        ExecutionStepRecord("6", "6. 失败回滚（按需触发）"),
-        ExecutionStepRecord("7", "7. 重启目标 App（可选）"),
-        ExecutionStepRecord("8", "8. 回读 /proc/isolation/status 刷新 UI"),
+        ExecutionStepRecord("0", appText(R.string.exec_mount_validate)),
+        ExecutionStepRecord("1", appText(R.string.exec_mount_remove_old)),
+        ExecutionStepRecord("2", appText(R.string.exec_mount_delta)),
+        ExecutionStepRecord("3", appText(R.string.exec_mount_storage)),
+        ExecutionStepRecord("4", appText(R.string.exec_mount_register)),
+        ExecutionStepRecord("5", appText(R.string.exec_mount_root)),
+        ExecutionStepRecord("6", appText(R.string.exec_mount_rollback)),
+        ExecutionStepRecord("7", appText(R.string.exec_mount_restart)),
+        ExecutionStepRecord("8", appText(R.string.exec_mount_refresh)),
     )
 
     fun initialUmountSteps(): List<ExecutionStepRecord> = listOf(
-        ExecutionStepRecord("1", "1. 回读现态"),
-        ExecutionStepRecord("2", "2. 停止目标 App（可选）"),
-        ExecutionStepRecord("3", "3. 强拆视图与清空内核策略"),
-        ExecutionStepRecord("4", "4. 回读确认"),
+        ExecutionStepRecord("1", appText(R.string.exec_unmount_read)),
+        ExecutionStepRecord("2", appText(R.string.exec_unmount_stop)),
+        ExecutionStepRecord("3", appText(R.string.exec_unmount_clear)),
+        ExecutionStepRecord("4", appText(R.string.exec_unmount_verify)),
     )
 
     // The proc reference is created inside the holder only at step 5.
@@ -834,19 +838,61 @@ internal object PlanExecutor {
                     PlanScriptBuilder.bindSourceScript(bind.source, create), timeoutSeconds = 10,
                 ) { output += it }
                 when {
-                    result.timedOut -> SourceCheck.Failed("操作超时")
+                    result.timedOut -> SourceCheck.Failed(appText(R.string.exec_timeout))
                     result.exitCode == 0 -> SourceCheck.Ready
                     !create && result.exitCode == 44 -> SourceCheck.Missing
-                    else -> SourceCheck.Failed(output.joinToString("\n").ifBlank { "退出码 ${result.exitCode}" })
+                    else -> SourceCheck.Failed(output.joinToString("\n").ifBlank { appText(R.string.exec_exit_code, result.exitCode) })
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                SourceCheck.Failed(e.message ?: "无法执行 Root 命令")
+                SourceCheck.Failed(e.message ?: appText(R.string.exec_root_command))
             }
         }
 
     private val stepMarker = Regex("^@@STEP:([^:]+):(RUN|OK|SKIP|FAIL)(?::(.*))?@@$")
+
+    // Localize known status markers after parsing. Keep diagnostics and unknown payloads verbatim.
+    private val stepSummaries = listOf(
+        Regex("通过（([0-9]+) 个目标包，([0-9]+) 张节点表齐全）") to R.string.exec_preflight_ok,
+        Regex("写层就绪（(.+)）") to R.string.exec_delta_ready,
+        Regex("已校准 ([0-9]+) 个目标包外置目录") to R.string.exec_external_ready,
+        Regex("已注册视图 ([0-9]+)（写入 ([0-9]+) 个 UID 策略）") to R.string.exec_registered,
+        Regex("视图即根装配完成（([0-9]+) 个实例已就位）") to R.string.exec_root_ready,
+        Regex("已重启/停止 ([0-9]+) 个目标应用，下次启动自动切入视图") to R.string.exec_restarted,
+        Regex("检测到 ([0-9]+) 个视图，([0-9]+) 条策略目标") to R.string.exec_counts,
+        Regex("已停止 ([0-9]+) 个目标应用") to R.string.exec_stopped,
+        Regex("已记录独立命名空间 ([0-9]+)") to R.string.exec_namespace,
+        Regex("已确认目标 (.+)") to R.string.exec_target,
+    )
+
+    private fun stepSummary(detail: String): String {
+        val id = when (detail) {
+            "已强拆半成品视图并清理 holder 进程（保留本地配置与写层数据）" -> R.string.exec_rollback_partial
+            "已拆除旧视图 (!0)" -> R.string.exec_old_removed
+            "独立存储将在视图内装配" -> R.string.exec_storage_inside
+            "装配成功，无需回滚" -> R.string.exec_rollback_skipped
+            "视图未勾选装配后停止目标应用" -> R.string.exec_stop_disabled
+            "当前设备 views=0 且无残留策略" -> R.string.exec_empty
+            "无活跃视图，跳过停止应用" -> R.string.exec_skip_stop
+            "无活跃视图与策略，无需拆卸" -> R.string.exec_skip_unmount
+            "跳过拆卸前停止目标应用" -> R.string.exec_keep_apps
+            "已强拆视图、清空内核策略并清空写层数据" -> R.string.exec_forced_clear
+            "已强拆视图并清空内核策略（已保留本地视图与写层数据）" -> R.string.exec_forced_keep
+            "已回滚本次装配，其他视图未修改" -> R.string.exec_rollback_named
+            "已定义命名视图，不修改全局策略" -> R.string.exec_defined
+            "已停止本视图绑定的目标应用" -> R.string.exec_stopped_named
+            "跳过停止应用" -> R.string.exec_stop_skipped
+            "已解除当前视图" -> R.string.exec_released
+            else -> null
+        }
+        if (id != null) return appText(id).ifEmpty { detail }
+        for ((pattern, resource) in stepSummaries) {
+            val match = pattern.matchEntire(detail) ?: continue
+            return appText(resource, *match.groupValues.drop(1).toTypedArray()).ifEmpty { detail }
+        }
+        return detail
+    }
 
     internal fun applyOutputLine(
         steps: List<ExecutionStepRecord>,
@@ -881,7 +927,11 @@ internal object PlanExecutor {
             } else if (rec.id == stepId) {
                 rec.copy(
                     status = nextStatus,
-                    summary = if (detail.isNotBlank()) detail else rec.summary,
+                    summary = when {
+                        detail.isBlank() -> rec.summary
+                        verb == "OK" || verb == "SKIP" -> stepSummary(detail)
+                        else -> detail
+                    },
                 )
             } else {
                 rec
@@ -899,8 +949,8 @@ internal object PlanExecutor {
         val named = before.namedViews != null
         var steps = PlanScriptBuilder.initialMountSteps().map {
             when {
-                named && it.id == "1" -> it.copy(title = "1. 检查冲突并定义独立视图")
-                named && it.id == "4" -> it.copy(title = "4. 创建独立 holder，挂载时自动关联")
+                named && it.id == "1" -> it.copy(title = appText(R.string.exec_mount_named_check))
+                named && it.id == "4" -> it.copy(title = appText(R.string.exec_mount_named_holder))
                 else -> it
             }
         }
@@ -933,7 +983,7 @@ internal object PlanExecutor {
                 it.nodeRecipe != null || it.nodeEdits.isNotEmpty() || it.addedNodes.isNotEmpty()
             }
         if (errors.isEmpty() && checkNodes) {
-            emit(true, null, "正在校验原始节点表、覆写规则与副本…")
+            emit(true, null, appText(R.string.exec_checking_nodes))
             try {
                 val prepared = NodeTables.prepareMount(cleanPlan)
                 if (prepared != cleanPlan) {
@@ -944,7 +994,7 @@ internal object PlanExecutor {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                errors += e.message ?: "节点副本校验失败"
+                errors += e.message ?: appText(R.string.exec_invalid_copy)
             }
         }
         val replacing = named && cleanPlan.id in before.holders && cleanPlan.id in before.namedViews
@@ -954,21 +1004,21 @@ internal object PlanExecutor {
             val uids = (before.packageUids as? DeviceRead.Available)?.data.orEmpty()
             val wanted = cleanPlan.policy.targets.mapNotNull { uids[it.packageName] }.toSet()
             if (status?.bindings.orEmpty().any { it.uid in wanted && it.view.namespaceInode != oldNs }) {
-                errors += "目标 UID 已在其他视图中运行"
+                errors += appText(R.string.exec_uid_busy)
             }
             if (before.namedViews.orEmpty().any { (name, def) ->
                     name != cleanPlan.id && AssemblyPlanValidator.pathsOverlap(def.delta, cleanPlan.delta.directory)
-                }) errors += "写层已被其他定义占用"
+                }) errors += appText(R.string.exec_delta_busy)
             if (errors.isEmpty()) {
-                emit(true, null, "正在检查新配置，原视图仍在运行…")
+                emit(true, null, appText(R.string.exec_checking_new))
                 try {
                     val checkScript = PlanScriptBuilder.buildMountScript(cleanPlan, named = true, preflightOnly = true)
                     val check = RootDeviceSource.streamCommand(checkScript) { logs += it }
-                    if (check.exitCode != 0 || check.timedOut) errors += "新配置预检失败，已保留原视图"
+                    if (check.exitCode != 0 || check.timedOut) errors += appText(R.string.exec_rejected)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    errors += e.message ?: "无法预检新配置"
+                    errors += e.message ?: appText(R.string.exec_cannot_check)
                 }
             }
         }
@@ -979,7 +1029,7 @@ internal object PlanExecutor {
                 if (it.id == "0") it.copy(status = ExecutionStepStatus.Failed, summary = msg) else it
             }
             val snapshot = RootDeviceSource.read()
-            val finalReport = emit(running = false, succeeded = false, headline = "前置校验未通过：$msg")
+            val finalReport = emit(running = false, succeeded = false, headline = appText(R.string.exec_failed_validation, msg))
             return finalReport to snapshot
         }
 
@@ -989,7 +1039,7 @@ internal object PlanExecutor {
             if (release.succeeded != true) return release to after
         }
 
-        emit(running = true, succeeded = null, headline = "正在按固定顺序装配「${cleanPlan.name}」…")
+        emit(running = true, succeeded = null, headline = appText(R.string.exec_mounting, cleanPlan.name))
         val script = PlanScriptBuilder.buildMountScript(cleanPlan, named)
         var cmdError: String? = null
         val cmdResult = try {
@@ -999,18 +1049,18 @@ internal object PlanExecutor {
                 emit(
                     running = true,
                     succeeded = null,
-                    headline = active?.title ?: "正在执行装配…",
+                    headline = active?.title ?: appText(R.string.exec_mount_running),
                 )
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            cmdError = e.message ?: "Root 命令执行异常"
+            cmdError = e.message ?: appText(R.string.exec_command_failed)
             StreamingCommandResult(exitCode = -1, timedOut = false)
         }
 
         if (cmdResult.timedOut) {
-            cmdError = "装配执行超时（超过 120 秒），已触发清理"
+            cmdError = appText(R.string.exec_mount_timeout)
             logs += "[超时] $cmdError"
         } else if (cmdError != null) {
             logs += "[错误] $cmdError"
@@ -1022,16 +1072,16 @@ internal object PlanExecutor {
             steps = steps.map { rec ->
                 when {
                     rec.status == ExecutionStepStatus.Running ->
-                        rec.copy(status = ExecutionStepStatus.Failed, summary = cmdError ?: "非 0 退出 (${cmdResult.exitCode})")
+                        rec.copy(status = ExecutionStepStatus.Failed, summary = cmdError ?: appText(R.string.exec_nonzero_exit, cmdResult.exitCode))
                     !hasExplicitFail && rec.id == "0" && rec.status == ExecutionStepStatus.Pending ->
-                        rec.copy(status = ExecutionStepStatus.Failed, summary = cmdError ?: "无法启动装配")
+                        rec.copy(status = ExecutionStepStatus.Failed, summary = cmdError ?: appText(R.string.exec_mount_start_failed))
                     else -> rec
                 }
             }
         }
 
         steps = steps.map { if (it.id == "8") it.copy(status = ExecutionStepStatus.Running) else it }
-        emit(running = true, succeeded = null, headline = "8. 正在回读 /proc/isolation/status 刷新 UI…")
+        emit(running = true, succeeded = null, headline = appText(R.string.exec_mount_reading))
         val snapshot = RootDeviceSource.read()
         val evaluation = PlanStateMachine.evaluate(cleanPlan, snapshot)
         steps = steps.map { rec ->
@@ -1039,15 +1089,22 @@ internal object PlanExecutor {
                 when (evaluation) {
                     is PlanRuntimeEvaluation.MountedMatched -> rec.copy(
                         status = ExecutionStepStatus.Succeeded,
-                        summary = "回读匹配：视图 ${evaluation.viewInode}（${evaluation.instanceCount}/${evaluation.totalPlannedInstances} 实例，${evaluation.activeTargetCount}/${evaluation.totalPlannedTargets} 目标）",
+                        summary = appText(
+                            R.string.exec_mount_verified,
+                            evaluation.viewInode,
+                            evaluation.instanceCount,
+                            evaluation.totalPlannedInstances,
+                            evaluation.activeTargetCount,
+                            evaluation.totalPlannedTargets,
+                        ),
                     )
                     is PlanRuntimeEvaluation.Unmounted -> rec.copy(
                         status = ExecutionStepStatus.Succeeded,
-                        summary = "回读状态：当前视图未装配",
+                        summary = appText(R.string.exec_not_mounted),
                     )
                     is PlanRuntimeEvaluation.MountedDrift -> rec.copy(
                         status = if (scriptOk) ExecutionStepStatus.Failed else ExecutionStepStatus.Succeeded,
-                        summary = "回读状态：MOUNTED_DRIFT（${evaluation.drifts.firstOrNull()?.detail.orEmpty()}）",
+                        summary = appText(R.string.exec_drift, evaluation.drifts.firstOrNull()?.detail.orEmpty()),
                     )
                     is PlanRuntimeEvaluation.Unavailable -> rec.copy(
                         status = ExecutionStepStatus.Failed,
@@ -1063,9 +1120,9 @@ internal object PlanExecutor {
         val overallOk = scriptOk && evaluation is PlanRuntimeEvaluation.MountedMatched
         val failedStep = steps.firstOrNull { it.status == ExecutionStepStatus.Failed }
         val finalHeadline = when {
-            overallOk -> "装配完成并经回读确认生效"
-            failedStep != null -> "装配中止于「${failedStep.title}」：${failedStep.summary.ifBlank { "请查看执行日志" }}"
-            else -> "装配未完全匹配当前视图，请检查回读状态与日志"
+            overallOk -> appText(R.string.exec_mount_done)
+            failedStep != null -> appText(R.string.exec_mount_failed, failedStep.title, failedStep.summary.ifBlank { appText(R.string.exec_see_log) })
+            else -> appText(R.string.exec_mount_mismatch)
         }
         val finalReport = emit(running = false, succeeded = overallOk, headline = finalHeadline)
         return finalReport to snapshot
@@ -1080,7 +1137,7 @@ internal object PlanExecutor {
         val before = RootDeviceSource.read()
         val named = before.namedViews != null
         var steps = PlanScriptBuilder.initialUmountSteps().map {
-            if (named && it.id == "3") it.copy(title = "3. 解除当前视图绑定并回收实例") else it
+            if (named && it.id == "3") it.copy(title = appText(R.string.exec_unmount_named)) else it
         }
         val logs = mutableListOf<String>()
 
@@ -1099,11 +1156,11 @@ internal object PlanExecutor {
             return report
         }
 
-        emit(running = true, succeeded = null, headline = "正在拆卸当前隔离视图…")
+        emit(running = true, succeeded = null, headline = appText(R.string.exec_unmounting))
         val refusal = when {
             before.status is DeviceRead.Unavailable -> before.status.reason
             named && (!AssemblyPlanIds.isValid(cleanPlan.id) || !NamedAssembly.validDelta(cleanPlan.delta.directory)) ->
-                "视图 ID 或写层路径无效"
+                appText(R.string.exec_invalid_path)
             else -> null
         }
         if (refusal != null) {
@@ -1116,17 +1173,17 @@ internal object PlanExecutor {
             RootDeviceSource.streamCommand(script, timeoutSeconds = 60L) { line ->
                 steps = applyOutputLine(steps, logs, line)
                 val active = steps.lastOrNull { it.status == ExecutionStepStatus.Running }
-                emit(running = true, succeeded = null, headline = active?.title ?: "正在执行拆卸…")
+                emit(running = true, succeeded = null, headline = active?.title ?: appText(R.string.exec_unmount_running))
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            cmdError = e.message ?: "Root 命令执行异常"
+            cmdError = e.message ?: appText(R.string.exec_command_failed)
             StreamingCommandResult(exitCode = -1, timedOut = false)
         }
 
         if (cmdResult.timedOut) {
-            cmdError = "拆卸执行超时（超过 60 秒）"
+            cmdError = appText(R.string.exec_unmount_timeout)
             logs += "[超时] $cmdError"
         } else if (cmdError != null) {
             logs += "[错误] $cmdError"
@@ -1136,7 +1193,7 @@ internal object PlanExecutor {
         if (!scriptOk) {
             steps = steps.map { rec ->
                 if (rec.status == ExecutionStepStatus.Running) {
-                    rec.copy(status = ExecutionStepStatus.Failed, summary = cmdError ?: "非 0 退出 (${cmdResult.exitCode})")
+                    rec.copy(status = ExecutionStepStatus.Failed, summary = cmdError ?: appText(R.string.exec_nonzero_exit, cmdResult.exitCode))
                 } else {
                     rec
                 }
@@ -1144,7 +1201,7 @@ internal object PlanExecutor {
         }
 
         steps = steps.map { if (it.id == "4") it.copy(status = ExecutionStepStatus.Running) else it }
-        emit(running = true, succeeded = null, headline = "4. 正在回读 /proc/isolation/status 确认拆卸…")
+        emit(running = true, succeeded = null, headline = appText(R.string.exec_unmount_reading))
         val snapshot = RootDeviceSource.read()
         val statusData = (snapshot.status as? DeviceRead.Available)?.data
         val cleanlyUnmounted = statusData != null && if (named) {
@@ -1158,7 +1215,7 @@ internal object PlanExecutor {
                 when {
                     cleanlyUnmounted -> rec.copy(
                         status = ExecutionStepStatus.Succeeded,
-                        summary = if (named) "回读确认：当前视图已解除" else "回读确认：views=0，bind=0（未装配）",
+                        summary = if (named) appText(R.string.exec_unbound) else appText(R.string.exec_zero),
                     )
                     snapshot.status is DeviceRead.Unavailable -> rec.copy(
                         status = ExecutionStepStatus.Failed,
@@ -1166,7 +1223,7 @@ internal object PlanExecutor {
                     )
                     else -> rec.copy(
                         status = ExecutionStepStatus.Failed,
-                        summary = "回读仍有 views=${statusData?.views?.size ?: "?"}，bind=${statusData?.bindings?.size ?: "?"}",
+                        summary = appText(R.string.exec_remaining, statusData?.views?.size ?: "?", statusData?.bindings?.size ?: "?"),
                     )
                 }
             } else {
@@ -1177,9 +1234,9 @@ internal object PlanExecutor {
         val overallOk = scriptOk && cleanlyUnmounted
         val failedStep = steps.firstOrNull { it.status == ExecutionStepStatus.Failed }
         val finalHeadline = when {
-            overallOk -> if (clearDelta) "已拆卸隔离视图并清空写层数据" else "已拆卸隔离视图（本地视图与写层数据已保留）"
-            failedStep != null -> "拆卸失败于「${failedStep.title}」：${failedStep.summary}"
-            else -> "拆卸未完全清理内核态，请查看回读结果"
+            overallOk -> if (clearDelta) appText(R.string.exec_cleared) else appText(R.string.exec_preserved)
+            failedStep != null -> appText(R.string.exec_unmount_failed, failedStep.title, failedStep.summary)
+            else -> appText(R.string.exec_incomplete)
         }
         val finalReport = emit(running = false, succeeded = overallOk, headline = finalHeadline)
         return finalReport to snapshot

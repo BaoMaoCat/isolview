@@ -3,6 +3,7 @@
 
 package com.isolview.manager
 
+import androidx.compose.ui.res.stringResource
 import android.os.Build
 import android.system.Os
 import androidx.compose.foundation.Canvas
@@ -29,25 +30,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.pm.PackageInfoCompat
 
-internal enum class HomeState(val title: String) {
-    Checking("读取中"), Running("工作中"), Idle("未装配"), Partial("部分生效"), Unavailable("无法读取")
+internal enum class HomeState(val title: Int) {
+    Checking(R.string.iv_loading), Running(R.string.iv_running), Idle(R.string.iv_unmounted), Partial(R.string.iv_partial), Unavailable(R.string.iv_unreadable)
 }
 
 internal data class HomeStatus(val state: HomeState, val summary: String)
 
 internal fun homeStatus(read: DeviceRead<IsolationStatus>?, named: Collection<Long> = emptySet()): HomeStatus {
     val status = when (read) {
-        null -> return HomeStatus(HomeState.Checking, "正在读取内核状态")
-        is DeviceRead.Unavailable -> return HomeStatus(HomeState.Unavailable, "请前往诊断页查看详情")
+        null -> return HomeStatus(HomeState.Checking, modelText(R.string.iv_reading) { "正在读取内核状态" })
+        is DeviceRead.Unavailable -> return HomeStatus(HomeState.Unavailable, modelText(R.string.iv_see_diagnostics) { "请前往诊断页查看详情" })
         is DeviceRead.Available -> read.data
     }
     val active = status.views.filter { (it.registered || it.namespaceInode in named) && it.mountRefs > 0 }.map { it.namespaceInode }.toSet()
-    if (active.isEmpty()) return HomeStatus(HomeState.Idle, "暂无运行中的视图")
+    if (active.isEmpty()) return HomeStatus(HomeState.Idle, modelText(R.string.iv_none) { "暂无运行中的视图" })
     val bound = status.bindings.count { it.view.namespaceInode in active }
     return if (bound < status.configTargets) {
-        HomeStatus(HomeState.Partial, "${active.size} 个视图  ·  已绑定 $bound / ${status.configTargets} 个 UID")
+        HomeStatus(HomeState.Partial, modelText(R.string.iv_partial_count, active.size, bound, status.configTargets) { "${active.size} 个视图  ·  已绑定 $bound / ${status.configTargets} 个 UID" })
     } else {
-        HomeStatus(HomeState.Running, "${active.size} 个视图  ·  已绑定 $bound 个 UID")
+        HomeStatus(HomeState.Running, modelText(R.string.iv_active_count, active.size, bound) { "${active.size} 个视图  ·  已绑定 $bound 个 UID" })
     }
 }
 
@@ -66,18 +67,18 @@ internal fun LazyListScope.homeItems(snapshot: DeviceSnapshot?) {
         val model = if (Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true)) Build.MODEL
             else "${Build.MANUFACTURER} ${Build.MODEL}"
         InfoGroup {
-            InfoRow(InfoIcon.Version, "管理器版本", version)
-            InfoRow(InfoIcon.Kernel, "内核版本", kernel)
-            InfoRow(InfoIcon.Phone, "设备型号", model)
-            InfoRow(InfoIcon.Fingerprint, "系统指纹", Build.FINGERPRINT)
+            InfoRow(InfoIcon.Version, stringResource(R.string.iv_manager_version), version)
+            InfoRow(InfoIcon.Kernel, stringResource(R.string.iv_kernel_version), kernel)
+            InfoRow(InfoIcon.Phone, stringResource(R.string.iv_model), model)
+            InfoRow(InfoIcon.Fingerprint, stringResource(R.string.iv_fingerprint), Build.FINGERPRINT)
         }
     }
     item("home-system") {
         val arch = remember { Os.uname().machine }
         InfoGroup {
-            InfoRow(InfoIcon.Android, "Android 版本", "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-            InfoRow(InfoIcon.Architecture, "系统架构", arch)
-            InfoRow(InfoIcon.Shield, "安全补丁级别", Build.VERSION.SECURITY_PATCH.ifBlank { "未知" })
+            InfoRow(InfoIcon.Android, stringResource(R.string.iv_android_version), "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+            InfoRow(InfoIcon.Architecture, stringResource(R.string.iv_architecture), arch)
+            InfoRow(InfoIcon.Shield, stringResource(R.string.iv_security_patch), Build.VERSION.SECURITY_PATCH.ifBlank { appText(R.string.iv_unknown) })
         }
     }
 }
@@ -124,12 +125,12 @@ private fun HomeStatusCard(status: HomeStatus) {
             }
         }
         Column(Modifier.padding(start = 16.dp, top = 16.dp, end = 82.dp, bottom = 10.dp)) {
-            Text(status.state.title, color = colors.onSurface, fontSize = 22.sp,
+            Text(stringResource(status.state.title), color = colors.onSurface, fontSize = 22.sp,
                 lineHeight = 30.sp, fontWeight = FontWeight.Bold)
             val version = when (status.state) {
-                HomeState.Checking -> "正在连接"
-                HomeState.Unavailable -> "内核接口不可用"
-                else -> "接口版本：${IsolationProtocol.STATUS_VERSION}"
+                HomeState.Checking -> stringResource(R.string.iv_connecting)
+                HomeState.Unavailable -> stringResource(R.string.iv_kernel_unavailable)
+                else -> stringResource(R.string.iv_interface, IsolationProtocol.STATUS_VERSION)
             }
             Text(version, color = colors.onSurface, fontSize = 15.sp, lineHeight = 22.sp)
             Spacer(Modifier.height(10.dp))

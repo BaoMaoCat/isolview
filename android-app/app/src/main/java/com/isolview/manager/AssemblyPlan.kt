@@ -328,7 +328,7 @@ internal object AssemblyPlanDefaults {
     fun createMtDefault(now: String = currentTimestamp()): AssemblyPlan = AssemblyPlan(
         schemaVersion = 1,
         id = "mt_default",
-        name = "MT + Termux 标准隔离",
+        name = modelText(R.string.iv_mt_default) { "MT + Termux 标准隔离" },
         updatedAt = now,
         policy = PlanPolicy(
             targets = listOf(
@@ -371,7 +371,7 @@ internal object AssemblyPlanDefaults {
 
     fun createBlank(
         id: String = "plan_default",
-        name: String = "新建视图",
+        name: String = modelText(R.string.iv_new_view) { "新建视图" },
         now: String = currentTimestamp(),
     ): AssemblyPlan = createStandard(now).copy(
         id = id,
@@ -401,28 +401,28 @@ internal object AssemblyPlanValidator {
     // §7.1: Strictly forbidden host directories in mounts.live_binds
     val ForbiddenLiveBindRoots = listOf("/data/local/tmp", "/data/adb", "/data/isolation")
 
-    fun validateBind(bind: LiveBind, deltaDir: String, label: String = "绑定"): List<String> {
+    fun validateBind(bind: LiveBind, deltaDir: String, label: String = modelText(R.string.iv_bind) { "绑定" }): List<String> {
         val errors = mutableListOf<String>()
         val cleanDelta = normalizePosixPath(deltaDir)
-        if (bind.mode != "bind" && bind.mode != "rbind") errors += "$label mode 仅支持 bind 或 rbind"
+        if (bind.mode != "bind" && bind.mode != "rbind") errors += modelText(R.string.iv_bind_mode, label) { "$label mode 仅支持 bind 或 rbind" }
         checkAbsPath(bind.source, "$label src", errors)
         checkAbsPath(bind.destination, "$label dst", errors)
         val src = normalizePosixPath(bind.source)
         val dst = normalizePosixPath(bind.destination)
         for (path in listOf(src, dst)) {
             if ("//" in path || path.split('/').any { it == "." || it == ".." }) {
-                errors += "$label 路径包含空段、. 或 ..：$path"
+                errors += modelText(R.string.iv_invalid_segment, label, path) { "$label 路径包含空段、. 或 ..：$path" }
             }
         }
         for (forbidden in ForbiddenLiveBindRoots) {
             if (pathsOverlap(src, forbidden) || pathsOverlap(dst, forbidden)) {
-                errors += "$label 违反安全边界（§7.1）：严禁挂载敏感目录 $forbidden（当前 ${bind.source} → ${bind.destination}）"
+                errors += modelText(R.string.iv_sensitive_bind, label, forbidden, bind.source, bind.destination) { "$label 违反安全边界（§7.1）：严禁挂载敏感目录 $forbidden（当前 ${bind.source} → ${bind.destination}）" }
             }
         }
         if (cleanDelta.startsWith("/") && cleanDelta != "/" &&
             (pathsOverlap(src, cleanDelta) || pathsOverlap(dst, cleanDelta))
         ) {
-            errors += "$label 违反安全边界（§7.1）：严禁在视图内挂载写层所在路径 $cleanDelta"
+            errors += modelText(R.string.iv_delta_bind, label, cleanDelta) { "$label 违反安全边界（§7.1）：严禁在视图内挂载写层所在路径 $cleanDelta" }
         }
         return errors
     }
@@ -431,155 +431,155 @@ internal object AssemblyPlanValidator {
     fun validateForSave(plan: AssemblyPlan): List<String> {
         val errors = mutableListOf<String>()
         if (!AssemblyPlanIds.isValid(plan.id)) {
-            errors += "视图 ID 仅允许字母、数字、下划线与连字符，且须以字母或数字开头"
+            errors += modelText(R.string.iv_invalid_id) { "视图 ID 仅允许字母、数字、下划线与连字符，且须以字母或数字开头" }
         }
         if (plan.name.isBlank()) {
-            errors += "视图名称不能为空"
+            errors += modelText(R.string.iv_empty_name) { "视图名称不能为空" }
         }
         for (target in plan.policy.targets) {
             if (!pkgPattern.matches(target.packageName)) {
-                errors += "非法应用包名：${target.packageName}"
+                errors += modelText(R.string.iv_invalid_package, target.packageName) { "非法应用包名：${target.packageName}" }
             }
         }
-        checkAbsPath(plan.policy.baselinePath, "基线路径 (baseline_path)", errors)
+        checkAbsPath(plan.policy.baselinePath, modelText(R.string.iv_baseline_path) { "基线路径 (baseline_path)" }, errors)
         if (plan.policy.uts.enabled) {
             val rel = plan.policy.uts.release
             val ver = plan.policy.uts.version
             if (rel.isBlank()) {
-                errors += "启用 UTS 时 release 不能为空"
+                errors += modelText(R.string.iv_empty_release) { "启用 UTS 时 release 不能为空" }
             } else if (!kernelReleasePattern.matches(rel)) {
-                errors += "UTS release 须符合内核版本格式 major.minor.patch...（如 6.1.172-...），否则会触发 ART 崩溃"
+                errors += modelText(R.string.iv_release_format) { "UTS release 须符合内核版本格式 major.minor.patch...（如 6.1.172-...），否则会触发 ART 崩溃" }
             }
-            if (rel.length >= 65 || '\n' in rel || '\r' in rel) errors += "UTS release 须少于 65 字符且单行"
-            if (',' in rel) errors += "UTS release 不能包含逗号（mount -o 选项分隔符）"
-            if (ver.length >= 65 || '\n' in ver || '\r' in ver) errors += "UTS version 须少于 65 字符且单行"
-            if (',' in ver) errors += "UTS version 不能包含逗号（mount -o 选项分隔符）"
+            if (rel.length >= 65 || '\n' in rel || '\r' in rel) errors += modelText(R.string.iv_release_length) { "UTS release 须少于 65 字符且单行" }
+            if (',' in rel) errors += modelText(R.string.iv_release_comma) { "UTS release 不能包含逗号（mount -o 选项分隔符）" }
+            if (ver.length >= 65 || '\n' in ver || '\r' in ver) errors += modelText(R.string.iv_version_length) { "UTS version 须少于 65 字符且单行" }
+            if (',' in ver) errors += modelText(R.string.iv_version_comma) { "UTS version 不能包含逗号（mount -o 选项分隔符）" }
         }
         if (plan.policy.projectIds.size > 64) {
-            errors += "项目隐藏 ID (proj_hide_ids) 最多支持 64 项"
+            errors += modelText(R.string.iv_project_limit) { "项目隐藏 ID (proj_hide_ids) 最多支持 64 项" }
         }
         if (plan.policy.projectIds.any { it < 0 }) {
-            errors += "项目隐藏 ID 必须为非负整数"
+            errors += modelText(R.string.iv_project_number) { "项目隐藏 ID 必须为非负整数" }
         }
-        checkAbsPath(plan.base.imagePath, "基础镜像路径 (base.image_path)", errors)
-        checkAbsPath(plan.base.mountPoint, "基础镜像挂载点 (base.mount_point)", errors, forbidComma = true)
+        checkAbsPath(plan.base.imagePath, modelText(R.string.iv_image_path) { "基础镜像路径 (base.image_path)" }, errors)
+        checkAbsPath(plan.base.mountPoint, modelText(R.string.iv_image_mount) { "基础镜像挂载点 (base.mount_point)" }, errors, forbidComma = true)
         if (plan.base.expectedMd5.isNotBlank() && !md5Pattern.matches(plan.base.expectedMd5.trim())) {
-            errors += "expected_md5 须为 32 位十六进制字符串或留空"
+            errors += modelText(R.string.iv_md5) { "expected_md5 须为 32 位十六进制字符串或留空" }
         }
-        checkAbsPath(plan.mounts.mntinfo, "mountinfo 表路径", errors, forbidComma = true)
+        checkAbsPath(plan.mounts.mntinfo, modelText(R.string.iv_mountinfo_path) { "mountinfo 表路径" }, errors, forbidComma = true)
         if (plan.mounts.instances.any { it.useServelist } || plan.mounts.servelist.isNotBlank()) {
-            checkAbsPath(plan.mounts.servelist, "servelist 路径", errors, forbidComma = true)
+            checkAbsPath(plan.mounts.servelist, modelText(R.string.iv_servelist_path) { "servelist 路径" }, errors, forbidComma = true)
         }
         if (plan.mounts.replaceApkBind && !plan.mounts.mergeDataStorage) {
-            errors += "内核动态透传 /data/app 需要先启用单根模式（合并 /data 和 /storage）"
+            errors += modelText(R.string.iv_apps_root) { "内核动态透传 /data/app 需要先启用单根模式（合并 /data 和 /storage）" }
         }
         if (plan.mounts.replaceSystemPassthrough && !plan.mounts.mergeDataStorage) {
-            errors += "内核透传 /linkerconfig、/data/fonts、/apex 需要先启用单根模式（合并 /data 和 /storage）"
+            errors += modelText(R.string.iv_system_root) { "内核透传 /linkerconfig、/data/fonts、/apex 需要先启用单根模式（合并 /data 和 /storage）" }
         }
         if (plan.mounts.ptHides.size > 64) {
-            errors += "透传隐藏路径 (pt_hides) 最多支持 64 项"
+            errors += modelText(R.string.iv_hide_limit) { "透传隐藏路径 (pt_hides) 最多支持 64 项" }
         }
         if (plan.mounts.ptHides.isNotEmpty() && !plan.mounts.replaceSystemPassthrough) {
-            errors += "使用 pt_hides 路径隐藏需要先启用内核系统透传 (replace_system_passthrough)"
+            errors += modelText(R.string.iv_hide_requires) { "使用 pt_hides 路径隐藏需要先启用内核系统透传 (replace_system_passthrough)" }
         }
         val ptRoots = PlanScriptBuilder.systemPassthroughRoots(plan.mounts.liveBinds)
         for (hide in plan.mounts.ptHides) {
-            checkAbsPath(hide, "透传隐藏路径 (pt_hides)", errors, forbidComma = true)
+            checkAbsPath(hide, modelText(R.string.iv_hidden_path) { "透传隐藏路径 (pt_hides)" }, errors, forbidComma = true)
             if ("//" in hide || hide.split('/').any { it == "." || it == ".." }) {
-                errors += "透传隐藏路径包含空段、. 或 ..：$hide"
+                errors += modelText(R.string.iv_hidden_invalid, hide) { "透传隐藏路径包含空段、. 或 ..：$hide" }
             }
             if (ptRoots.none { root -> hide.startsWith("$root/") }) {
-                errors += "透传隐藏路径必须位于已启用的透传根目录下：$hide"
+                errors += modelText(R.string.iv_hidden_root, hide) { "透传隐藏路径必须位于已启用的透传根目录下：$hide" }
             }
         }
         if (plan.mounts.bootId.isNotBlank()) {
             val cleanBootId = plan.mounts.bootId.trim().lowercase()
             if (!uuidPattern.matches(cleanBootId)) {
-                errors += "boot_id 须为标准 UUID（xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）"
+                errors += modelText(R.string.iv_boot_format) { "boot_id 须为标准 UUID（xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）" }
             }
             if (!plan.mounts.replaceSystemPassthrough || "/dev" !in ptRoots) {
-                errors += "启用单源 boot_id 需要先启用内核系统透传并包含 /dev，以确保 /dev/ashmem<boot_id> 联动生效"
+                errors += modelText(R.string.iv_boot_dev) { "启用单源 boot_id 需要先启用内核系统透传并包含 /dev，以确保 /dev/ashmem<boot_id> 联动生效" }
             }
             if (plan.mounts.overrides.any { it.targetPath == "/proc/sys/kernel/random/boot_id" }) {
-                errors += "已启用内核单源 boot_id，请移除静态文件覆写中的 /proc/sys/kernel/random/boot_id 以免冲突"
+                errors += modelText(R.string.iv_boot_conflict) { "已启用内核单源 boot_id，请移除静态文件覆写中的 /proc/sys/kernel/random/boot_id 以免冲突" }
             }
         }
         if (plan.mounts.dyn.enabled) {
             val d = plan.mounts.dyn
             if (!plan.mounts.mergeProcSys) {
-                errors += "启用动态文件偏置 (dyn) 需要先将 /proc 和 /sys 合入根实例"
+                errors += modelText(R.string.iv_dyn_root) { "启用动态文件偏置 (dyn) 需要先将 /proc 和 /sys 合入根实例" }
             }
             if (d.memTotalMb !in 0..262144) {
-                errors += "动态内存总量 (dyn_mem_mb) 须在 0–262144 MiB 之间"
+                errors += modelText(R.string.iv_dyn_memory) { "动态内存总量 (dyn_mem_mb) 须在 0–262144 MiB 之间" }
             }
             if (d.battCap !in 0..100) {
-                errors += "动态电量目标 (dyn_batt_cap) 须在 0–100 之间（0 表示不覆写）"
+                errors += modelText(R.string.iv_dyn_battery) { "动态电量目标 (dyn_batt_cap) 须在 0–100 之间（0 表示不覆写）" }
             }
             if (d.gpuBias !in 0..100) {
-                errors += "GPU 负载偏置 (dyn_gpu_bias) 须在 0–100 之间"
+                errors += modelText(R.string.iv_dyn_gpu) { "GPU 负载偏置 (dyn_gpu_bias) 须在 0–100 之间" }
             }
         }
         if (plan.mounts.space.enabled) {
             val s = plan.mounts.space
             if (!plan.mounts.mergeDataStorage) {
-                errors += "启用虚拟存储池 (space) 需要先启用单根模式（合并 /data 和 /storage）"
+                errors += modelText(R.string.iv_space_root) { "启用虚拟存储池 (space) 需要先启用单根模式（合并 /data 和 /storage）" }
             }
             if (s.totalMb !in 1..16777216) {
-                errors += "虚拟存储池总容量 (space_mb) 须在 1–16777216 MiB 之间"
+                errors += modelText(R.string.iv_space_size) { "虚拟存储池总容量 (space_mb) 须在 1–16777216 MiB 之间" }
             }
             if (s.baseMb !in 0..16777216) {
-                errors += "虚拟存储池基础已用 (space_base_mb) 须在 0–16777216 MiB 之间"
+                errors += modelText(R.string.iv_space_used) { "虚拟存储池基础已用 (space_base_mb) 须在 0–16777216 MiB 之间" }
             }
             if (s.rsvMb !in 0..1048576) {
-                errors += "虚拟存储池保留空间 (space_rsv_mb) 须在 0–1048576 MiB 之间"
+                errors += modelText(R.string.iv_space_reserved) { "虚拟存储池保留空间 (space_rsv_mb) 须在 0–1048576 MiB 之间" }
             }
             if (s.baseMb > s.totalMb) {
-                errors += "虚拟存储池基础已用 (space_base_mb) 不能超过总容量 (space_mb)"
+                errors += modelText(R.string.iv_used_exceeds) { "虚拟存储池基础已用 (space_base_mb) 不能超过总容量 (space_mb)" }
             }
             if (s.rsvMb > s.totalMb) {
-                errors += "虚拟存储池保留空间 (space_rsv_mb) 不能超过总容量 (space_mb)"
+                errors += modelText(R.string.iv_reserved_exceeds) { "虚拟存储池保留空间 (space_rsv_mb) 不能超过总容量 (space_mb)" }
             }
         }
         if (plan.mounts.mergeDataStorage) {
             if (!plan.mounts.mergeStatic || !plan.mounts.mergeProcSys) {
-                errors += "合并 /data 和 /storage 前需先合并静态分区及 /proc、/sys"
+                errors += modelText(R.string.iv_merge_first) { "合并 /data 和 /storage 前需先合并静态分区及 /proc、/sys" }
             }
             val remaining = plan.mounts.physicalInstances.associate { it.scope to it.targetSubpath }
             if (remaining != mapOf("/" to "")) {
-                errors += "单根模式要求仅保留根 / 一个挂载点"
+                errors += modelText(R.string.iv_root_only) { "单根模式要求仅保留根 / 一个挂载点" }
             }
         } else if (plan.mounts.mergeProcSys) {
-            if (!plan.mounts.mergeStatic) errors += "合并 /proc 和 /sys 前需先合并静态分区"
+            if (!plan.mounts.mergeStatic) errors += modelText(R.string.iv_merge_static) { "合并 /proc 和 /sys 前需先合并静态分区" }
             val remaining = plan.mounts.physicalInstances.associate { it.scope to it.targetSubpath }
             if (remaining != mapOf("/" to "", "/data" to "/data", "/storage" to "/storage")) {
-                errors += "三实例模式要求保留根、/data 和 /storage 三个挂载点"
+                errors += modelText(R.string.iv_three_roots) { "三实例模式要求保留根、/data 和 /storage 三个挂载点" }
             }
         }
         if (plan.mounts.mergeStatic) {
             val instances = plan.mounts.instances
             if (instances.distinctBy { it.scope }.size != instances.size ||
                 instances.distinctBy { it.targetSubpath }.size != instances.size) {
-                errors += "合并时各区域的 scope 和挂载目标必须唯一"
+                errors += modelText(R.string.iv_unique_scopes) { "合并时各区域的 scope 和挂载目标必须唯一" }
             }
             for (scope in plan.mounts.mergedScopes) {
                 val region = instances.singleOrNull { it.scope == scope }
                 val live = if (scope == "/proc") "/mnt/.rp" else scope
                 if (region == null || region.targetSubpath != scope || region.live != live) {
-                    errors += "合并 $scope 要求目标为 $scope，live 为 $live"
+                    errors += modelText(R.string.iv_merge_target, scope, scope, live) { "合并 $scope 要求目标为 $scope，live 为 $live" }
                 } else if (':' in region.nodes) {
-                    errors += "$scope 的节点表路径不能含冒号"
+                    errors += modelText(R.string.iv_nodes_colon, scope) { "$scope 的节点表路径不能含冒号" }
                 }
             }
         }
         if (plan.mounts.instances.isEmpty()) {
-            errors += "至少需要配置 1 个 isolview 挂载实例（需包含根 / 实例）"
+            errors += modelText(R.string.iv_instance_required) { "至少需要配置 1 个 isolview 挂载实例（需包含根 / 实例）" }
         } else {
             val rootCount = plan.mounts.instances.count { it.scope == "/" && it.targetSubpath.isEmpty() }
             if (rootCount != 1) {
-                errors += "instances 必须恰好包含 1 个根实例（scope=\"/\", target_subpath=\"\"）"
+                errors += modelText(R.string.iv_one_root) { "instances 必须恰好包含 1 个根实例（scope=\"/\", target_subpath=\"\"）" }
             }
             for ((idx, inst) in plan.mounts.instances.withIndex()) {
-                val label = "实例 #${idx + 1} (${inst.scope})"
+                val label = modelText(R.string.iv_instance, idx + 1, inst.scope) { "实例 #${idx + 1} (${inst.scope})" }
                 checkAbsPath(inst.scope, "$label scope", errors, forbidComma = true)
                 if (inst.targetSubpath.isNotEmpty()) {
                     checkAbsPath(inst.targetSubpath, "$label target_subpath", errors)
@@ -588,21 +588,21 @@ internal object AssemblyPlanValidator {
                     (plan.mounts.mergeProcSys && inst.targetSubpath == "/proc") ||
                     (plan.mounts.mergeDataStorage && (inst.targetSubpath == "/data" || inst.targetSubpath == "/storage"))) &&
                     plan.mounts.liveBinds.any { it.destination == inst.targetSubpath }) {
-                    errors += "$label 与同路径的活体绑定冲突，请移除重复挂载"
+                    errors += modelText(R.string.iv_bind_conflict, label) { "$label 与同路径的活体绑定冲突，请移除重复挂载" }
                 }
-                checkAbsPath(inst.nodes, "$label nodes 表", errors, forbidComma = true)
+                checkAbsPath(inst.nodes, modelText(R.string.iv_node_table, label) { "$label nodes 表" }, errors, forbidComma = true)
                 if (inst.live.isNotBlank()) {
-                    checkAbsPath(inst.live, "$label live 路径", errors, forbidComma = true)
+                    checkAbsPath(inst.live, modelText(R.string.iv_live_path, label) { "$label live 路径" }, errors, forbidComma = true)
                 }
             }
         }
 
-        checkAbsPath(plan.delta.directory, "写层目录 (delta.dir)", errors, forbidComma = true)
+        checkAbsPath(plan.delta.directory, modelText(R.string.iv_delta_dir) { "写层目录 (delta.dir)" }, errors, forbidComma = true)
         if (plan.delta.directory == "/" || plan.delta.directory.count { it == '/' } < 2) {
-            errors += "写层目录层级过浅，拒绝使用系统顶层目录"
+            errors += modelText(R.string.iv_delta_shallow) { "写层目录层级过浅，拒绝使用系统顶层目录" }
         }
         if (plan.delta.selinuxContext.isBlank() || plan.delta.selinuxContext.any { it.isWhitespace() }) {
-            errors += "delta.selinux_context 不能为空或包含空白字符"
+            errors += modelText(R.string.iv_delta_label) { "delta.selinux_context 不能为空或包含空白字符" }
         }
 
         for ((idx, bind) in plan.mounts.liveBinds.withIndex()) {
@@ -612,7 +612,7 @@ internal object AssemblyPlanValidator {
         val allowedFaces = setOf("data", "obb", "media")
         for (face in plan.mounts.storageFaces) {
             if (face !in allowedFaces) {
-                errors += "不支持的 target_storage_faces 项：$face（仅支持 data / obb / media）"
+                errors += modelText(R.string.iv_unsupported_face, face) { "不支持的 target_storage_faces 项：$face（仅支持 data / obb / media）" }
             }
         }
         return errors
@@ -622,7 +622,7 @@ internal object AssemblyPlanValidator {
     fun validateForMount(plan: AssemblyPlan): List<String> {
         val errors = validateForSave(plan).toMutableList()
         if (plan.policy.targets.isEmpty()) {
-            errors += "视图尚未选择任何目标应用 (target_packages 为空)"
+            errors += modelText(R.string.iv_no_targets) { "视图尚未选择任何目标应用 (target_packages 为空)" }
         }
         return errors
     }
@@ -635,14 +635,14 @@ internal object AssemblyPlanValidator {
 
     private fun checkAbsPath(path: String, label: String, errors: MutableList<String>, forbidComma: Boolean = false) {
         if (!path.startsWith("/")) {
-            errors += "$label 必须是以 / 开头的绝对路径"
+            errors += modelText(R.string.iv_absolute, label) { "$label 必须是以 / 开头的绝对路径" }
             return
         }
         if (unsafePathChars.any { it in path }) {
-            errors += "$label 包含非法控制字符"
+            errors += modelText(R.string.iv_control_chars, label) { "$label 包含非法控制字符" }
         }
         if (forbidComma && ',' in path) {
-            errors += "$label 不能包含逗号（mount -o 选项分隔符）"
+            errors += modelText(R.string.iv_comma, label) { "$label 不能包含逗号（mount -o 选项分隔符）" }
         }
     }
 }
@@ -759,7 +759,7 @@ internal object AssemblyPlanCodec {
         if (rejectForbiddenFields) {
             val found = findForbiddenKeys(root)
             require(found.isEmpty()) {
-                "视图 JSON 包含禁止持久化的运行态字段：${found.sorted().joinToString(", ")}"
+                modelText(R.string.iv_runtime_json, found.sorted().joinToString(", ")) { "视图 JSON 包含禁止持久化的运行态字段：${found.sorted().joinToString(", ")}" }
             }
         }
         val policy = root.obj("policy")
@@ -775,7 +775,7 @@ internal object AssemblyPlanCodec {
             name = root.str("name"),
             updatedAt = root.optStr("updated_at", ""),
             policy = PlanPolicy(
-                targets = policy.arr("target_packages").map { PlanTarget(it as? String ?: error("target_packages 项须为字符串")) },
+                targets = policy.arr("target_packages").map { PlanTarget(it as? String ?: error(modelText(R.string.iv_package_string) { "target_packages 项须为字符串" })) },
                 baselinePath = policy.str("baseline_path"),
                 uts = PlanUts(
                     enabled = uts?.optBool("enabled", false) ?: false,
@@ -783,7 +783,7 @@ internal object AssemblyPlanCodec {
                     version = uts?.optStr("version", "") ?: "",
                 ),
                 projectIds = policy.optArr("proj_hide_ids").map {
-                    (it as? Number)?.toLong() ?: error("proj_hide_ids 项须为整数")
+                    (it as? Number)?.toLong() ?: error(modelText(R.string.iv_project_int) { "proj_hide_ids 项须为整数" })
                 },
             ),
             base = PlanBase(
@@ -801,7 +801,7 @@ internal object AssemblyPlanCodec {
                 replaceSystemPassthrough = mounts.optBool("replace_system_passthrough", false),
                 virtualBaseImage = mounts.optStr("virtual_base_image", ""),
                 virtualBaseMountPoint = mounts.optStr("virtual_base_mount_point", ""),
-                ptHides = mounts.optArr("pt_hides").map { it as? String ?: error("pt_hides 项须为字符串") },
+                ptHides = mounts.optArr("pt_hides").map { it as? String ?: error(modelText(R.string.iv_hidden_string) { "pt_hides 项须为字符串" }) },
                 instances = mounts.arr("instances").map { item ->
                     val o = item.asObj("instances[]")
                     PlanInstance(
@@ -810,7 +810,7 @@ internal object AssemblyPlanCodec {
                         nodes = o.str("nodes"),
                         live = o.optStr("live", ""),
                         useServelist = o.optBool("use_servelist", false),
-                        nodeEdits = o.optArr("node_edits").map { it as? String ?: error("无效的节点路径") },
+                        nodeEdits = o.optArr("node_edits").map { it as? String ?: error(modelText(R.string.iv_node_invalid) { "无效的节点路径" }) },
                         nodeRecipe = o.optObj("node_recipe")?.let { recipe ->
                             NodeRecipe(
                                 recipe.str("source"), recipe.optStr("source_sha256", ""),
@@ -818,12 +818,12 @@ internal object AssemblyPlanCodec {
                                 recipe.arr("rules").map { entry ->
                                     val rule = entry.asObj("rules[]")
                                     NodeRule(rule.str("path"), rule.obj("values").map { (k, v) ->
-                                        k.toInt() to (v as? String ?: error("无效节点属性"))
+                                        k.toInt() to (v as? String ?: error(modelText(R.string.iv_node_attr) { "无效节点属性" }))
                                     }.toMap())
                                 },
                             )
                         },
-                        addedNodes = o.optArr("added_nodes").map { it as? String ?: error("无效的新增节点路径") },
+                        addedNodes = o.optArr("added_nodes").map { it as? String ?: error(modelText(R.string.iv_node_new_invalid) { "无效的新增节点路径" }) },
                     )
                 },
                 liveBinds = mounts.arr("live_binds").map { item ->
@@ -835,7 +835,7 @@ internal object AssemblyPlanCodec {
                     )
                 },
                 storageFaces = mounts.optArr("target_storage_faces").map {
-                    it as? String ?: error("target_storage_faces 项须为字符串")
+                    it as? String ?: error(modelText(R.string.iv_face_string) { "target_storage_faces 项须为字符串" })
                 }.ifEmpty { AssemblyPlanDefaults.standardStorageFaces() },
                 overrides = mounts.optArr("overrides").map { item ->
                     val o = item.asObj("overrides[]")
@@ -891,7 +891,7 @@ internal object AssemblyPlanCodec {
 
     @Suppress("UNCHECKED_CAST")
     private fun Any?.asObj(context: String): Map<String, Any?> =
-        this as? Map<String, Any?> ?: throw IllegalArgumentException("$context 须为 JSON 对象")
+        this as? Map<String, Any?> ?: throw IllegalArgumentException(modelText(R.string.iv_json_object, context) { "$context 须为 JSON 对象" })
 
     private fun Map<String, Any?>.obj(key: String): Map<String, Any?> =
         this[key].asObj(key)
@@ -901,13 +901,13 @@ internal object AssemblyPlanCodec {
         this[key] as? Map<String, Any?>
 
     private fun Map<String, Any?>.arr(key: String): List<Any?> =
-        this[key] as? List<Any?> ?: throw IllegalArgumentException("缺少数组字段：$key")
+        this[key] as? List<Any?> ?: throw IllegalArgumentException(modelText(R.string.iv_array_missing, key) { "缺少数组字段：$key" })
 
     private fun Map<String, Any?>.optArr(key: String): List<Any?> =
         (this[key] as? List<Any?>).orEmpty()
 
     private fun Map<String, Any?>.str(key: String): String =
-        this[key] as? String ?: throw IllegalArgumentException("缺少字符串字段：$key")
+        this[key] as? String ?: throw IllegalArgumentException(modelText(R.string.iv_string_missing, key) { "缺少字符串字段：$key" })
 
     private fun Map<String, Any?>.optStr(key: String, default: String): String =
         this[key] as? String ?: default
@@ -967,7 +967,7 @@ internal class AssemblyPlanDirectoryRepository(private val profilesDir: File) {
         val normalized = plan.normalized().copy(
             updatedAt = plan.updatedAt.ifBlank { AssemblyPlanDefaults.currentTimestamp() },
         )
-        require(AssemblyPlanIds.isValid(normalized.id)) { "非法视图 ID：${normalized.id}" }
+        require(AssemblyPlanIds.isValid(normalized.id)) { modelText(R.string.iv_id_invalid, normalized.id) { "非法视图 ID：${normalized.id}" } }
         profilesDir.mkdirs()
         val target = profileFile(normalized.id)
         val tmp = File(profilesDir, ".${normalized.id}.json.tmp")
@@ -985,7 +985,7 @@ internal class AssemblyPlanDirectoryRepository(private val profilesDir: File) {
     }
 
     fun profileFile(id: String): File {
-        require(AssemblyPlanIds.isValid(id)) { "非法视图 ID：$id" }
+        require(AssemblyPlanIds.isValid(id)) { modelText(R.string.iv_id_invalid, id) { "非法视图 ID：$id" } }
         return File(profilesDir, "$id.json")
     }
 
@@ -1042,9 +1042,9 @@ internal object SimpleJson {
         val parser = Parser(text)
         val value = parser.parseValue()
         parser.skipWhitespace()
-        require(parser.isAtEnd()) { "JSON 尾部存在多余字符" }
+        require(parser.isAtEnd()) { modelText(R.string.iv_trailing_json) { "JSON 尾部存在多余字符" } }
         @Suppress("UNCHECKED_CAST")
-        return value as? Map<String, Any?> ?: throw IllegalArgumentException("根节点必须是 JSON 对象")
+        return value as? Map<String, Any?> ?: throw IllegalArgumentException(modelText(R.string.iv_json_root) { "根节点必须是 JSON 对象" })
     }
 
     fun stringify(value: Any?, indentStep: Int = 2): String = buildString {
@@ -1135,7 +1135,7 @@ internal object SimpleJson {
 
         fun parseValue(): Any? {
             skipWhitespace()
-            require(pos < src.length) { "JSON 意外结束" }
+            require(pos < src.length) { modelText(R.string.iv_json_end) { "JSON 意外结束" } }
             return when (src[pos]) {
                 '{' -> parseObj()
                 '[' -> parseArr()
@@ -1144,7 +1144,7 @@ internal object SimpleJson {
                 'f' -> { expectLiteral("false"); false }
                 'n' -> { expectLiteral("null"); null }
                 '-', in '0'..'9' -> parseNum()
-                else -> throw IllegalArgumentException("位置 $pos 遇到非法字符 '${src[pos]}'")
+                else -> throw IllegalArgumentException(modelText(R.string.iv_json_character, pos, src[pos]) { "位置 $pos 遇到非法字符 '${src[pos]}'" })
             }
         }
 
@@ -1158,18 +1158,18 @@ internal object SimpleJson {
             }
             while (true) {
                 skipWhitespace()
-                require(pos < src.length && src[pos] == '"') { "位置 $pos 期望对象键名字符串" }
+                require(pos < src.length && src[pos] == '"') { modelText(R.string.iv_json_key, pos) { "位置 $pos 期望对象键名字符串" } }
                 val key = parseStr()
                 skipWhitespace()
-                require(pos < src.length && src[pos] == ':') { "位置 $pos 期望 ':'" }
+                require(pos < src.length && src[pos] == ':') { modelText(R.string.iv_json_colon, pos) { "位置 $pos 期望 ':'" } }
                 pos++
                 map[key] = parseValue()
                 skipWhitespace()
-                require(pos < src.length) { "JSON 对象未闭合" }
+                require(pos < src.length) { modelText(R.string.iv_json_unclosed) { "JSON 对象未闭合" } }
                 when (src[pos]) {
                     ',' -> pos++
                     '}' -> { pos++; return map }
-                    else -> throw IllegalArgumentException("位置 $pos 期望 ',' 或 '}'")
+                    else -> throw IllegalArgumentException(modelText(R.string.iv_json_brace, pos) { "位置 $pos 期望 ',' 或 '}'" })
                 }
             }
         }
@@ -1185,11 +1185,11 @@ internal object SimpleJson {
             while (true) {
                 list += parseValue()
                 skipWhitespace()
-                require(pos < src.length) { "JSON 数组未闭合" }
+                require(pos < src.length) { modelText(R.string.iv_array_unclosed) { "JSON 数组未闭合" } }
                 when (src[pos]) {
                     ',' -> pos++
                     ']' -> { pos++; return list }
-                    else -> throw IllegalArgumentException("位置 $pos 期望 ',' 或 ']'")
+                    else -> throw IllegalArgumentException(modelText(R.string.iv_json_bracket, pos) { "位置 $pos 期望 ',' 或 ']'" })
                 }
             }
         }
@@ -1202,7 +1202,7 @@ internal object SimpleJson {
                 when (ch) {
                     '"' -> return sb.toString()
                     '\\' -> {
-                        require(pos < src.length) { "字符串转义意外结束" }
+                        require(pos < src.length) { modelText(R.string.iv_escape_end) { "字符串转义意外结束" } }
                         when (val esc = src[pos++]) {
                             '"', '\\', '/' -> sb.append(esc)
                             'b' -> sb.append('\b')
@@ -1211,18 +1211,18 @@ internal object SimpleJson {
                             'r' -> sb.append('\r')
                             't' -> sb.append('\t')
                             'u' -> {
-                                require(pos + 4 <= src.length) { "非法 Unicode 转义" }
+                                require(pos + 4 <= src.length) { modelText(R.string.iv_unicode) { "非法 Unicode 转义" } }
                                 val hex = src.substring(pos, pos + 4)
                                 pos += 4
                                 sb.append(hex.toInt(16).toChar())
                             }
-                            else -> throw IllegalArgumentException("非法转义字符 \\$esc")
+                            else -> throw IllegalArgumentException(modelText(R.string.iv_escape, esc) { "非法转义字符 \\$esc" })
                         }
                     }
                     else -> sb.append(ch)
                 }
             }
-            throw IllegalArgumentException("JSON 字符串未闭合")
+            throw IllegalArgumentException(modelText(R.string.iv_string_end) { "JSON 字符串未闭合" })
         }
 
         private fun parseNum(): Number {
@@ -1243,14 +1243,14 @@ internal object SimpleJson {
             }
             val token = src.substring(start, pos)
             return if (isFloat) {
-                token.toDoubleOrNull() ?: throw IllegalArgumentException("非法数字：$token")
+                token.toDoubleOrNull() ?: throw IllegalArgumentException(modelText(R.string.iv_number, token) { "非法数字：$token" })
             } else {
-                token.toLongOrNull() ?: throw IllegalArgumentException("非法整数：$token")
+                token.toLongOrNull() ?: throw IllegalArgumentException(modelText(R.string.iv_integer, token) { "非法整数：$token" })
             }
         }
 
         private fun expectLiteral(lit: String) {
-            require(src.startsWith(lit, pos)) { "位置 $pos 期望 $lit" }
+            require(src.startsWith(lit, pos)) { modelText(R.string.iv_expected, pos, lit) { "位置 $pos 期望 $lit" } }
             pos += lit.length
         }
     }
@@ -1258,7 +1258,7 @@ internal object SimpleJson {
 
 internal fun AssemblyPlan.duplicateAs(newId: String): AssemblyPlan = copy(
     id = newId,
-    name = "$name (副本)",
+    name = modelText(R.string.iv_copy, name) { "$name (副本)" },
     policy = policy.copy(targets = emptyList()),
     delta = delta.copy(directory = AssemblyPlanDefaults.defaultDeltaDir(newId)),
 )
@@ -1272,13 +1272,13 @@ internal fun validateOwnership(
     val others = plans.filterNot { it.id == plan.id }
     for (other in others) {
         require(!AssemblyPlanValidator.pathsOverlap(plan.delta.directory, other.delta.directory)) {
-            "写层与视图「${other.name}」重叠，请选择独立目录"
+            modelText(R.string.iv_delta_overlap, other.name) { "写层与视图「${other.name}」重叠，请选择独立目录" }
         }
     }
     for (target in plan.policy.targets) {
         val uid = uids[target.packageName]
         val owner = uid?.let(owners::get)
-        require(owner == null || owner == plan.id) { "UID $uid 已归属 $owner" }
-        require(others.none { target in it.policy.targets }) { "应用 ${target.packageName} 已归属其他视图" }
+        require(owner == null || owner == plan.id) { modelText(R.string.iv_uid_owner, uid, owner) { "UID $uid 已归属 $owner" } }
+        require(others.none { target in it.policy.targets }) { modelText(R.string.iv_package_owner, target.packageName) { "应用 ${target.packageName} 已归属其他视图" } }
     }
 }

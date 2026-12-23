@@ -59,7 +59,7 @@ internal object BaselineRepository {
         val seen = mutableSetOf<String>()
         while (true) {
             if (path != "/") checkSource(path)
-            require(seen.add(path) && seen.size <= 42) { "目标路径存在循环或过多软链接" }
+            require(seen.add(path) && seen.size <= 42) { modelText(R.string.iv_symlink_loop) { "目标路径存在循环或过多软链接" } }
             if (path == MOUNTINFO_TARGET) return Destination(display, path, false)
             val bind = binds.filter { path == it.destination || path.startsWith(it.destination + "/") }
                 .maxByOrNull { it.destination.length }
@@ -75,8 +75,8 @@ internal object BaselineRepository {
             }
             when (hit) {
                 NodeCheck.Directory -> {
-                    require(source.isNotBlank()) { "在线编辑请填写完整的目标文件名" }
-                    require(!appended) { "$display 已是目录，请指定其他文件名" }
+                    require(source.isNotBlank()) { modelText(R.string.iv_full_name) { "在线编辑请填写完整的目标文件名" } }
+                    require(!appended) { modelText(R.string.iv_directory_exists, display) { "$display 已是目录，请指定其他文件名" } }
                     val name = source.substringAfterLast('/')
                     display = display.trimEnd('/') + "/" + name
                     path = path.trimEnd('/') + "/" + name
@@ -97,7 +97,7 @@ internal object BaselineRepository {
                 }
                 is NodeCheck.Error -> error(hit.reason)
                 else -> {
-                    require(appended || !target.trim().endsWith('/')) { "目标目录不存在：$display" }
+                    require(appended || !target.trim().endsWith('/')) { modelText(R.string.iv_directory_missing, display) { "目标目录不存在：$display" } }
                     return Destination(display, path, hit is NodeCheck.Missing)
                 }
             }
@@ -146,18 +146,18 @@ internal object BaselineRepository {
         if (!cleanTarget.startsWith("/") || cleanTarget == "/" ||
             cleanTarget.any { it.isISOControl() || it == '\t' }
         ) {
-            return@withContext NodeCheck.Error("目标视图路径须为规范的绝对文件路径")
+            return@withContext NodeCheck.Error(modelText(R.string.iv_target_path) { "目标视图路径须为规范的绝对文件路径" })
         }
         val inst = matchingInstance(instances, cleanTarget)
-            ?: return@withContext NodeCheck.Error("找不到与 $cleanTarget 匹配的 isolview 挂载实例")
+            ?: return@withContext NodeCheck.Error(modelText(R.string.iv_matching_mount, cleanTarget) { "找不到与 $cleanTarget 匹配的 isolview 挂载实例" })
         val nodesPath = normalizePosixPath(inst.nodes)
         if (nodesPath.isBlank()) {
-            return@withContext NodeCheck.Error("实例 ${inst.scope} 未配置节点表路径 (nodes)")
+            return@withContext NodeCheck.Error(modelText(R.string.iv_missing_nodes, inst.scope) { "实例 ${inst.scope} 未配置节点表路径 (nodes)" })
         }
         val cleanSrc = normalizePosixPath(sourcePath)
         if (!hasDraft && cleanSrc.isNotBlank()) {
             runCatching { checkSource(cleanSrc) }.onFailure {
-                return@withContext NodeCheck.Error(it.message ?: "宿主源路径不合法")
+                return@withContext NodeCheck.Error(it.message ?: modelText(R.string.iv_source_invalid) { "宿主源路径不合法" })
             }
         }
         val escaped = escapeNodePath(cleanTarget)
@@ -186,7 +186,7 @@ internal object BaselineRepository {
             fi
         """.trimIndent()
         val out = runCatching { RootDeviceSource.command(script, maxOutput = 4096).trim() }
-            .getOrElse { return@withContext NodeCheck.Error(it.message ?: "校验节点表失败") }
+            .getOrElse { return@withContext NodeCheck.Error(it.message ?: modelText(R.string.iv_nodes_validation) { "校验节点表失败" }) }
         when {
             out.startsWith("ERR:") -> NodeCheck.Error(out.removePrefix("ERR:"))
             out == "MISS" -> NodeCheck.Missing(inst.scope, nodesPath)
@@ -200,14 +200,14 @@ internal object BaselineRepository {
                 val nid = parts.getOrNull(1)?.toLongOrNull() ?: 0L
                 NodeCheck.Found(inst.scope, nodesPath, hasContent = nid > 0L)
             }
-            else -> NodeCheck.Error("节点表校验返回异常：$out")
+            else -> NodeCheck.Error(modelText(R.string.iv_nodes_output, out) { "节点表校验返回异常：$out" })
         }
     }
 
     internal fun checkSource(path: String) {
         require(path.startsWith("/") && path.length < 4096 &&
             path.none { it.isISOControl() } && path.split('/').drop(1).none { it in setOf("", ".", "..") }
-        ) { "基线文件需要规范的绝对路径" }
+        ) { modelText(R.string.iv_baseline_absolute) { "基线文件需要规范的绝对路径" } }
     }
 
     suspend fun read(path: String): String = withContext(Dispatchers.IO) {
@@ -225,14 +225,14 @@ internal object BaselineRepository {
         val result = RootDeviceSource.command(script, maxOutput = LIMIT + 32)
         val content = result.substringAfter('\n', "")
         check(result.substringBefore('\n').toIntOrNull() == content.toByteArray().size && '\uFFFD' !in content) {
-            "读取长度或编码异常，请检查文件后重试"
+            modelText(R.string.iv_encoding) { "读取长度或编码异常，请检查文件后重试" }
         }
         content
     }
 
     internal fun destination(id: String, filename: String, bytes: ByteArray): String {
         require(AssemblyPlanIds.isValid(id))
-        require(filename.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.-]*"))) { "文件名仅支持英文、数字、点、下划线和连字符" }
+        require(filename.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.-]*"))) { modelText(R.string.iv_filename) { "文件名仅支持英文、数字、点、下划线和连字符" } }
         val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         return "$ROOT/$id/$hash/$filename"
     }
@@ -297,7 +297,7 @@ internal object BaselineRepository {
             echo "${'$'}tgt"
         """.trimIndent()
         require(AssemblyPlanIds.isValid(id))
-        require(filename.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.-]*"))) { "文件名仅支持英文、数字、点、下划线和连字符" }
+        require(filename.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.-]*"))) { modelText(R.string.iv_filename) { "文件名仅支持英文、数字、点、下划线和连字符" } }
         return RootDeviceSource.command(script, maxOutput = 4096).trim()
     }
 
@@ -347,7 +347,7 @@ internal object BaselineRepository {
                     inline != null -> storeBytes(plan.id, fname, inline.toByteArray())
                     ov.sourcePath.startsWith("$ROOT/${plan.id}/") -> ov.sourcePath
                     ov.sourcePath.isNotBlank() -> copyHostFile(plan.id, ov.sourcePath, fname)
-                    else -> error("覆写规则 ${ov.targetPath} 缺少源文件或内容")
+                    else -> error(modelText(R.string.iv_override_missing, ov.targetPath) { "覆写规则 ${ov.targetPath} 缺少源文件或内容" })
                 }
                 FileOverride(ov.targetPath, stored)
             }
@@ -357,7 +357,7 @@ internal object BaselineRepository {
                 val baseServe = if (mounts.servelist.isNotBlank()) stripOverrideLines(read(mounts.servelist)) else ""
                 val oLines = finalOverrides.map { ov ->
                     val inst = matchingInstance(mounts.instances, ov.targetPath)
-                        ?: error("找不到与 ${ov.targetPath} 匹配的挂载实例")
+                        ?: error(modelText(R.string.iv_mount_match, ov.targetPath) { "找不到与 ${ov.targetPath} 匹配的挂载实例" })
                     "O ${inst.scope}\t${ov.targetPath}\t${ov.sourcePath}"
                 }
                 val combined = buildString {

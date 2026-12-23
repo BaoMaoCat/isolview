@@ -9,17 +9,17 @@ import java.io.InputStream
 internal object BaselineEditor {
     private val spaces = Regex("[ \\t]+")
     private const val LIMIT = 16 * 1024 * 1024
-    val labels = listOf(
-        "挂载 ID", "父挂载 ID", "设备号（主:次）", "根目录", "挂载点", "挂载选项",
-        "可选字段（可留空）", "文件系统", "来源", "超级块选项",
+    val labels get() = listOf(
+        modelText(R.string.iv_mount_id) { "挂载 ID" }, modelText(R.string.iv_parent_id) { "父挂载 ID" }, modelText(R.string.iv_device_number) { "设备号（主:次）" }, modelText(R.string.iv_root) { "根目录" }, modelText(R.string.iv_mount_point) { "挂载点" }, modelText(R.string.iv_mount_options) { "挂载选项" },
+        modelText(R.string.iv_optional_fields) { "可选字段（可留空）" }, modelText(R.string.iv_filesystem) { "文件系统" }, modelText(R.string.iv_source) { "来源" }, modelText(R.string.iv_super_options) { "超级块选项" },
     )
 
     data class Row(val line: Int, val text: String, val fields: List<String>)
 
     fun parse(text: String): List<Row> {
-        require(text.isNotBlank()) { "挂载表不能为空" }
-        require(text.toByteArray().size <= LIMIT) { "挂载表超过 16 MiB" }
-        require('\u0000' !in text && '\r' !in text) { "请使用 LF 换行，不能包含 NUL" }
+        require(text.isNotBlank()) { modelText(R.string.iv_empty_mounts) { "挂载表不能为空" } }
+        require(text.toByteArray().size <= LIMIT) { modelText(R.string.iv_big_mounts) { "挂载表超过 16 MiB" } }
+        require('\u0000' !in text && '\r' !in text) { modelText(R.string.iv_newline) { "请使用 LF 换行，不能包含 NUL" } }
         val ids = mutableSetOf<Int>()
         return buildList {
             text.splitToSequence('\n').forEachIndexed { index, row ->
@@ -33,8 +33,8 @@ internal object BaselineEditor {
                         id != null && id > 0 && fields[1].toUIntOrNull() != null &&
                         device?.size == 2 && device.all { it.toUIntOrNull() != null } &&
                         fields[3].startsWith('/') && fields[4].startsWith('/')
-                ) { "第 ${index + 1} 行格式错误，请检查 ID、设备号、路径与分隔符" }
-                require(ids.add(id)) { "第 ${index + 1} 行挂载 ID $id 重复" }
+                ) { modelText(R.string.iv_bad_mount_row, index + 1) { "第 ${index + 1} 行格式错误，请检查 ID、设备号、路径与分隔符" } }
+                require(ids.add(id)) { modelText(R.string.iv_duplicate_mount, index + 1, id) { "第 ${index + 1} 行挂载 ID $id 重复" } }
                 val optional = fields.subList(6, separator).joinToString(" ")
                 add(Row(index, row, fields.take(6) + optional + fields.takeLast(3)))
             }
@@ -53,7 +53,7 @@ internal object BaselineEditor {
             require(fields.size == labels.size)
             fields.forEachIndexed { i, value ->
                 require('\n' !in value && (i == 6 || (value.isNotBlank() && !spaces.containsMatchIn(value)))) {
-                    "请检查${labels[i]}，路径空格请写成 \\040"
+                    modelText(R.string.iv_field_format, labels[i]) { "请检查${labels[i]}，路径空格请写成 \\040" }
                 }
             }
             val row = (fields.take(7).filter { it.isNotBlank() } + "-" + fields.takeLast(3)).joinToString(" ")
@@ -70,7 +70,7 @@ internal object BaselineEditor {
         while (true) {
             val n = stream.read(buffer)
             if (n < 0) break
-            require(bytes.size() + n <= LIMIT) { "文件超过 16 MiB" }
+            require(bytes.size() + n <= LIMIT) { modelText(R.string.iv_big_file) { "文件超过 16 MiB" } }
             bytes.write(buffer, 0, n)
         }
         return bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
@@ -83,7 +83,7 @@ internal object BaselineEditor {
         return buildList {
             for ((id, row) in before) if (after[id]?.text != row.text) add("− ${row.text}")
             for ((id, row) in after) if (before[id]?.text != row.text) add("+ ${row.text}")
-            if (before.keys.filter { it in after } != after.keys.filter { it in before }) add("挂载顺序发生变化")
+            if (before.keys.filter { it in after } != after.keys.filter { it in before }) add(modelText(R.string.iv_mount_order) { "挂载顺序发生变化" })
         }
     }
 }

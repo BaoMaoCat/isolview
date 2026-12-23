@@ -12,6 +12,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -43,6 +44,7 @@ internal fun AddOverrideDialog(
     var source by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     fun submit(openEditor: Boolean) {
@@ -59,16 +61,16 @@ internal fun AddOverrideDialog(
                 when {
                     path == BaselineRepository.MOUNTINFO_TARGET -> onAddMountInfo()
                     result.blockedBy != null ->
-                        error = "目标 ${result.display} 由宿主绑定 ${result.blockedBy} 提供，节点覆写会被遮住"
+                        error = context.getString(R.string.editor_blocked_target, result.display, result.blockedBy)
                     path in existingTargets || result.display in existingTargets ->
-                        error = "已存在针对 ${result.display} 的覆写规则，请直接点击编辑"
+                        error = context.getString(R.string.editor_existing_target, result.display)
                     result.missing && path !in pendingNodes -> onMissing(path, cleanSource)
                     else -> onAdd(path, cleanSource, openEditor)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = e.message ?: "校验目标路径失败"
+                error = e.message ?: context.getString(R.string.editor_target_error)
             } finally {
                 busy = false
             }
@@ -78,11 +80,11 @@ internal fun AddOverrideDialog(
     if (hidden) return
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("新增自定义文件覆写") },
+        title = { Text(stringResource(R.string.editor_new_override)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "填已有目录会沿用宿主文件名，填完整文件路径可重命名。填 /proc/self/mountinfo 时将打开专用挂载表编辑器。",
+                    stringResource(R.string.editor_override_help),
                     fontSize = 12.sp,
                     color = Color(0xFF4D625E),
                     lineHeight = 17.sp,
@@ -91,7 +93,7 @@ internal fun AddOverrideDialog(
                     value = target,
                     onValueChange = { target = it; error = null },
                     enabled = !busy,
-                    label = { Text("目标目录或文件路径") },
+                    label = { Text(stringResource(R.string.editor_target)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -99,7 +101,7 @@ internal fun AddOverrideDialog(
                     value = source,
                     onValueChange = { source = it; error = null },
                     enabled = !busy,
-                    label = { Text("宿主源文件路径（可选，留空则在线编辑）") },
+                    label = { Text(stringResource(R.string.editor_host_source)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -111,17 +113,17 @@ internal fun AddOverrideDialog(
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (source.isBlank()) {
                     Button(enabled = !busy && target.isNotBlank(), onClick = { submit(openEditor = true) }) {
-                        Text("校验并编辑内容")
+                        Text(stringResource(R.string.editor_validate_edit))
                     }
                 } else {
                     Button(enabled = !busy && target.isNotBlank(), onClick = { submit(openEditor = false) }) {
-                        Text("校验并添加")
+                        Text(stringResource(R.string.editor_validate_add))
                     }
                 }
             }
         },
         dismissButton = {
-            TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") }
+            TextButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(R.string.editor_cancel)) }
         },
     )
 }
@@ -136,7 +138,8 @@ internal fun FileOverrideEditorScreen(
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
     var text by remember(targetPath, sourcePath, initialDraft) { mutableStateOf(initialDraft.orEmpty()) }
     var busy by remember { mutableStateOf(initialDraft == null && sourcePath.isNotBlank()) }
@@ -154,7 +157,7 @@ internal fun FileOverrideEditorScreen(
         try {
             val loaded = withContext(Dispatchers.IO) { BaselineRepository.read(sourcePath) }
             if (loaded.length > OV_RAW_LIMIT) {
-                message = "文件超过 256 KiB，不支持在线编辑；请直接替换宿主源文件路径或重新导入。"
+                message = context.getString(R.string.editor_large_file)
                 isError = true
             } else {
                 text = loaded
@@ -162,7 +165,7 @@ internal fun FileOverrideEditorScreen(
         } catch (c: CancellationException) {
             throw c
         } catch (e: Exception) {
-            message = e.message ?: "读取文件失败"
+            message = e.message ?: context.getString(R.string.editor_read_failed)
             isError = true
         } finally {
             busy = false
@@ -178,11 +181,11 @@ internal fun FileOverrideEditorScreen(
                 val imported = withContext(Dispatchers.IO) {
                     val out = ByteArrayOutputStream()
                     val buf = ByteArray(8192)
-                    checkNotNull(resolver.openInputStream(uri)) { "无法打开文件" }.use { ins ->
+                    checkNotNull(resolver.openInputStream(uri)) { context.getString(R.string.editor_open_failed) }.use { ins ->
                         while (true) {
                             val n = ins.read(buf)
                             if (n < 0) break
-                            require(out.size() + n <= OV_RAW_LIMIT) { "导入文本超过 256 KiB，请直接填写宿主路径" }
+                            require(out.size() + n <= OV_RAW_LIMIT) { context.getString(R.string.editor_large_import) }
                             out.write(buf, 0, n)
                         }
                     }
@@ -193,7 +196,7 @@ internal fun FileOverrideEditorScreen(
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                message = e.message ?: "导入失败"
+                message = e.message ?: context.getString(R.string.editor_import_failed)
                 isError = true
             } finally {
                 busy = false
@@ -206,13 +209,13 @@ internal fun FileOverrideEditorScreen(
             val content = text
             try {
                 withContext(Dispatchers.IO) {
-                    checkNotNull(resolver.openOutputStream(uri, "wt")) { "无法写入文件" }
+                    checkNotNull(resolver.openOutputStream(uri, "wt")) { context.getString(R.string.editor_write_failed) }
                         .use { it.write(content.toByteArray()) }
                 }
-                message = "已导出文件"
+                message = context.getString(R.string.editor_exported)
                 isError = false
             } catch (e: Exception) {
-                message = e.message ?: "导出失败"
+                message = e.message ?: context.getString(R.string.editor_export_failed)
                 isError = true
             }
         }
@@ -225,24 +228,24 @@ internal fun FileOverrideEditorScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") }
-                    Text("编辑覆写内容", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 19.sp)
-                    Button(enabled = !busy, onClick = { onApply(text) }) { Text("应用草稿") }
+                    TextButton(onClick = onDismiss, enabled = !busy) { Text(stringResource(R.string.editor_cancel)) }
+                    Text(stringResource(R.string.editor_override_title), Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 19.sp)
+                    Button(enabled = !busy, onClick = { onApply(text) }) { Text(stringResource(R.string.editor_apply_draft)) }
                 }
-                Text("目标：$targetPath", color = ovMint, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                Text(stringResource(R.string.editor_target_path, targetPath), color = ovMint, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Text(
-                    "保存视图后将写入独立只读副本（不混入写层），重新装配后生效。",
+                    stringResource(R.string.editor_override_save),
                     fontSize = 12.sp,
                     color = Color(0xFF4D625E),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(enabled = !busy, onClick = { importer.launch(arrayOf("*/*")) }) { Text("导入") }
+                    TextButton(enabled = !busy, onClick = { importer.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.editor_import)) }
                     TextButton(enabled = !busy, onClick = {
                         val name = BaselineRepository.sanitizeFilename(targetPath, "override")
                         exporter.launch("$planId-$name")
-                    }) { Text("导出") }
+                    }) { Text(stringResource(R.string.editor_export)) }
                     Spacer(Modifier.weight(1f))
-                    TextButton(enabled = !busy, onClick = onDelete) { Text("删除规则", color = ovRose) }
+                    TextButton(enabled = !busy, onClick = onDelete) { Text(stringResource(R.string.editor_delete_override), color = ovRose) }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 message?.let { Text(it, color = if (isError) ovRose else ovMint, fontSize = 13.sp) }
@@ -253,14 +256,14 @@ internal fun FileOverrideEditorScreen(
                             text = it
                             message = null
                         } else {
-                            message = "文本超过 256 KiB"
+                            message = context.getString(R.string.editor_text_limit)
                             isError = true
                         }
                     },
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(bottom = 12.dp),
                     textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
-                    placeholder = { Text("在此输入或导入要覆写的文件内容（留空表示 0 字节空文件）") },
+                    placeholder = { Text(stringResource(R.string.editor_content_hint)) },
                 )
             }
         }

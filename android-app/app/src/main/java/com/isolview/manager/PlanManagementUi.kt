@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -81,7 +82,7 @@ internal fun LazyListScope.planDashboardItems(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(saveBanner, Modifier.weight(1f), color = UiInk, fontSize = 13.sp, lineHeight = 18.sp)
-                TextButton(onClick = onDismissBanner) { Text("知道了") }
+                TextButton(onClick = onDismissBanner) { Text(stringResource(R.string.plan_ui_got_it)) }
             }
         }
     }
@@ -121,7 +122,7 @@ internal fun LazyListScope.planDashboardItems(
                         },
                     )
                 },
-                label = "状态卡下方的执行进度",
+                label = stringResource(R.string.plan_ui_progress_label),
             ) { shown ->
                 if (shown == null) {
                     Spacer(Modifier.fillMaxWidth())
@@ -186,7 +187,7 @@ private fun ViewDetailCard(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("视图详情", color = UiMint, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(stringResource(R.string.plan_ui_details), color = UiMint, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 Text(selected.name, color = UiInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Text(
                     "files/profiles/${selected.id}.json" +
@@ -202,16 +203,16 @@ private fun ViewDetailCard(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            FilledTonalButton(enabled = !busy, onClick = onEdit) { Text("编辑视图") }
-            OutlinedButton(enabled = !busy, onClick = onDuplicate) { Text("复制") }
-            OutlinedButton(enabled = !busy, onClick = onOpenJson) { Text("JSON 导入/导出") }
+            FilledTonalButton(enabled = !busy, onClick = onEdit) { Text(stringResource(R.string.plan_ui_edit_view)) }
+            OutlinedButton(enabled = !busy, onClick = onDuplicate) { Text(stringResource(R.string.plan_ui_duplicate)) }
+            OutlinedButton(enabled = !busy, onClick = onOpenJson) { Text(stringResource(R.string.plan_ui_json_actions)) }
             if (onDelete != null) {
                 TextButton(
                     enabled = !busy,
                     onClick = onDelete,
                     colors = ButtonDefaults.textButtonColors(contentColor = UiRose),
                 ) {
-                    Text("删除视图")
+                    Text(stringResource(R.string.plan_ui_delete_view))
                 }
             }
         }
@@ -228,34 +229,34 @@ private fun PlanStateHeroCard(
 ) {
     val (badge, title, detail, accent) = when (evaluation) {
         is PlanRuntimeEvaluation.Loading ->
-            Quad("读取回读中", "正在读取设备状态", "正在读取 /proc/isolation/status，若弹出 Root 授权请允许。", UiMuted)
+            Quad(stringResource(R.string.plan_ui_checking), stringResource(R.string.plan_ui_reading), stringResource(R.string.plan_ui_reading_hint), UiMuted)
         is PlanRuntimeEvaluation.Unmounted -> {
             val extra = if (evaluation.residualConfigTargets > 0) {
-                "（内核尚存 ${evaluation.residualConfigTargets} 条全局策略）"
+                stringResource(R.string.plan_ui_residual, evaluation.residualConfigTargets)
             } else {
                 ""
             }
-            Quad("UNMOUNTED", "未装配", "视图已保存，当前未装配$extra", UiAmber)
+            Quad("UNMOUNTED", stringResource(R.string.plan_ui_unmounted), stringResource(R.string.plan_ui_saved_unmounted, extra), UiAmber)
         }
         is PlanRuntimeEvaluation.MountedMatched ->
             Quad(
                 "MOUNTED_MATCHED",
-                "已装配",
-                "已装配（视图 ${evaluation.viewInode}，${evaluation.instanceCount}/${evaluation.totalPlannedInstances} 实例，${evaluation.activeTargetCount}/${evaluation.totalPlannedTargets} 目标生效）",
+                stringResource(R.string.plan_ui_mounted),
+                stringResource(R.string.plan_ui_mounted_details, evaluation.viewInode, evaluation.instanceCount, evaluation.totalPlannedInstances, evaluation.activeTargetCount, evaluation.totalPlannedTargets),
                 UiMint,
             )
         is PlanRuntimeEvaluation.MountedDrift ->
             Quad(
                 "MOUNTED_DRIFT",
-                "配置已漂移",
-                evaluation.candidateViewInode?.let { "视图 $it 与已保存的配置不一致" } ?: "未确认当前方案的运行实例",
+                stringResource(R.string.plan_ui_drift),
+                evaluation.candidateViewInode?.let { stringResource(R.string.plan_ui_drift_details, it) } ?: stringResource(R.string.plan_ui_no_instance),
                 UiAmber,
             )
         is PlanRuntimeEvaluation.Unavailable ->
             Quad(
                 "UNAVAILABLE",
-                "隔离内核未就绪",
-                "隔离内核未就绪 / 无 root 权限（${evaluation.reason}）",
+                stringResource(R.string.plan_ui_unavailable),
+                stringResource(R.string.plan_ui_unavailable_details, evaluation.reason),
                 UiRose,
             )
     }
@@ -269,13 +270,13 @@ private fun PlanStateHeroCard(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(accent))
-            Text("实时状态机 · $badge", Modifier.weight(1f), color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.plan_ui_status, badge), Modifier.weight(1f), color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             TextButton(
                 enabled = !busy,
                 onClick = onRefresh,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
             ) {
-                Text("刷新回读", fontSize = 12.sp)
+                Text(stringResource(R.string.plan_ui_refresh), fontSize = 12.sp)
             }
         }
 
@@ -290,10 +291,10 @@ private fun PlanStateHeroCard(
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text("差异项高亮（回读比对）", color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(stringResource(R.string.plan_ui_differences), color = accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 evaluation.drifts.forEach { drift ->
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("• ${drift.category}：", color = UiInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.plan_ui_category, drift.category), Modifier.widthIn(max = 136.dp), color = UiInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         Text(drift.detail, Modifier.weight(1f), color = UiMuted, fontSize = 13.sp, lineHeight = 18.sp)
                     }
                 }
@@ -312,7 +313,7 @@ private fun PlanStateHeroCard(
                         onClick = onMount,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text(if (busy) "执行中…" else "装配")
+                        Text(if (busy) stringResource(R.string.plan_ui_busy) else stringResource(R.string.plan_ui_mount))
                     }
                 }
                 is PlanRuntimeEvaluation.MountedMatched -> {
@@ -322,14 +323,14 @@ private fun PlanStateHeroCard(
                         colors = ButtonDefaults.buttonColors(containerColor = UiRose),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text(if (busy) "执行中…" else "拆卸")
+                        Text(if (busy) stringResource(R.string.plan_ui_busy) else stringResource(R.string.plan_ui_unmount))
                     }
                     OutlinedButton(
                         enabled = !busy,
                         onClick = onMount,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("重新装配")
+                        Text(stringResource(R.string.plan_ui_remount))
                     }
                 }
                 is PlanRuntimeEvaluation.MountedDrift -> {
@@ -338,14 +339,14 @@ private fun PlanStateHeroCard(
                         onClick = onMount,
                         modifier = Modifier.weight(1.2f),
                     ) {
-                        Text(if (busy) "执行中…" else "按本视图重新装配")
+                        Text(if (busy) stringResource(R.string.plan_ui_busy) else stringResource(R.string.plan_ui_remount_view))
                     }
                     OutlinedButton(
                         enabled = !busy,
                         onClick = onUmount,
                         modifier = Modifier.weight(0.9f),
                     ) {
-                        Text("拆卸当前视图")
+                        Text(stringResource(R.string.plan_ui_unmount_view))
                     }
                 }
                 is PlanRuntimeEvaluation.Unavailable,
@@ -356,13 +357,13 @@ private fun PlanStateHeroCard(
                         onClick = {},
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("装配")
+                        Text(stringResource(R.string.plan_ui_mount))
                     }
                     OutlinedButton(
                         enabled = !busy,
                         onClick = onRefresh,
                     ) {
-                        Text("重试回读")
+                        Text(stringResource(R.string.plan_ui_retry))
                     }
                 }
             }
@@ -397,14 +398,14 @@ private fun ExecutionReportCard(
                 Box(Modifier.size(9.dp).clip(CircleShape).background(accent))
             }
             Text(
-                "${report.operation.label}进度 · ${report.planName}",
+                stringResource(R.string.plan_ui_progress, report.operation.label, report.planName),
                 Modifier.weight(1f),
                 color = UiInk,
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp,
             )
             if (onDismiss != null) {
-                TextButton(onClick = onDismiss) { Text("收起") }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.plan_ui_collapse)) }
             }
         }
 
@@ -447,7 +448,7 @@ private fun ExecutionReportCard(
 
         if (report.logs.isNotEmpty()) {
             TextButton(onClick = { showLogs = !showLogs }) {
-                Text(if (showLogs) "隐藏终端输出 (${report.logs.size} 行)" else "查看终端输出 (${report.logs.size} 行)")
+                Text(if (showLogs) stringResource(R.string.plan_ui_hide_logs, report.logs.size) else stringResource(R.string.plan_ui_show_logs, report.logs.size))
             }
             if (showLogs) {
                 Column(
@@ -523,9 +524,9 @@ private fun ViewTelemetryCard(telemetry: ViewTelemetry) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("视图实时资源", Modifier.weight(1f), color = UiInk, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.plan_ui_telemetry), Modifier.weight(1f), color = UiInk, fontSize = 15.sp, fontWeight = FontWeight.Bold)
             Text(
-                "视图进程驱动 · 5s",
+                stringResource(R.string.plan_ui_telemetry_source),
                 color = UiMint,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
@@ -534,7 +535,7 @@ private fun ViewTelemetryCard(telemetry: ViewTelemetry) {
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("虚拟内存", Modifier.weight(1f), color = UiMuted, fontSize = 12.sp)
+                Text(stringResource(R.string.plan_ui_memory), Modifier.weight(1f), color = UiMuted, fontSize = 12.sp)
                 Text(
                     "${formatGib(memUsedKb)} / ${formatGib(telemetry.memTotalKb)}",
                     color = UiInk,
@@ -544,7 +545,7 @@ private fun ViewTelemetryCard(telemetry: ViewTelemetry) {
             }
             ResourceMeterBar(memFrac, high = memFrac > 0.85f)
             Text(
-                "可用 ${formatGib(telemetry.memAvailKb)} · 空闲 ${formatGib(telemetry.memFreeKb)} · Anon ${telemetry.anonKb / 1024L} MiB",
+                stringResource(R.string.plan_ui_memory_details, formatGib(telemetry.memAvailKb), formatGib(telemetry.memFreeKb), telemetry.anonKb / 1024L),
                 color = UiMuted,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
@@ -552,9 +553,9 @@ private fun ViewTelemetryCard(telemetry: ViewTelemetry) {
         }
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FreqChip("小核 p0", telemetry.cpu0Khz, Modifier.weight(1f))
-            FreqChip("中核 p4", telemetry.cpu4Khz, Modifier.weight(1f))
-            FreqChip("大核 p8", telemetry.cpu8Khz, Modifier.weight(1f))
+            FreqChip(stringResource(R.string.plan_ui_cpu_little), telemetry.cpu0Khz, Modifier.weight(1f))
+            FreqChip(stringResource(R.string.plan_ui_cpu_mid), telemetry.cpu4Khz, Modifier.weight(1f))
+            FreqChip(stringResource(R.string.plan_ui_cpu_big), telemetry.cpu8Khz, Modifier.weight(1f))
             FreqChip("GPU", telemetry.gpuKhz, Modifier.weight(1f))
         }
 
@@ -563,7 +564,7 @@ private fun ViewTelemetryCard(telemetry: ViewTelemetry) {
             val stFrac = stUsedKb.toFloat() / telemetry.storageTotalKb.toFloat()
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("虚拟存储 /data", Modifier.weight(1f), color = UiMuted, fontSize = 12.sp)
+                    Text(stringResource(R.string.plan_ui_virtual_storage), Modifier.weight(1f), color = UiMuted, fontSize = 12.sp)
                     Text(
                         "${formatGib(stUsedKb)} / ${formatGib(telemetry.storageTotalKb)}",
                         color = UiInk,
@@ -573,7 +574,7 @@ private fun ViewTelemetryCard(telemetry: ViewTelemetry) {
                 }
                 ResourceMeterBar(stFrac, high = stFrac > 0.90f)
                 Text(
-                    "可用 ${formatGib(telemetry.storageAvailKb)}",
+                    stringResource(R.string.plan_ui_available, formatGib(telemetry.storageAvailKb)),
                     color = UiMuted,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
@@ -582,7 +583,7 @@ private fun ViewTelemetryCard(telemetry: ViewTelemetry) {
         }
 
         if (telemetry.utsRelease.isNotBlank()) {
-            SummaryRow("视图内核", telemetry.utsRelease)
+            SummaryRow(stringResource(R.string.plan_ui_kernel), telemetry.utsRelease)
         }
     }
 }
@@ -594,15 +595,15 @@ private fun PlanPolicySummaryCard(plan: AssemblyPlan) {
             .border(1.dp, UiBorder, UiPanel).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        SummaryRow("视图挂载表", plan.mounts.mntinfo.ifBlank { "未配置（使用底包默认）" })
+        SummaryRow(stringResource(R.string.plan_ui_mount_table), plan.mounts.mntinfo.ifBlank { stringResource(R.string.plan_ui_default_table) })
         if (plan.mounts.overrides.isNotEmpty()) {
-            SummaryRow("自定义文件覆写", "${plan.mounts.overrides.size} 项")
+            SummaryRow(stringResource(R.string.plan_ui_overrides), stringResource(R.string.plan_ui_items, plan.mounts.overrides.size))
         }
         if (plan.mounts.ptHides.isNotEmpty()) {
-            SummaryRow("透传隐藏路径", "${plan.mounts.ptHides.size} 项")
+            SummaryRow(stringResource(R.string.plan_ui_hidden), stringResource(R.string.plan_ui_items, plan.mounts.ptHides.size))
         }
         if (plan.mounts.bootId.isNotBlank()) {
-            SummaryRow("单源 boot_id", plan.mounts.bootId)
+            SummaryRow(stringResource(R.string.plan_ui_boot_id), plan.mounts.bootId)
         }
         if (plan.policy.uts.enabled) {
             val u = plan.policy.uts
@@ -614,24 +615,24 @@ private fun PlanPolicySummaryCard(plan: AssemblyPlan) {
         if (plan.mounts.dyn.enabled) {
             val d = plan.mounts.dyn
             val parts = buildList {
-                if (d.memTotalMb > 0) add("内存 ${d.memTotalMb} MiB")
-                if (d.uptimeOffSec != 0) add("时长偏置 ${d.uptimeOffSec}s")
-                if (d.battCap > 0) add("电量 ${d.battCap}%")
-                if (d.tempOffMc != 0) add("温偏 ${d.tempOffMc}m°C")
+                if (d.memTotalMb > 0) add(stringResource(R.string.plan_ui_memory_total, d.memTotalMb))
+                if (d.uptimeOffSec != 0) add(stringResource(R.string.plan_ui_uptime, d.uptimeOffSec))
+                if (d.battCap > 0) add(stringResource(R.string.plan_ui_battery, d.battCap))
+                if (d.tempOffMc != 0) add(stringResource(R.string.plan_ui_temperature, d.tempOffMc))
                 if (d.gpuBias > 0) add("GPU +${d.gpuBias}%")
             }
-            SummaryRow("动态遥测（视图驱动）", parts.joinToString(" · ").ifEmpty { "已启用（默认偏置）" })
+            SummaryRow(stringResource(R.string.plan_ui_dynamic), parts.joinToString(" · ").ifEmpty { stringResource(R.string.plan_ui_default_offsets) })
         }
         if (plan.mounts.space.enabled) {
             val s = plan.mounts.space
             val flags = buildList {
-                if (s.enforce) add("强制配额")
-                if (s.clampPhys) add("物理夹紧")
+                if (s.enforce) add(stringResource(R.string.plan_ui_quota))
+                if (s.clampPhys) add(stringResource(R.string.plan_ui_clamp))
             }
             SummaryRow(
-                "虚拟存储池",
-                "总计 ${s.totalMb} MiB · 基础 ${s.baseMb} · 保留 ${s.rsvMb}" +
-                    if (flags.isNotEmpty()) "（${flags.joinToString("、")}）" else "",
+                stringResource(R.string.plan_ui_pool),
+                stringResource(R.string.plan_ui_capacity, s.totalMb, s.baseMb, s.rsvMb) +
+                    if (flags.isNotEmpty()) stringResource(R.string.plan_ui_flags, flags.joinToString(stringResource(R.string.plan_ui_separator))) else "",
             )
         }
     }
@@ -655,7 +656,7 @@ private fun DefaultBindingsCard(
             .border(1.dp, UiBorder, UiPanel),
     ) {
         ExpandableSection(
-            title = "默认绑定",
+            title = stringResource(R.string.plan_ui_bindings),
             expanded = expanded,
             onToggle = { expanded = !expanded },
             headerPadding = PaddingValues(horizontal = 18.dp, vertical = 15.dp),
@@ -664,7 +665,7 @@ private fun DefaultBindingsCard(
                 Modifier.padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                if (targets.isEmpty()) Text("尚未选择应用", color = UiMuted, fontSize = 12.sp)
+                if (targets.isEmpty()) Text(stringResource(R.string.plan_ui_no_apps), color = UiMuted, fontSize = 12.sp)
                 val defaults = binds.filter { it.isAppDefault() }
                 targets.forEachIndexed { index, pkg ->
                     if (index > 0) HorizontalDivider(color = UiBorder)
@@ -694,7 +695,7 @@ private fun DefaultBindingsCard(
 
 @Composable
 private fun DefaultBindRow(src: String, dst: String, points: Set<String>?) {
-    val suffix = if (points != null && dst !in points) "（未挂载）" else ""
+    val suffix = if (points != null && dst !in points) stringResource(R.string.plan_ui_not_mounted) else ""
     Text(
         LiveBind("bind", src, dst).description() + suffix,
         color = UiMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
@@ -719,23 +720,27 @@ private fun PlanTopologySummaryCard(plan: AssemblyPlan) {
             .border(1.dp, UiBorder, UiPanel).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("镜像、写层与挂载拓扑", color = UiInk, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-        SummaryRow("EROFS 镜像", plan.base.imagePath)
-        SummaryRow("基础挂载点", plan.base.mountPoint)
+        Text(stringResource(R.string.plan_ui_topology), color = UiInk, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        SummaryRow(stringResource(R.string.plan_ui_erofs), plan.base.imagePath)
+        SummaryRow(stringResource(R.string.plan_ui_mount_point), plan.base.mountPoint)
         if (plan.base.expectedMd5.isNotBlank()) {
-            SummaryRow("期望 MD5", plan.base.expectedMd5)
+            SummaryRow(stringResource(R.string.plan_ui_md5), plan.base.expectedMd5)
         }
-        SummaryRow("写层目录 (delta)", plan.delta.directory)
-        SummaryRow("写层 SELinux", plan.delta.selinuxContext)
-        SummaryRow("外置存储透传面", plan.mounts.storageFaces.joinToString(" / ").ifEmpty { "无" })
+        SummaryRow(stringResource(R.string.plan_ui_delta), plan.delta.directory)
+        SummaryRow(stringResource(R.string.plan_ui_delta_context), plan.delta.selinuxContext)
+        SummaryRow(stringResource(R.string.plan_ui_storage_faces), plan.mounts.storageFaces.joinToString(" / ").ifEmpty { stringResource(R.string.plan_ui_none) })
         SummaryRow(
-            "自动停止目标 App",
-            "装配后：${if (plan.options.stopAfterMount) "开启" else "关闭"} · 拆卸前：${if (plan.options.stopBeforeUmount) "开启" else "关闭"}",
+            stringResource(R.string.plan_ui_auto_stop),
+            stringResource(
+                R.string.plan_ui_auto_stop_when,
+                stringResource(if (plan.options.stopAfterMount) R.string.plan_ui_on else R.string.plan_ui_off),
+                stringResource(if (plan.options.stopBeforeUmount) R.string.plan_ui_on else R.string.plan_ui_off),
+            ),
         )
 
         HorizontalDivider(color = UiBorder)
         ExpandableSection(
-            title = "${plan.mounts.physicalInstances.size} 个实例 · ${plan.mounts.instances.size} 个区域",
+            title = stringResource(R.string.plan_ui_instances, plan.mounts.physicalInstances.size, plan.mounts.instances.size),
             expanded = showInstances,
             onToggle = { showInstances = !showInstances },
         ) {
@@ -755,7 +760,7 @@ private fun PlanTopologySummaryCard(plan: AssemblyPlan) {
                         )
                         Text("nodes: ${inst.nodes}", color = UiMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                         Text(
-                            "live: ${inst.live.ifEmpty { "—" }} · servelist: ${if (inst.useServelist) "启用" else "关闭"}",
+                            stringResource(R.string.plan_ui_instance_options, inst.live.ifEmpty { "—" }, stringResource(if (inst.useServelist) R.string.plan_ui_enabled else R.string.plan_ui_off)),
                             color = UiMuted,
                             fontSize = 12.sp,
                         )
@@ -765,7 +770,7 @@ private fun PlanTopologySummaryCard(plan: AssemblyPlan) {
         }
 
         ExpandableSection(
-            title = "活体绑定（${effectiveOtherBinds.size} 条规则）",
+            title = stringResource(R.string.plan_ui_live_rules, effectiveOtherBinds.size),
             expanded = showBinds,
             onToggle = { showBinds = !showBinds },
         ) {
@@ -783,7 +788,7 @@ private fun PlanTopologySummaryCard(plan: AssemblyPlan) {
 
         if (ptRules.isNotEmpty()) {
             ExpandableSection(
-                title = "内核透传委托（${ptRules.size} 条 pt=）",
+                title = stringResource(R.string.plan_ui_pt_rules, ptRules.size),
                 expanded = showPtRules,
                 onToggle = { showPtRules = !showPtRules },
             ) {
@@ -809,7 +814,7 @@ private fun SummaryRow(label: String, value: String) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Text(label, color = UiMuted, fontSize = 13.sp, modifier = Modifier.widthIn(min = 104.dp))
+        Text(label, color = UiMuted, fontSize = 13.sp, modifier = Modifier.widthIn(min = 104.dp, max = 144.dp))
         Text(
             value,
             Modifier.weight(1f),
@@ -832,17 +837,17 @@ internal fun UmountConfirmDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("拆卸当前隔离视图") },
+        title = { Text(stringResource(R.string.plan_ui_unmount_current)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    if (namedMode) "仅拆卸「${plan.name}」并解除其应用绑定，其他视图保持运行。"
-                    else "兼容模式会拆卸全部旧视图并清空全局策略。",
+                    if (namedMode) stringResource(R.string.plan_ui_named_warning, plan.name)
+                    else stringResource(R.string.plan_ui_legacy_warning),
                     fontSize = 14.sp,
                     color = UiInk,
                 )
                 Text(
-                    "本地视图 (${plan.id}.json) 始终保留。",
+                    stringResource(R.string.plan_ui_keep_local, plan.id),
                     fontSize = 13.sp,
                     color = UiMuted,
                 )
@@ -857,7 +862,7 @@ internal fun UmountConfirmDialog(
                     ) {
                         Checkbox(checked = clearDelta, onCheckedChange = { clearDelta = it })
                         Column(Modifier.weight(1f)) {
-                            Text("同时清空写层数据", color = if (clearDelta) UiRose else UiInk, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(stringResource(R.string.plan_ui_clear_delta), color = if (clearDelta) UiRose else UiInk, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                             Text(plan.delta.directory, color = UiMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                         }
                     }
@@ -869,11 +874,11 @@ internal fun UmountConfirmDialog(
                 onClick = { onConfirm(clearDelta) },
                 colors = ButtonDefaults.buttonColors(containerColor = UiRose),
             ) {
-                Text(if (clearDelta) "拆卸并清空写层" else "确认拆卸")
+                Text(if (clearDelta) stringResource(R.string.plan_ui_erase_confirm) else stringResource(R.string.plan_ui_confirm_unmount))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.plan_ui_cancel)) }
         },
     )
 }
@@ -889,11 +894,11 @@ internal fun PlanJsonDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("视图 JSON 导入 / 编辑") },
+        title = { Text(stringResource(R.string.plan_ui_json_header)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "严格校验 Schema v1（禁止包含 ns_inum / holder_pid / is_mounted / last_result 等运行态字段）。保存只落本地文件，不写内核。",
+                    stringResource(R.string.plan_ui_schema),
                     fontSize = 12.sp,
                     color = UiMuted,
                 )
@@ -917,14 +922,14 @@ internal fun PlanJsonDialog(
                     parsed.copy(updatedAt = AssemblyPlanDefaults.currentTimestamp())
                 }.fold(
                     onSuccess = onSaveImported,
-                    onFailure = { e -> errorText = e.message ?: "JSON 解析失败" },
+                    onFailure = { e -> errorText = e.message ?: appText(R.string.plan_ui_json_error) },
                 )
             }) {
-                Text("保存到本地")
+                Text(stringResource(R.string.plan_ui_save_local))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.plan_ui_close)) }
         },
     )
 }
@@ -1086,7 +1091,7 @@ internal fun PlanEditorScreen(
     if (saving) {
         AlertDialog(
             onDismissRequest = {},
-            title = { Text("正在保存视图") },
+            title = { Text(stringResource(R.string.plan_ui_saving)) },
             text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
             confirmButton = {},
         )
@@ -1097,27 +1102,27 @@ internal fun PlanEditorScreen(
         val errors = mutableListOf<String>()
         val trimmedId = id.trim()
         if (isNewPlan && trimmedId in existingIds) {
-            errors += "视图 ID \"$trimmedId\" 已存在，请更换其他 ID"
+            errors += appText(R.string.plan_ui_duplicate_id, trimmedId)
         }
         for (app in appGroups.conflicts(selectedPackages)) {
-            errors += "UID ${app.uid} 已归属「${app.otherView}」，请先解除原归属。"
+            errors += appText(R.string.plan_ui_uid_taken, app.uid, app.otherView)
         }
         fun parseIntField(raw: String, label: String, defaultValue: Int): Int {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return defaultValue
             return trimmed.toIntOrNull() ?: run {
-                errors += "$label 须为有效整数：$trimmed"
+                errors += appText(R.string.plan_ui_invalid_number, label, trimmed)
                 defaultValue
             }
         }
         val dynConfig = if (dynEnabled) {
             PlanDynConfig(
                 enabled = true,
-                memTotalMb = parseIntField(dynMemMb, "动态内存总量 (dyn_mem_mb)", 0),
-                uptimeOffSec = parseIntField(dynUptimeOff, "运行时长偏置 (dyn_uptime_off)", 0),
-                battCap = parseIntField(dynBattCap, "动态电量目标 (dyn_batt_cap)", 0),
-                tempOffMc = parseIntField(dynTempOff, "温度偏置 (dyn_temp_off)", 0),
-                gpuBias = parseIntField(dynGpuBias, "GPU 负载偏置 (dyn_gpu_bias)", 0),
+                memTotalMb = parseIntField(dynMemMb, appText(R.string.plan_ui_memory_field), 0),
+                uptimeOffSec = parseIntField(dynUptimeOff, appText(R.string.plan_ui_uptime_field), 0),
+                battCap = parseIntField(dynBattCap, appText(R.string.plan_ui_battery_field), 0),
+                tempOffMc = parseIntField(dynTempOff, appText(R.string.plan_ui_temp_field), 0),
+                gpuBias = parseIntField(dynGpuBias, appText(R.string.plan_ui_gpu_field), 0),
             )
         } else {
             PlanDynConfig(enabled = false)
@@ -1125,9 +1130,9 @@ internal fun PlanEditorScreen(
         val spaceConfig = if (spaceEnabled) {
             PlanSpaceConfig(
                 enabled = true,
-                totalMb = parseIntField(spaceTotalMb, "虚拟存储池总容量 (space_mb)", 0),
-                baseMb = parseIntField(spaceBaseMb, "虚拟存储池基础已用 (space_base_mb)", 0),
-                rsvMb = parseIntField(spaceRsvMb, "虚拟存储池保留空间 (space_rsv_mb)", 128),
+                totalMb = parseIntField(spaceTotalMb, appText(R.string.plan_ui_capacity_field), 0),
+                baseMb = parseIntField(spaceBaseMb, appText(R.string.plan_ui_used_field), 0),
+                rsvMb = parseIntField(spaceRsvMb, appText(R.string.plan_ui_reserved_field), 128),
                 enforce = spaceEnforce,
                 clampPhys = spaceClampPhys,
             )
@@ -1173,7 +1178,7 @@ internal fun PlanEditorScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                validationErrors = listOf(e.message ?: "无法保存视图，请重试")
+                validationErrors = listOf(e.message ?: appText(R.string.plan_ui_save_error))
             } finally {
                 saving = false
             }
@@ -1190,13 +1195,13 @@ internal fun PlanEditorScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        if (isNewPlan) "新建视图" else "编辑视图",
+                        if (isNewPlan) stringResource(R.string.plan_ui_new_view) else stringResource(R.string.plan_ui_edit_view),
                         color = UiInk,
                         fontSize = 26.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        "保存后不会自动装配。正在运行的视图需重新装配才能应用修改。",
+                        stringResource(R.string.plan_ui_save_note),
                         color = UiMint,
                         fontSize = 13.sp,
                         lineHeight = 18.sp,
@@ -1206,11 +1211,11 @@ internal fun PlanEditorScreen(
 
             // 1. Basic Metadata
             item {
-                EditorCard("基本信息") {
+                EditorCard(stringResource(R.string.plan_ui_basics)) {
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },
-                        label = { Text("视图名称") },
+                        label = { Text(stringResource(R.string.plan_ui_name)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1225,7 +1230,7 @@ internal fun PlanEditorScreen(
                             }
                         },
                         enabled = isNewPlan,
-                        label = { Text(if (isNewPlan) "视图 ID（英文/数字/下划线）" else "视图 ID（已固定）") },
+                        label = { Text(if (isNewPlan) stringResource(R.string.plan_ui_id_new) else stringResource(R.string.plan_ui_id_fixed)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1240,11 +1245,11 @@ internal fun PlanEditorScreen(
             }
             item(key = "editor-baseline") {
                 EditorCard(
-                    "自定义文件覆写",
-                    "${overrides.size + if (mntinfo.isNotBlank() || draft != null) 1 else 0} 项 · 独立只读副本",
+                    stringResource(R.string.plan_ui_overrides),
+                    stringResource(R.string.plan_ui_copies, overrides.size + if (mntinfo.isNotBlank() || draft != null) 1 else 0),
                 ) {
                     Text(
-                        "替换视图内的文件，清空写层后仍保留。缺少普通文件节点时可确认创建，原始节点表保持不变。",
+                        stringResource(R.string.plan_ui_replacements),
                         color = UiMuted,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
@@ -1267,18 +1272,18 @@ internal fun PlanEditorScreen(
                                 fontFamily = FontFamily.Monospace,
                             )
                             Text(
-                                if (draft != null) "草稿待保存 ›" else if (mntinfo.isNotBlank()) "编辑 ›" else "新建 ›",
+                                if (draft != null) stringResource(R.string.plan_ui_draft) else if (mntinfo.isNotBlank()) stringResource(R.string.plan_ui_edit_link) else stringResource(R.string.plan_ui_new_link),
                                 color = UiMint,
                                 fontSize = 12.sp,
                             )
                         }
                         Text(
-                            "专用挂载表：同时驱动 devmap 与自动派生 /proc/self/mounts",
+                            stringResource(R.string.plan_ui_table_note),
                             color = UiMint,
                             fontSize = 11.sp,
                         )
                         Text(
-                            mntinfo.ifBlank { "未配置（使用底包默认 mountinfo）" },
+                            mntinfo.ifBlank { stringResource(R.string.plan_ui_default_mountinfo) },
                             color = UiMuted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
@@ -1287,7 +1292,7 @@ internal fun PlanEditorScreen(
                             TextButton(
                                 onClick = { draft = null },
                                 contentPadding = PaddingValues(0.dp),
-                            ) { Text("放弃 mountinfo 草稿", fontSize = 12.sp, color = UiRose) }
+                            ) { Text(stringResource(R.string.plan_ui_discard), fontSize = 12.sp, color = UiRose) }
                         }
                     }
 
@@ -1311,13 +1316,13 @@ internal fun PlanEditorScreen(
                                     fontFamily = FontFamily.Monospace,
                                 )
                                 Text(
-                                    if (hasDraft) "草稿待保存 ›" else "编辑 ›",
+                                    if (hasDraft) stringResource(R.string.plan_ui_draft) else stringResource(R.string.plan_ui_edit_link),
                                     color = UiMint,
                                     fontSize = 12.sp,
                                 )
                             }
                             Text(
-                                if (hasDraft) "已在线编辑（${overrideDrafts[ov.targetPath]?.toByteArray()?.size ?: 0} 字节），保存后写入副本"
+                                if (hasDraft) stringResource(R.string.plan_ui_draft_bytes, overrideDrafts[ov.targetPath]?.toByteArray()?.size ?: 0)
                                 else "← ${ov.sourcePath}",
                                 color = UiMuted,
                                 fontSize = 11.sp,
@@ -1329,11 +1334,11 @@ internal fun PlanEditorScreen(
                     OutlinedButton(
                         onClick = { addingOverride = true },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("+ 新增覆写文件") }
+                    ) { Text(stringResource(R.string.plan_ui_add_file)) }
 
-                    Text("静态属性快捷模板", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = UiInk)
+                    Text(stringResource(R.string.plan_ui_templates), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = UiInk)
                     Text(
-                        "一键生成覆写草稿并打开编辑器（/apex 清单需启用系统透传；boot_id 请使用下方单源配置）。",
+                        stringResource(R.string.plan_ui_template_note),
                         fontSize = 11.sp,
                         color = UiMuted,
                         lineHeight = 16.sp,
@@ -1361,8 +1366,8 @@ internal fun PlanEditorScreen(
             }
 
             item(key = "editor-nodes") {
-                EditorCard("自定义视图节点覆写", "${nodeDrafts.size} 项待保存") {
-                    Text("输入普通文件路径编辑属性。保存后使用独立节点表副本，原表保持不变。",
+                EditorCard(stringResource(R.string.plan_ui_node_header), stringResource(R.string.plan_ui_pending, nodeDrafts.size)) {
+                    Text(stringResource(R.string.plan_ui_node_note),
                         color = UiMuted, fontSize = 12.sp, lineHeight = 17.sp)
                     val saved = instances.flatMap { it.nodeEdits }.toSet()
                     val paths = (nodeDrafts.keys + saved + overrides.map { it.targetPath }).filter {
@@ -1375,43 +1380,43 @@ internal fun PlanEditorScreen(
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(path, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
-                                Text(if (edit == null) (if (path in saved) "已保存节点" else "关联文件覆写") else
-                                    "${if (edit.created) "新建" else "修改"} · ${edit.permissions} · ${edit.fields[4]}:${edit.fields[5]}",
+                                Text(if (edit == null) (if (path in saved) stringResource(R.string.plan_ui_saved_node) else stringResource(R.string.plan_ui_linked_file)) else
+                                    "${if (edit.created) stringResource(R.string.plan_ui_created) else stringResource(R.string.plan_ui_modified)} · ${edit.permissions} · ${edit.fields[4]}:${edit.fields[5]}",
                                     color = UiMint, fontSize = 12.sp)
                             }
-                            TextButton(onClick = { nodeRequest = NodeRequest(path) }) { Text("编辑") }
+                            TextButton(onClick = { nodeRequest = NodeRequest(path) }) { Text(stringResource(R.string.plan_ui_edit)) }
                             if (edit != null && !edit.linked) {
-                                TextButton(onClick = { nodeDrafts = nodeDrafts - path }) { Text("撤销", color = UiRose) }
+                                TextButton(onClick = { nodeDrafts = nodeDrafts - path }) { Text(stringResource(R.string.plan_ui_undo), color = UiRose) }
                             }
                         }
                     }
                     OutlinedButton(onClick = { nodeRequest = NodeRequest() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("+ 新增覆写节点")
+                        Text(stringResource(R.string.plan_ui_add_node))
                     }
                 }
             }
 
             // 3. Base Image
             item {
-                EditorCard("只读底包 / T0 快照", baseImg.substringAfterLast('/')) {
+                EditorCard(stringResource(R.string.plan_ui_snapshot), baseImg.substringAfterLast('/')) {
                     OutlinedTextField(
                         value = baseImg,
                         onValueChange = { baseImg = it },
-                        label = { Text("EROFS 镜像路径 (image_path)") },
+                        label = { Text(stringResource(R.string.plan_ui_image_path)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = baseMp,
                         onValueChange = { baseMp = it },
-                        label = { Text("镜像挂载点 (mount_point)") },
+                        label = { Text(stringResource(R.string.plan_ui_image_mount)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = baseMd5,
                         onValueChange = { baseMd5 = it },
-                        label = { Text("期望 MD5（可选，留空跳过校验）") },
+                        label = { Text(stringResource(R.string.plan_ui_optional_md5)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1420,11 +1425,11 @@ internal fun PlanEditorScreen(
 
             // 4. Mount Instances
             item {
-                EditorCard("挂载管理", "${instances.size} 个区域") {
+                EditorCard(stringResource(R.string.plan_ui_mounts), stringResource(R.string.plan_ui_regions, instances.size)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("将六个静态分区合入根实例", color = UiInk)
-                            Text("需要支持静态区域的内核。各区仍可单独配置节点表。", color = UiMuted, fontSize = 12.sp)
+                            Text(stringResource(R.string.plan_ui_static), color = UiInk)
+                            Text(stringResource(R.string.plan_ui_static_note), color = UiMuted, fontSize = 12.sp)
                         }
                         Switch(checked = mergeStatic, onCheckedChange = {
                             mergeStatic = it
@@ -1439,8 +1444,8 @@ internal fun PlanEditorScreen(
                     if (mergeStatic) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("将 /proc 和 /sys 合入根实例", color = UiInk)
-                                Text("需要支持动态区域的内核。保留特殊子挂载和独立的 /data、/storage。", color = UiMuted, fontSize = 12.sp)
+                                Text(stringResource(R.string.plan_ui_proc_sys), color = UiInk)
+                                Text(stringResource(R.string.plan_ui_proc_sys_note), color = UiMuted, fontSize = 12.sp)
                             }
                             Switch(checked = mergeProcSys, onCheckedChange = {
                                 mergeProcSys = it
@@ -1455,8 +1460,8 @@ internal fun PlanEditorScreen(
                     if (mergeStatic && mergeProcSys) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("将 /data 和 /storage 合入根实例", color = UiInk)
-                                Text("单根模式（1 实例、11 区域）。保留现有逐包绑定。", color = UiMuted, fontSize = 12.sp)
+                                Text(stringResource(R.string.plan_ui_data_storage), color = UiInk)
+                                Text(stringResource(R.string.plan_ui_data_storage_note), color = UiMuted, fontSize = 12.sp)
                             }
                             Switch(checked = mergeDataStorage, onCheckedChange = {
                                 mergeDataStorage = it
@@ -1470,15 +1475,15 @@ internal fun PlanEditorScreen(
                     if (mergeStatic && mergeProcSys && mergeDataStorage) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("由内核动态透传目标 APK", color = UiInk)
-                                Text("移除 /data/app 逐包绑定，自动跟踪应用升级换路径与分包；保留私有与外置目录绑定。", color = UiMuted, fontSize = 12.sp)
+                                Text(stringResource(R.string.plan_ui_apk), color = UiInk)
+                                Text(stringResource(R.string.plan_ui_apk_note), color = UiMuted, fontSize = 12.sp)
                             }
                             Switch(checked = replaceApkBind, onCheckedChange = { replaceApkBind = it })
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("由内核透传 /linkerconfig、/data/fonts、/apex、/dev", color = UiInk)
-                                Text("移除对应 bind/rbind（/dev 仅保留 pts/blkio/cpuctl/cpuset/binderfs），保留 /sys 特殊子挂载及私有/外置目录绑定。", color = UiMuted, fontSize = 12.sp)
+                                Text(stringResource(R.string.plan_ui_system), color = UiInk)
+                                Text(stringResource(R.string.plan_ui_system_note), color = UiMuted, fontSize = 12.sp)
                             }
                             Switch(checked = replaceSystemPassthrough, onCheckedChange = { replaceSystemPassthrough = it })
                         }
@@ -1488,8 +1493,8 @@ internal fun PlanEditorScreen(
                                     .background(Color(0xFFF6F9F8)).padding(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text("透传路径隐藏 (pt_hide)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = UiInk)
-                                Text("按视图隐藏透传根目录内的网卡、块设备或 USB 条目（最多 64 项）。", color = UiMuted, fontSize = 11.sp)
+                                Text(stringResource(R.string.plan_ui_hide_paths), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = UiInk)
+                                Text(stringResource(R.string.plan_ui_hide_note), color = UiMuted, fontSize = 11.sp)
                                 ptHides.forEach { hidePath ->
                                     Row(
                                         Modifier.fillMaxWidth(),
@@ -1503,7 +1508,7 @@ internal fun PlanEditorScreen(
                                             fontFamily = FontFamily.Monospace,
                                         )
                                         TextButton(onClick = { ptHides = ptHides.filterNot { it == hidePath } }) {
-                                            Text("删", color = UiRose, fontSize = 12.sp)
+                                            Text(stringResource(R.string.plan_ui_remove), color = UiRose, fontSize = 12.sp)
                                         }
                                     }
                                 }
@@ -1528,7 +1533,7 @@ internal fun PlanEditorScreen(
                                             }
                                             newPtHide = ""
                                         },
-                                    ) { Text("+ 隐藏") }
+                                    ) { Text(stringResource(R.string.plan_ui_hide)) }
                                 }
                                 StaticAttributeTemplates.netHideConsistencyWarnings(ptHides).forEach { warn ->
                                     Text(warn, color = UiAmber, fontSize = 11.sp, lineHeight = 15.sp)
@@ -1541,16 +1546,16 @@ internal fun PlanEditorScreen(
                         onValueChange = { mntinfo = it },
                         enabled = draft == null,
                         supportingText = {
-                            if (draft != null) Text("更换路径前请先保存或放弃挂载表草稿")
+                            if (draft != null) Text(stringResource(R.string.plan_ui_pending_table))
                         },
-                        label = { Text("mountinfo 路径") },
+                        label = { Text(stringResource(R.string.plan_ui_mountinfo_path)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = servelist,
                         onValueChange = { servelist = it },
-                        label = { Text("servelist 路径") },
+                        label = { Text(stringResource(R.string.plan_ui_servelist_path)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1564,18 +1569,18 @@ internal fun PlanEditorScreen(
                         instances = if (reset) AssemblyPlanDefaults.standardInstances() else snapshots.first
                         liveBinds = snapshots.second
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("挂载区域 (${instances.size})", Modifier.weight(1f), fontWeight = FontWeight.SemiBold, color = UiInk)
-                        TextButton(onClick = { useSnapshot(true) }) { Text("恢复标准 11 实例") }
-                        OutlinedButton(onClick = { addingInstance = true }) { Text("+ 实例") }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.plan_ui_mount_regions, instances.size), Modifier.align(Alignment.CenterVertically), fontWeight = FontWeight.SemiBold, color = UiInk)
+                        TextButton(onClick = { useSnapshot(true) }) { Text(stringResource(R.string.plan_ui_reset_instances)) }
+                        OutlinedButton(onClick = { addingInstance = true }) { Text(stringResource(R.string.plan_ui_add_instance)) }
                     }
                     if (snapshots.first != instances || snapshots.second != liveBinds ||
                         baseImg != snapshotBase.imagePath || baseMp != snapshotBase.mountPoint) {
-                        OutlinedButton(onClick = { useSnapshot(false) }) { Text("切换到十一实例快照") }
-                        Text("切换至 16937301 镜像和配套节点表，保留自定义表路径。请确认自定义表与新镜像匹配。",
+                        OutlinedButton(onClick = { useSnapshot(false) }) { Text(stringResource(R.string.plan_ui_switch_snapshot)) }
+                        Text(stringResource(R.string.plan_ui_switch_note),
                             color = UiMuted, fontSize = 12.sp)
                     } else {
-                        Text("六个系统分区使用静态快照，/data、/proc、/storage、/sys 使用动态节点表。/sys 特殊挂载和热插拔目录保留实时绑定。",
+                        Text(stringResource(R.string.plan_ui_snapshot_note),
                             color = UiMuted, fontSize = 12.sp)
                     }
 
@@ -1599,10 +1604,10 @@ internal fun PlanEditorScreen(
                                     color = UiMuted,
                                 )
                             }
-                            TextButton(onClick = { editingInstanceIndex = idx }) { Text("编辑") }
+                            TextButton(onClick = { editingInstanceIndex = idx }) { Text(stringResource(R.string.plan_ui_edit)) }
                             if (instances.size > 1) {
                                 TextButton(onClick = { instances = instances.filterIndexed { i, _ -> i != idx } }) {
-                                    Text("删", color = UiRose)
+                                    Text(stringResource(R.string.plan_ui_remove), color = UiRose)
                                 }
                             }
                         }
@@ -1611,11 +1616,11 @@ internal fun PlanEditorScreen(
             }
 
             item(key = "editor-dyn-space-bootid") {
-                EditorCard("动态属性、虚拟存储与身份伪装", "内核级单源参数") {
+                EditorCard(stringResource(R.string.plan_ui_dynamic_header), stringResource(R.string.plan_ui_kernel_settings)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("Per-view UTS（uname -r / -v）", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = UiInk)
-                            Text("按视图覆写内核版本字符串，无需新建 UTS namespace。", color = UiMuted, fontSize = 11.sp)
+                            Text(stringResource(R.string.plan_ui_uts_note), color = UiMuted, fontSize = 11.sp)
                         }
                         Switch(checked = utsEnabled, onCheckedChange = { utsEnabled = it })
                     }
@@ -1623,7 +1628,7 @@ internal fun PlanEditorScreen(
                         OutlinedTextField(
                             value = utsRelease,
                             onValueChange = { utsRelease = it },
-                            label = { Text("uts_release（如 6.1.172-...）") },
+                            label = { Text(stringResource(R.string.plan_ui_release)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
@@ -1631,7 +1636,7 @@ internal fun PlanEditorScreen(
                         OutlinedTextField(
                             value = utsVersion,
                             onValueChange = { utsVersion = it },
-                            label = { Text("uts_version（可选）") },
+                            label = { Text(stringResource(R.string.plan_ui_version)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
@@ -1639,12 +1644,12 @@ internal fun PlanEditorScreen(
                         OutlinedButton(onClick = {
                             utsRelease = "6.1.172-android14-11-isolview"
                             utsVersion = "#1 SMP PREEMPT Thu Jan 1 00:00:00 UTC 1970"
-                        }) { Text("填入模板") }
+                        }) { Text(stringResource(R.string.plan_ui_use_template)) }
                     }
                     HorizontalDivider(color = UiBorder)
-                    Text("单源 boot_id（方案 B）", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = UiInk)
+                    Text(stringResource(R.string.plan_ui_shared_boot), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = UiInk)
                     Text(
-                        "同步覆写 /proc/sys/kernel/random/boot_id 并自动联动 /dev/ashmem<boot_id> 别名与宿主隐藏（需启用含 /dev 的系统透传）。",
+                        stringResource(R.string.plan_ui_boot_note),
                         color = UiMuted,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -1652,7 +1657,7 @@ internal fun PlanEditorScreen(
                     OutlinedTextField(
                         value = bootId,
                         onValueChange = { bootId = it },
-                        label = { Text("boot_id UUID（留空保持宿主）") },
+                        label = { Text(stringResource(R.string.plan_ui_boot_uuid)) },
                         placeholder = { Text("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", fontSize = 12.sp) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -1660,26 +1665,26 @@ internal fun PlanEditorScreen(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { bootId = StaticAttributeTemplates.generateBootId().trim() }) {
-                            Text("随机生成")
+                            Text(stringResource(R.string.plan_ui_random))
                         }
                         TextButton(
                             enabled = bootId.isNotBlank(),
                             onClick = { bootId = "" },
-                        ) { Text("清空", color = UiRose) }
+                        ) { Text(stringResource(R.string.plan_ui_clear), color = UiRose) }
                     }
 
                     HorizontalDivider(color = UiBorder)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("动态文件偏置 (iso_dyn_ops)", color = UiInk, fontWeight = FontWeight.SemiBold)
-                            Text("覆盖内存、运行时长/btime、电量、温度与 GPU 频率负载（需合并 /proc 与 /sys）。", color = UiMuted, fontSize = 12.sp)
+                            Text(stringResource(R.string.plan_ui_offsets), color = UiInk, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.plan_ui_offsets_note), color = UiMuted, fontSize = 12.sp)
                         }
                         Switch(checked = dynEnabled, onCheckedChange = { dynEnabled = it })
                     }
                     if (dynEnabled) {
                         if (overrides.any { it.targetPath == "/proc/meminfo" }) {
                             Text(
-                                "提示：检测到静态文件覆写中包含 /proc/meminfo，建议移除以免与 dyn_mem_mb 动态生成冲突。",
+                                stringResource(R.string.plan_ui_memory_conflict),
                                 color = UiAmber,
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,
@@ -1689,14 +1694,14 @@ internal fun PlanEditorScreen(
                             OutlinedTextField(
                                 value = dynMemMb,
                                 onValueChange = { dynMemMb = it },
-                                label = { Text("内存 MiB (0=不改)") },
+                                label = { Text(stringResource(R.string.plan_ui_memory_mb)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
                             OutlinedTextField(
                                 value = dynUptimeOff,
                                 onValueChange = { dynUptimeOff = it },
-                                label = { Text("时长偏置 秒") },
+                                label = { Text(stringResource(R.string.plan_ui_uptime_sec)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
@@ -1705,14 +1710,14 @@ internal fun PlanEditorScreen(
                             OutlinedTextField(
                                 value = dynBattCap,
                                 onValueChange = { dynBattCap = it },
-                                label = { Text("电量 % (0-100)") },
+                                label = { Text(stringResource(R.string.plan_ui_battery_pct)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
                             OutlinedTextField(
                                 value = dynTempOff,
                                 onValueChange = { dynTempOff = it },
-                                label = { Text("温偏 m°C") },
+                                label = { Text(stringResource(R.string.plan_ui_temp_mc)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
@@ -1729,8 +1734,8 @@ internal fun PlanEditorScreen(
                     HorizontalDivider(color = UiBorder)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("内部虚拟存储池 (iso_space)", color = UiInk, fontWeight = FontWeight.SemiBold)
-                            Text("独立计算 /data 与 /storage 共享池容量，隔离宿主盘空间波动（需单根模式）。", color = UiMuted, fontSize = 12.sp)
+                            Text(stringResource(R.string.plan_ui_virtual_pool), color = UiInk, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.plan_ui_pool_note), color = UiMuted, fontSize = 12.sp)
                         }
                         Switch(checked = spaceEnabled, onCheckedChange = { spaceEnabled = it })
                     }
@@ -1739,36 +1744,36 @@ internal fun PlanEditorScreen(
                             OutlinedTextField(
                                 value = spaceTotalMb,
                                 onValueChange = { spaceTotalMb = it },
-                                label = { Text("总容量 MiB") },
+                                label = { Text(stringResource(R.string.plan_ui_total_mb)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
                             OutlinedTextField(
                                 value = spaceBaseMb,
                                 onValueChange = { spaceBaseMb = it },
-                                label = { Text("基础已用 MiB") },
+                                label = { Text(stringResource(R.string.plan_ui_base_mb)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
                             OutlinedTextField(
                                 value = spaceRsvMb,
                                 onValueChange = { spaceRsvMb = it },
-                                label = { Text("保留 MiB") },
+                                label = { Text(stringResource(R.string.plan_ui_reserved_mb)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("强制配额 (space_enforce)", color = UiInk, fontSize = 13.sp)
-                                Text("超额写入时返回 -ENOSPC", color = UiMuted, fontSize = 11.sp)
+                                Text(stringResource(R.string.plan_ui_enforce), color = UiInk, fontSize = 13.sp)
+                                Text(stringResource(R.string.plan_ui_enforce_note), color = UiMuted, fontSize = 11.sp)
                             }
                             Switch(checked = spaceEnforce, onCheckedChange = { spaceEnforce = it })
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("物理夹紧 (space_clamp_phys)", color = UiInk, fontSize = 13.sp)
-                                Text("避免报告可用容量大于物理剩余", color = UiMuted, fontSize = 11.sp)
+                                Text(stringResource(R.string.plan_ui_physical), color = UiInk, fontSize = 13.sp)
+                                Text(stringResource(R.string.plan_ui_physical_note), color = UiMuted, fontSize = 11.sp)
                             }
                             Switch(checked = spaceClampPhys, onCheckedChange = { spaceClampPhys = it })
                         }
@@ -1802,16 +1807,16 @@ internal fun PlanEditorScreen(
                 } else {
                     0
                 }
-                EditorCard("活体绑定", "${activeOtherBinds.size} 条自定义规则") {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("规则 (${activeOtherBinds.size})", Modifier.weight(1f), fontWeight = FontWeight.SemiBold, color = UiInk)
+                EditorCard(stringResource(R.string.plan_ui_live), stringResource(R.string.plan_ui_custom_rules, activeOtherBinds.size)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.plan_ui_rules, activeOtherBinds.size), Modifier.align(Alignment.CenterVertically), fontWeight = FontWeight.SemiBold, color = UiInk)
                         TextButton(onClick = {
                             liveBinds = AssemblyPlanDefaults.standardLiveBinds(instances).filterNot { it.isAppDefault() } +
                                 liveBinds.filter { it.isAppDefault() }
                         }) {
-                            Text("恢复标准规则")
+                            Text(stringResource(R.string.plan_ui_reset_rules))
                         }
-                        OutlinedButton(onClick = { addingBind = true }) { Text("+ 绑定") }
+                        OutlinedButton(onClick = { addingBind = true }) { Text(stringResource(R.string.plan_ui_add_bind)) }
                     }
 
                     activeOtherBinds.forEach { (idx, bind) ->
@@ -1828,16 +1833,16 @@ internal fun PlanEditorScreen(
                                 color = UiInk,
                                 fontFamily = FontFamily.Monospace,
                             )
-                            TextButton(onClick = { editingBindIndex = idx }) { Text("改") }
+                            TextButton(onClick = { editingBindIndex = idx }) { Text(stringResource(R.string.plan_ui_modify)) }
                             TextButton(onClick = { liveBinds = liveBinds.filterIndexed { i, _ -> i != idx } }) {
-                                Text("删", color = UiRose)
+                                Text(stringResource(R.string.plan_ui_remove), color = UiRose)
                             }
                         }
                     }
 
                     if (delegatedCount > 0) {
                         Text(
-                            "已由内核透传接管 $delegatedCount 项（/dev、/apex、/linkerconfig、/data/fonts、boot_id 及 /sys 热插拔目录），/dev 自动保留 5 个必需子挂载。",
+                            stringResource(R.string.plan_ui_delegated, delegatedCount),
                             color = UiMuted,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
@@ -1848,31 +1853,31 @@ internal fun PlanEditorScreen(
 
             // 6. Delta & Options
             item {
-                EditorCard("写层管理", deltaDir) {
+                EditorCard(stringResource(R.string.plan_ui_writable), deltaDir) {
                     OutlinedTextField(
                         value = deltaDir,
                         onValueChange = { deltaDir = it },
-                        label = { Text("写层目录 (delta.dir)") },
+                        label = { Text(stringResource(R.string.plan_ui_delta_path)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = deltaCtx,
                         onValueChange = { deltaCtx = it },
-                        label = { Text("SELinux 上下文 (delta.selinux_context)") },
+                        label = { Text(stringResource(R.string.plan_ui_selinux)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
             item {
-                EditorCard("装配选项", "应用停止时机") {
+                EditorCard(stringResource(R.string.plan_ui_options), stringResource(R.string.plan_ui_stop_when)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("装配完成后 force-stop 目标应用", Modifier.weight(1f), color = UiInk, fontSize = 14.sp)
+                        Text(stringResource(R.string.plan_ui_stop_mount), Modifier.weight(1f), color = UiInk, fontSize = 14.sp)
                         Switch(checked = stopAfterMount, onCheckedChange = { stopAfterMount = it })
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("拆卸视图前 force-stop 目标应用", Modifier.weight(1f), color = UiInk, fontSize = 14.sp)
+                        Text(stringResource(R.string.plan_ui_stop_unmount), Modifier.weight(1f), color = UiInk, fontSize = 14.sp)
                         Switch(checked = stopBeforeUmount, onCheckedChange = { stopBeforeUmount = it })
                     }
                 }
@@ -1887,7 +1892,7 @@ internal fun PlanEditorScreen(
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text("请修正以下配置项：", color = UiRose, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(stringResource(R.string.plan_ui_fix), color = UiRose, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         validationErrors.forEach { err ->
                             Text("• $err", color = UiRose, fontSize = 12.sp)
                         }
@@ -1901,10 +1906,10 @@ internal fun PlanEditorScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) {
-                        Text("取消")
+                        Text(stringResource(R.string.plan_ui_cancel))
                     }
                     Button(onClick = ::trySave, modifier = Modifier.weight(1.4f)) {
-                        Text("保存视图")
+                        Text(stringResource(R.string.plan_ui_save))
                     }
                 }
             }
@@ -2021,15 +2026,15 @@ private fun InstanceEditDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("配置 isolview 挂载实例") },
+        title = { Text(stringResource(R.string.plan_ui_instance_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(scope, { scope = it }, label = { Text("scope（如 / 或 /data）") }, singleLine = true)
-                OutlinedTextField(subpath, { subpath = it }, label = { Text("target_subpath（根实例留空）") }, singleLine = true)
-                OutlinedTextField(nodes, { nodes = it }, label = { Text(if (managed) "原始节点表路径（非副本）" else "nodes 表路径") }, singleLine = true)
-                OutlinedTextField(live, { live = it }, label = { Text("live 委托源路径") }, singleLine = true)
+                OutlinedTextField(scope, { scope = it }, label = { Text(stringResource(R.string.plan_ui_scope)) }, singleLine = true)
+                OutlinedTextField(subpath, { subpath = it }, label = { Text(stringResource(R.string.plan_ui_subpath)) }, singleLine = true)
+                OutlinedTextField(nodes, { nodes = it }, label = { Text(if (managed) stringResource(R.string.plan_ui_original_table) else stringResource(R.string.plan_ui_nodes)) }, singleLine = true)
+                OutlinedTextField(live, { live = it }, label = { Text(stringResource(R.string.plan_ui_live_path)) }, singleLine = true)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("启用 servelist", Modifier.weight(1f))
+                    Text(stringResource(R.string.plan_ui_enable_serve), Modifier.weight(1f))
                     Switch(checked = useServelist, onCheckedChange = { useServelist = it })
                 }
             }
@@ -2042,9 +2047,9 @@ private fun InstanceEditDialog(
                     targetSubpath = updated.targetSubpath, live = updated.live, useServelist = updated.useServelist,
                     nodeRecipe = (initial.nodeRecipe ?: NodeRecipe(updated.nodes)).copy(source = updated.nodes),
                 ) else updated)
-            }) { Text("确定") }
+            }) { Text(stringResource(R.string.plan_ui_ok)) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.plan_ui_cancel)) } },
     )
 }
 
@@ -2088,18 +2093,18 @@ private fun LiveBindEditDialog(
 
     AlertDialog(
         onDismissRequest = { cancel() },
-        title = { Text(if (missing) "创建宿主源目录？" else "配置活体绑定 (live_bind)") },
+        title = { Text(if (missing) stringResource(R.string.plan_ui_create_missing) else stringResource(R.string.plan_ui_configure_bind)) },
         text = {
             if (missing) {
-                Text("宿主机上不存在以下路径：\n${updated.source}\n\n确认后会立即创建目录及缺失的父目录。取消保存视图不会删除这些目录。")
+                Text(stringResource(R.string.plan_ui_create_note, updated.source))
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(enabled = !busy, selected = mode == "rbind", onClick = { mode = "rbind" }, label = { Text("rbind") })
                         FilterChip(enabled = !busy, selected = mode == "bind", onClick = { mode = "bind" }, label = { Text("bind") })
                     }
-                    OutlinedTextField(src, { src = it }, enabled = !busy, label = { Text("宿主源路径 (src)") }, singleLine = true)
-                    OutlinedTextField(dst, { dst = it }, enabled = !busy, label = { Text("视图内路径 (dst)") }, singleLine = true)
+                    OutlinedTextField(src, { src = it }, enabled = !busy, label = { Text(stringResource(R.string.plan_ui_src)) }, singleLine = true)
+                    OutlinedTextField(dst, { dst = it }, enabled = !busy, label = { Text(stringResource(R.string.plan_ui_dst)) }, singleLine = true)
                     error?.let { Text(it, color = UiRose, fontSize = 13.sp) }
                 }
             }
@@ -2110,12 +2115,12 @@ private fun LiveBindEditDialog(
                 onClick = { checkSource(create = missing) },
             ) {
                 Text(when {
-                    busy -> if (missing) "创建中…" else "检查中…"
-                    missing -> "创建并确认"
-                    else -> "确定"
+                    busy -> if (missing) stringResource(R.string.plan_ui_creating) else stringResource(R.string.plan_ui_validating)
+                    missing -> stringResource(R.string.plan_ui_confirm_create)
+                    else -> stringResource(R.string.plan_ui_ok)
                 })
             }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = { cancel() }) { Text("取消") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = { cancel() }) { Text(stringResource(R.string.plan_ui_cancel)) } },
     )
 }

@@ -64,13 +64,13 @@ internal object RootDeviceSource {
         val raw = tryRead("Root") {
             command(
                 script = SNAPSHOT_SCRIPT,
-                exitMessages = mapOf(10 to "未取得 Root 权限"),
+                exitMessages = mapOf(10 to modelText(R.string.iv_root_denied) { "未取得 Root 权限" }),
             )
         }
         when (raw) {
             is DeviceRead.Unavailable -> DeviceSnapshot(raw, raw, raw)
             is DeviceRead.Available -> if (extractSection(raw.data, "VIEWS") == null) {
-                val missing = DeviceRead.Unavailable("设备快照不完整，无法确认内核能力")
+                val missing = DeviceRead.Unavailable(modelText(R.string.iv_snapshot_incomplete) { "设备快照不完整，无法确认内核能力" })
                 DeviceSnapshot(missing, missing, missing)
             } else parseCombinedSnapshot(raw.data)
         }
@@ -83,11 +83,11 @@ internal object RootDeviceSource {
         val runtimeSec = extractSection(output, "RUNTIME")
 
         val statusRead = when {
-            statusSec == null -> DeviceRead.Unavailable("status：未收到内核状态快照输出")
+            statusSec == null -> DeviceRead.Unavailable(modelText(R.string.iv_status_missing) { "status：未收到内核状态快照输出" })
             statusSec.exitCode != 0 -> {
                 val detail = statusSec.body.trim().take(160)
                 DeviceRead.Unavailable(
-                    "status：无法读取 /proc/isolation/status（退出码 ${statusSec.exitCode}）" +
+                    modelText(R.string.iv_status_read, statusSec.exitCode) { "status：无法读取 /proc/isolation/status（退出码 ${statusSec.exitCode}）" } +
                         if (detail.isEmpty()) "" else "：$detail",
                 )
             }
@@ -95,16 +95,16 @@ internal object RootDeviceSource {
                 IsolationProtocol.parseStatus(stripTrailingSentinel(statusSec.body))
             }.fold(
                 onSuccess = { DeviceRead.Available(it) },
-                onFailure = { e -> DeviceRead.Unavailable("status：协议不匹配（${e.message}）") },
+                onFailure = { e -> DeviceRead.Unavailable(modelText(R.string.iv_status_protocol, e.message) { "status：协议不匹配（${e.message}）" }) },
             )
         }
 
         val configRead = when {
-            configSec == null -> DeviceRead.Unavailable("config：未收到内核策略输出")
+            configSec == null -> DeviceRead.Unavailable(modelText(R.string.iv_config_missing) { "config：未收到内核策略输出" })
             configSec.exitCode != 0 -> {
                 val detail = configSec.body.trim().take(160)
                 DeviceRead.Unavailable(
-                    "config：无法读取 /proc/isolation/config（退出码 ${configSec.exitCode}）" +
+                    modelText(R.string.iv_config_read, configSec.exitCode) { "config：无法读取 /proc/isolation/config（退出码 ${configSec.exitCode}）" } +
                         if (detail.isEmpty()) "" else "：$detail",
                 )
             }
@@ -112,13 +112,13 @@ internal object RootDeviceSource {
                 IsolationProtocol.parseConfig(stripTrailingSentinel(configSec.body))
             }.fold(
                 onSuccess = { DeviceRead.Available(it) },
-                onFailure = { e -> DeviceRead.Unavailable("config：协议不匹配（${e.message}）") },
+                onFailure = { e -> DeviceRead.Unavailable(modelText(R.string.iv_config_protocol, e.message) { "config：协议不匹配（${e.message}）" }) },
             )
         }
 
         val packagesRead = when {
             pkgsSec == null || pkgsSec.exitCode != 0 ->
-                DeviceRead.Unavailable("packages.list：无法读取 /data/system/packages.list")
+                DeviceRead.Unavailable(modelText(R.string.iv_packages_read) { "packages.list：无法读取 /data/system/packages.list" })
             else -> DeviceRead.Available(parsePackagesList(pkgsSec.body))
         }
 
@@ -153,7 +153,7 @@ internal object RootDeviceSource {
             }
         }
         return DeviceSnapshot(
-            status = if (unreadable) DeviceRead.Unavailable("无法读取命名视图，已阻止装配操作") else statusRead,
+            status = if (unreadable) DeviceRead.Unavailable(modelText(R.string.iv_named_read) { "无法读取命名视图，已阻止装配操作" }) else statusRead,
             namedViews = definitions,
             holders = holders,
             mountedBaselines = baselines,
@@ -297,26 +297,26 @@ internal object RootDeviceSource {
 
     suspend fun namespaceFor(pid: Int): DeviceRead<Long> = withContext(Dispatchers.IO) {
         require(pid > 0)
-        tryRead("查询 PID $pid") {
+        tryRead(modelText(R.string.iv_pid_query, pid) { "查询 PID $pid" }) {
             val link = command("readlink /proc/$pid/ns/mnt").trim()
-            check(link.startsWith("mnt:[") && link.endsWith("]")) { "无法识别挂载命名空间" }
+            check(link.startsWith("mnt:[") && link.endsWith("]")) { modelText(R.string.iv_namespace_unknown) { "无法识别挂载命名空间" } }
             checkNotNull(link.substring(5, link.length - 1).toLongOrNull()?.takeIf { it > 0 }) {
-                "无法识别命名空间编号"
+                modelText(R.string.iv_namespace_id) { "无法识别命名空间编号" }
             }
         }
     }
 
     suspend fun setViewTarget(uid: Long, inode: Long, enabled: Boolean, expected: String): DeviceRead<Unit> =
         withContext(Dispatchers.IO) {
-            tryRead(if (enabled) "添加应用" else "移除应用") {
+            tryRead(if (enabled) modelText(R.string.iv_add_app) { "添加应用" } else modelText(R.string.iv_remove_app) { "移除应用" }) {
                 val status = IsolationProtocol.parseStatus(command("cat /proc/isolation/status"))
-                check(status.views.any { it.namespaceInode == inode }) { "所选视图已不存在" }
+                check(status.views.any { it.namespaceInode == inode }) { modelText(R.string.iv_view_missing) { "所选视图已不存在" } }
                 val updated = IsolationProtocol.setViewTarget(expected, uid, inode, enabled)
                 command(
                     "current=\$(cat /proc/isolation/config && printf .) || exit 2; " +
                         "[ \"\$current\" = ${shellLiteral(expected + ".")} ] || exit 3; " +
                         "printf '%s' ${shellLiteral(updated)} > /proc/isolation/config",
-                    mapOf(2 to "无法复读策略", 3 to "策略已变化，未覆盖现有配置"),
+                    mapOf(2 to modelText(R.string.iv_policy_read) { "无法复读策略" }, 3 to modelText(R.string.iv_policy_changed) { "策略已变化，未覆盖现有配置" }),
                 )
                 Unit
             }
@@ -326,7 +326,7 @@ internal object RootDeviceSource {
 
     suspend fun unregister(pid: Int, inode: Long): DeviceRead<Unit> = withContext(Dispatchers.IO) {
         require(pid > 0 && inode > 0)
-        tryRead("取消注册") {
+        tryRead(modelText(R.string.iv_unregister) { "取消注册" }) {
             command(
                 "[ \"\$(readlink /proc/$pid/ns/mnt)\" = 'mnt:[$inode]' ] || " +
                     "{ echo 'PID namespace changed or unavailable' >&2; exit 2; }; " +
@@ -344,7 +344,7 @@ internal object RootDeviceSource {
         val process = try {
             ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
         } catch (_: IOException) {
-            throw IOException("无法启动 su，请检查 Root 管理器授权")
+            throw IOException(modelText(R.string.iv_su_denied) { "无法启动 su，请检查 Root 管理器授权" })
         }
         try {
             process.outputStream.close()
@@ -384,9 +384,9 @@ internal object RootDeviceSource {
     } catch (e: IllegalStateException) {
         DeviceRead.Unavailable("$source：${e.message}")
     } catch (e: IllegalArgumentException) {
-        DeviceRead.Unavailable("$source：协议不匹配（${e.message}）")
+        DeviceRead.Unavailable(modelText(R.string.iv_protocol_mismatch, source, e.message) { "$source：协议不匹配（${e.message}）" })
     } catch (_: SecurityException) {
-        DeviceRead.Unavailable("$source：系统拒绝执行读取命令")
+        DeviceRead.Unavailable(modelText(R.string.iv_read_denied, source) { "$source：系统拒绝执行读取命令" })
     }
 
     internal suspend fun command(
@@ -398,7 +398,7 @@ internal object RootDeviceSource {
         val process = try {
             ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
         } catch (_: IOException) {
-            throw IOException("无法启动 su，请检查 Root 管理器")
+            throw IOException(modelText(R.string.iv_su_failed) { "无法启动 su，请检查 Root 管理器" })
         }
         try {
             val writer = async(Dispatchers.IO) {
@@ -411,19 +411,19 @@ internal object RootDeviceSource {
                     while (true) {
                         val count = input.read(buffer)
                         if (count < 0) break
-                        if (result.size() + count > maxOutput) throw IOException("设备输出超过读取上限")
+                        if (result.size() + count > maxOutput) throw IOException(modelText(R.string.iv_output_limit) { "设备输出超过读取上限" })
                         result.write(buffer, 0, count)
                     }
                     result.toString(Charsets.UTF_8.name())
                 }
             }
             val finished = runInterruptible(Dispatchers.IO) { process.waitFor(20, TimeUnit.SECONDS) }
-            if (!finished) throw IOException("读取超时，请检查 Root 授权后重试")
+            if (!finished) throw IOException(modelText(R.string.iv_read_timeout) { "读取超时，请检查 Root 授权后重试" })
             val text = output.await()
             if (process.exitValue() != 0) {
                 exitMessages[process.exitValue()]?.let { throw IOException(it) }
                 val detail = text.trim().take(180)
-                throw IOException("读取失败（退出码 ${process.exitValue()}）${if (detail.isEmpty()) "" else "：$detail"}")
+                throw IOException(modelText(R.string.iv_read_failed, process.exitValue(), if (detail.isEmpty()) "" else "：$detail") { "读取失败（退出码 ${process.exitValue()}）${if (detail.isEmpty()) "" else "：$detail"}" })
             }
             writer.await()
             text

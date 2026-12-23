@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -150,13 +151,13 @@ internal fun LazyListScope.managedAppItems(
     onSetEnabled: (String, Boolean) -> Unit,
 ) {
     if (state.result == null) item { CircularProgressIndicator() }
-    if (state.result?.isFailure == true) item { TextButton(onClick = state.retry) { Text("无法读取应用，重试") } }
+    if (state.result?.isFailure == true) item { TextButton(onClick = state.retry) { Text(stringResource(R.string.editor_apps_retry)) } }
     val rows = apps.map { app ->
         if (app.searchOnly && app.packageName in selected) app.copy(searchOnly = false) else app
     }
     val visible = filterManagedApps(rows, state.query) { it.packageName in sortOrder }
     if (visible.isEmpty() && state.result?.isSuccess == true) {
-        item { Text(if (state.query.isBlank()) "没有可显示的应用" else "没有匹配的应用") }
+        item { Text(if (state.query.isBlank()) stringResource(R.string.editor_apps_empty) else stringResource(R.string.editor_apps_none)) }
     }
     val sharedUids = apps.groupingBy { it.uid }.eachCount().filterValues { it > 1 }.keys
     items(visible, key = { "managed-app-${it.packageName}" }) { app ->
@@ -188,7 +189,7 @@ private fun ManagedAppRow(
     }
     val background by animateColorAsState(
         if (added) colors.surfaceContainerHigh else colors.surface,
-        animationSpec = tween(180), label = "应用行底色",
+        animationSpec = tween(180), label = "App row background",
     )
     Box(modifier.fillMaxWidth().clip(shape).background(background)
         .border(1.dp, colors.outlineVariant, shape)
@@ -203,17 +204,17 @@ private fun ManagedAppRow(
                 Text(app.label, fontWeight = FontWeight.SemiBold)
                 Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 val status = when {
-                    app.otherView != null -> "已归属「${app.otherView}」" to colors.error
-                    added -> "当前视图" to colors.primary
-                    else -> "未分配" to colors.onSurfaceVariant
+                    app.otherView != null -> stringResource(R.string.editor_other_view, app.otherView) to colors.error
+                    added -> stringResource(R.string.editor_this_view) to colors.primary
+                    else -> stringResource(R.string.editor_unassigned) to colors.onSurfaceVariant
                 }
                 AnimatedContent(status, transitionSpec = {
                     fadeIn(tween(130)) togetherWith fadeOut(tween(85))
-                }, label = "应用状态") { (text, tint) ->
+                }, label = "App status") { (text, tint) ->
                     Text(text, style = MaterialTheme.typography.labelSmall, color = tint)
                 }
-                if (app.uid < 0) Text("当前设备未识别", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                if (shared) Text("共享 UID ${app.uid} · 同组应用一起选择",
+                if (app.uid < 0) Text(stringResource(R.string.editor_unknown_app), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                if (shared) Text(stringResource(R.string.editor_shared_uid, app.uid),
                     style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
             }
             Switch(checked = added, enabled = canToggle, onCheckedChange = null)

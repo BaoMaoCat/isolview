@@ -147,14 +147,14 @@ internal object PlanStateMachine {
                 AssemblyPlanValidator.pathsOverlap(it.delta, plan.delta.directory)
             }
             return if (occupied) {
-                PlanRuntimeEvaluation.Unavailable("写层已被其他视图或旧版装配占用，请先核对运行状态", targets)
+                PlanRuntimeEvaluation.Unavailable(modelText(R.string.iv_delta_busy) { "写层已被其他视图或旧版装配占用，请先核对运行状态" }, targets)
             } else PlanRuntimeEvaluation.Unmounted(targets)
         }
         val view = status.views.singleOrNull { it.namespaceInode == inode }
         if (definition == null || view == null) {
             return PlanRuntimeEvaluation.MountedDrift(
                 inode, status.views.size,
-                listOf(PlanDriftItem("装配记录", "未能同时核实视图定义和持有进程，已阻止重复装配")),
+                listOf(PlanDriftItem(modelText(R.string.iv_mount_record) { "装配记录" }, modelText(R.string.iv_holder_record) { "未能同时核实视图定义和持有进程，已阻止重复装配" })),
                 targets,
             )
         }
@@ -175,13 +175,13 @@ internal object PlanStateMachine {
         val result = evaluateStatus(effective, local, uids, facts, named = true)
         val issues = mutableListOf<PlanDriftItem>()
         if (snapshot.mountedBaselines[plan.id] != plan.mounts.mntinfo) {
-            issues += PlanDriftItem("视图挂载表", "挂载表路径已更改或无法核实，请解除装配后重新装配")
+            issues += PlanDriftItem(modelText(R.string.iv_view_table) { "视图挂载表" }, modelText(R.string.iv_table_changed) { "挂载表路径已更改或无法核实，请解除装配后重新装配" })
         }
         if (definition.delta != plan.delta.directory || definition.base != plan.base.mountPoint) {
-            issues += PlanDriftItem("视图定义", "运行中的基础目录或写层与本地方案不一致")
+            issues += PlanDriftItem(modelText(R.string.iv_view_definition) { "视图定义" }, modelText(R.string.iv_paths_differ) { "运行中的基础目录或写层与本地方案不一致" })
         }
         if (view.mountRefs != plan.mounts.physicalInstances.size.toLong() || definition.refs.toLong() != view.mountRefs + 1L) {
-            issues += PlanDriftItem("挂载引用", "实例数量与视图引用不一致，请刷新后重试")
+            issues += PlanDriftItem(modelText(R.string.iv_mount_refs) { "挂载引用" }, modelText(R.string.iv_reference_count) { "实例数量与视图引用不一致，请刷新后重试" })
         }
         if (issues.isEmpty()) return result
         return PlanRuntimeEvaluation.MountedDrift(
@@ -326,8 +326,8 @@ internal object PlanStateMachine {
         val missingDsts = expected - mountedPoints
         if (missingDsts.isNotEmpty()) {
             issues += PlanDriftItem(
-                category = "活体绑定缺失",
-                detail = "视图内未挂载：${missingDsts.joinToString(", ")}",
+                category = modelText(R.string.iv_bind_missing) { "活体绑定缺失" },
+                detail = modelText(R.string.iv_not_mounted, missingDsts.joinToString(", ")) { "视图内未挂载：${missingDsts.joinToString(", ")}" },
             )
         }
         val extras = facts.directViewMounts[inode].orEmpty() - expected
@@ -341,8 +341,8 @@ internal object PlanStateMachine {
             val stale = extras - automatic
             if (stale.isNotEmpty()) {
                 issues += PlanDriftItem(
-                    category = "多余的活体绑定",
-                    detail = "当前视图仍挂载了配置中没有的路径：${stale.sorted().joinToString(", ")}",
+                    category = modelText(R.string.iv_extra_live) { "多余的活体绑定" },
+                    detail = modelText(R.string.iv_extra_paths, stale.sorted().joinToString(", ")) { "当前视图仍挂载了配置中没有的路径：${stale.sorted().joinToString(", ")}" },
                 )
             }
         }
@@ -356,8 +356,8 @@ internal object PlanStateMachine {
         }
         if (forbiddenMounted.isNotEmpty()) {
             issues += PlanDriftItem(
-                category = "敏感目录暴露",
-                detail = "当前视图仍挂载了禁止暴露的敏感路径：${forbiddenMounted.joinToString(", ")}",
+                category = modelText(R.string.iv_sensitive) { "敏感目录暴露" },
+                detail = modelText(R.string.iv_forbidden, forbiddenMounted.joinToString(", ")) { "当前视图仍挂载了禁止暴露的敏感路径：${forbiddenMounted.joinToString(", ")}" },
             )
         }
         return issues
@@ -396,22 +396,22 @@ internal object PlanStateMachine {
         val expectedBootId = plan.mounts.bootId
         if (root.bootId != expectedBootId) {
             drifts += PlanDriftItem(
-                category = "单源 boot_id",
-                detail = "运行视图为 ${root.bootId.ifEmpty { "未启用" }}，本视图为 ${expectedBootId.ifEmpty { "未启用" }}",
+                category = modelText(R.string.iv_shared_boot) { "单源 boot_id" },
+                detail = modelText(R.string.iv_actual_expected, root.bootId.ifEmpty { appText(R.string.iv_disabled) }, expectedBootId.ifEmpty { appText(R.string.iv_disabled) }) { "运行视图为 ${root.bootId.ifEmpty { "未启用" }}，本视图为 ${expectedBootId.ifEmpty { "未启用" }}" },
             )
         }
         val expectedDyn = plan.mounts.dyn.toStatusSpec()
         if (root.dynSpec != expectedDyn) {
             drifts += PlanDriftItem(
-                category = "动态文件偏置 (dyn)",
-                detail = "运行视图为 ${root.dynSpec.ifEmpty { "未启用" }}，本视图为 ${expectedDyn.ifEmpty { "未启用" }}",
+                category = modelText(R.string.iv_dynamic) { "动态文件偏置 (dyn)" },
+                detail = modelText(R.string.iv_actual_expected, root.dynSpec.ifEmpty { appText(R.string.iv_disabled) }, expectedDyn.ifEmpty { appText(R.string.iv_disabled) }) { "运行视图为 ${root.dynSpec.ifEmpty { "未启用" }}，本视图为 ${expectedDyn.ifEmpty { "未启用" }}" },
             )
         }
         val expectedSpace = plan.mounts.space.toStatusSpec()
         if (root.spaceSpec != expectedSpace) {
             drifts += PlanDriftItem(
-                category = "虚拟存储池 (space)",
-                detail = "运行视图为 ${root.spaceSpec.ifEmpty { "未启用" }}，本视图为 ${expectedSpace.ifEmpty { "未启用" }}",
+                category = modelText(R.string.iv_pool) { "虚拟存储池 (space)" },
+                detail = modelText(R.string.iv_actual_expected, root.spaceSpec.ifEmpty { appText(R.string.iv_disabled) }, expectedSpace.ifEmpty { appText(R.string.iv_disabled) }) { "运行视图为 ${root.spaceSpec.ifEmpty { "未启用" }}，本视图为 ${expectedSpace.ifEmpty { "未启用" }}" },
             )
         }
         return drifts
@@ -475,13 +475,13 @@ internal object PlanStateMachine {
 
         if (candidate == null || !candidate.activeFor(named)) {
             drifts += PlanDriftItem(
-                category = "视图注册",
-                detail = "内核当前仅有 ${status.views.size} 个未注册挂载视图，尚无已注册视图",
+                category = modelText(R.string.iv_view_registration) { "视图注册" },
+                detail = modelText(R.string.iv_unregistered_only, status.views.size) { "内核当前仅有 ${status.views.size} 个未注册挂载视图，尚无已注册视图" },
             )
         } else {
             val rawRows = status.instancesByView[candidate.namespaceInode].orEmpty()
             if (!matchesRegions(plan, candidate, rawRows)) {
-                drifts += PlanDriftItem("合并区域", "区域归属或挂载引用与方案不一致")
+                drifts += PlanDriftItem(modelText(R.string.iv_merged_regions) { "合并区域" }, modelText(R.string.iv_regions_mismatch) { "区域归属或挂载引用与方案不一致" })
             }
             val actual = actualInstancesFor(rawRows)
             val expected = expectedInstances6
@@ -493,22 +493,22 @@ internal object PlanStateMachine {
 
                 if (actualBases.isNotEmpty() && actualBases.toSet() != expectedBases.toSet()) {
                     drifts += PlanDriftItem(
-                        category = "基础镜像挂载点",
-                        detail = "运行视图为 ${actualBases.joinToString(", ")}，本视图为 ${expectedBases.joinToString(", ")}",
+                        category = modelText(R.string.iv_base_mount) { "基础镜像挂载点" },
+                        detail = modelText(R.string.iv_actual_expected, actualBases.joinToString(", "), expectedBases.joinToString(", ")) { "运行视图为 ${actualBases.joinToString(", ")}，本视图为 ${expectedBases.joinToString(", ")}" },
                     )
                 }
                 if (actualDeltas.isNotEmpty() && actualDeltas != listOf(expectedDelta)) {
                     drifts += PlanDriftItem(
-                        category = "写层目录 (delta)",
-                        detail = "运行视图为 ${actualDeltas.joinToString(", ")}，本视图为 $expectedDelta",
+                        category = modelText(R.string.iv_delta_directory) { "写层目录 (delta)" },
+                        detail = modelText(R.string.iv_actual_expected, actualDeltas.joinToString(", "), expectedDelta) { "运行视图为 ${actualDeltas.joinToString(", ")}，本视图为 $expectedDelta" },
                     )
                 }
                 val expectedScopes = expected.map { it.scope }
                 val actualScopes = actual.map { it.scope }
                 if (actualScopes != expectedScopes) {
                     drifts += PlanDriftItem(
-                        category = "挂载实例范围",
-                        detail = "运行视图挂载 ${actual.size} 个 $actualScopes，本视图期望 ${expected.size} 个 $expectedScopes",
+                        category = modelText(R.string.iv_scope) { "挂载实例范围" },
+                        detail = modelText(R.string.iv_scope_diff, actual.size, actualScopes, expected.size, expectedScopes) { "运行视图挂载 ${actual.size} 个 $actualScopes，本视图期望 ${expected.size} 个 $expectedScopes" },
                     )
                 } else {
                     val actualByScope = actual.associateBy { it.scope }
@@ -516,20 +516,20 @@ internal object PlanStateMachine {
                         val act = actualByScope[exp.scope] ?: continue
                         if (act.nodes != exp.nodes) {
                             drifts += PlanDriftItem(
-                                category = "节点表 (${exp.scope} nodes)",
-                                detail = "运行视图为 ${act.nodes.ifEmpty { "—" }}，本视图为 ${exp.nodes}",
+                                category = modelText(R.string.iv_nodes_scope, exp.scope) { "节点表 (${exp.scope} nodes)" },
+                                detail = modelText(R.string.iv_actual_expected, act.nodes.ifEmpty { "—" }, exp.nodes) { "运行视图为 ${act.nodes.ifEmpty { "—" }}，本视图为 ${exp.nodes}" },
                             )
                         }
                         if (act.live != exp.live) {
                             drifts += PlanDriftItem(
-                                category = "委托源 (${exp.scope} live)",
-                                detail = "运行视图为 ${act.live.ifEmpty { "—" }}，本视图为 ${exp.live.ifEmpty { "—" }}",
+                                category = modelText(R.string.iv_live_scope, exp.scope) { "委托源 (${exp.scope} live)" },
+                                detail = modelText(R.string.iv_actual_expected, act.live.ifEmpty { "—" }, exp.live.ifEmpty { "—" }) { "运行视图为 ${act.live.ifEmpty { "—" }}，本视图为 ${exp.live.ifEmpty { "—" }}" },
                             )
                         }
                         if (act.servelist != exp.servelist) {
                             drifts += PlanDriftItem(
-                                category = "服务清单 (${exp.scope} servelist)",
-                                detail = "运行视图为 ${act.servelist.ifEmpty { "未启用" }}，本视图为 ${exp.servelist.ifEmpty { "未启用" }}",
+                                category = modelText(R.string.iv_serve_scope, exp.scope) { "服务清单 (${exp.scope} servelist)" },
+                                detail = modelText(R.string.iv_actual_expected, act.servelist.ifEmpty { appText(R.string.iv_disabled) }, exp.servelist.ifEmpty { appText(R.string.iv_disabled) }) { "运行视图为 ${act.servelist.ifEmpty { "未启用" }}，本视图为 ${exp.servelist.ifEmpty { "未启用" }}" },
                             )
                         }
                     }
@@ -545,8 +545,8 @@ internal object PlanStateMachine {
         val actualBackingImg = hostFacts.baseBackingFiles[expectedBaseMp]
         if (actualBackingImg != null && actualBackingImg != expectedBaseImg) {
             drifts += PlanDriftItem(
-                category = "基础镜像文件",
-                detail = "当前 $expectedBaseMp 后端镜像为 $actualBackingImg，本视图期望 $expectedBaseImg",
+                category = modelText(R.string.iv_base_image) { "基础镜像文件" },
+                detail = modelText(R.string.iv_backing_image, expectedBaseMp, actualBackingImg, expectedBaseImg) { "当前 $expectedBaseMp 后端镜像为 $actualBackingImg，本视图期望 $expectedBaseImg" },
             )
         }
 
@@ -554,21 +554,21 @@ internal object PlanStateMachine {
         val actualDeltaCtx = hostFacts.deltaSelinuxContexts[expectedDelta]
         if (actualDeltaCtx != null && !selinuxContextsMatch(actualDeltaCtx, plan.delta.selinuxContext)) {
             drifts += PlanDriftItem(
-                category = "写层 SELinux",
-                detail = "真盘标签为 $actualDeltaCtx，本视图期望 ${plan.delta.selinuxContext}",
+                category = modelText(R.string.iv_delta_selinux) { "写层 SELinux" },
+                detail = modelText(R.string.iv_context_diff, actualDeltaCtx, plan.delta.selinuxContext) { "真盘标签为 $actualDeltaCtx，本视图期望 ${plan.delta.selinuxContext}" },
             )
         }
 
         if (plan.policy.targets.isEmpty()) {
             drifts += PlanDriftItem(
-                category = "目标应用",
-                detail = "本视图尚未配置任何目标应用包名",
+                category = modelText(R.string.iv_targets) { "目标应用" },
+                detail = modelText(R.string.iv_empty_targets) { "本视图尚未配置任何目标应用包名" },
             )
         }
         if (missingPackages.isNotEmpty()) {
             drifts += PlanDriftItem(
-                category = "未安装目标",
-                detail = "设备上未找到：${missingPackages.joinToString(", ")}",
+                category = modelText(R.string.iv_uninstalled) { "未安装目标" },
+                detail = modelText(R.string.iv_packages_missing, missingPackages.joinToString(", ")) { "设备上未找到：${missingPackages.joinToString(", ")}" },
             )
         }
 
@@ -586,8 +586,8 @@ internal object PlanStateMachine {
         if (unboundExpectedPackages.isNotEmpty()) {
             val labels = unboundExpectedPackages.joinToString(", ") { "${it.packageName} (UID ${it.uid})" }
             drifts += PlanDriftItem(
-                category = "目标未绑定",
-                detail = "尚未在当前视图生效：$labels",
+                category = modelText(R.string.iv_unbound) { "目标未绑定" },
+                detail = modelText(R.string.iv_inactive_targets, labels) { "尚未在当前视图生效：$labels" },
             )
         }
 
@@ -600,45 +600,45 @@ internal object PlanStateMachine {
                 if (names.isEmpty()) "UID $uid" else "${names.first()} (UID $uid)"
             }
             drifts += PlanDriftItem(
-                category = "多余绑定",
-                detail = "内核仍绑定非本视图目标：$labels",
+                category = modelText(R.string.iv_extra_bind) { "多余绑定" },
+                detail = modelText(R.string.iv_bound_other, labels) { "内核仍绑定非本视图目标：$labels" },
             )
         }
 
         if (targetInode != null && status.bindings.any { it.view.namespaceInode != targetInode }) {
             drifts += PlanDriftItem(
-                category = "跨视图绑定",
-                detail = "部分 UID 绑定到了其他视图 ns_inum",
+                category = modelText(R.string.iv_cross_bind) { "跨视图绑定" },
+                detail = modelText(R.string.iv_cross_uid) { "部分 UID 绑定到了其他视图 ns_inum" },
             )
         }
 
         if (status.configTargets != status.bindings.size) {
             drifts += PlanDriftItem(
-                category = "策略未落点",
-                detail = "内核策略目标数 cfg_targets=${status.configTargets}，实际落点 bind=${status.bindings.size}",
+                category = modelText(R.string.iv_policy_pending) { "策略未落点" },
+                detail = modelText(R.string.iv_target_diff, status.configTargets, status.bindings.size) { "内核策略目标数 cfg_targets=${status.configTargets}，实际落点 bind=${status.bindings.size}" },
             )
         }
 
         if (!utsMatches) {
-            val actualDesc = if (status.utsAvailable) "已启用 (${status.utsRelease})" else "未启用"
-            val expectedDesc = if (plan.policy.uts.enabled) "启用 (${plan.policy.uts.release})" else "关闭"
+            val actualDesc = if (status.utsAvailable) modelText(R.string.iv_enabled_release, status.utsRelease) { "已启用 (${status.utsRelease})" } else modelText(R.string.iv_disabled) { "未启用" }
+            val expectedDesc = if (plan.policy.uts.enabled) modelText(R.string.iv_enable_release, plan.policy.uts.release) { "启用 (${plan.policy.uts.release})" } else modelText(R.string.iv_off) { "关闭" }
             drifts += PlanDriftItem(
-                category = "UTS 伪装",
-                detail = "内核当前$actualDesc，本视图期望$expectedDesc",
+                category = modelText(R.string.iv_uts) { "UTS 伪装" },
+                detail = modelText(R.string.iv_uts_diff, actualDesc, expectedDesc) { "内核当前$actualDesc，本视图期望$expectedDesc" },
             )
         }
 
         if (!projMatches) {
             drifts += PlanDriftItem(
-                category = "隐藏项目 ID",
-                detail = "内核当前 ${status.projectIds.sorted()}，本视图期望 ${plan.policy.projectIds.sorted()}",
+                category = modelText(R.string.iv_project_ids) { "隐藏项目 ID" },
+                detail = modelText(R.string.iv_project_diff, status.projectIds.sorted(), plan.policy.projectIds.sorted()) { "内核当前 ${status.projectIds.sorted()}，本视图期望 ${plan.policy.projectIds.sorted()}" },
             )
         }
 
         if (drifts.isEmpty()) {
             drifts += PlanDriftItem(
-                category = "运行态差异",
-                detail = "当前运行视图与本视图参数不完全一致，请重新装配",
+                category = modelText(R.string.iv_runtime) { "运行态差异" },
+                detail = modelText(R.string.iv_remount) { "当前运行视图与本视图参数不完全一致，请重新装配" },
             )
         }
         return drifts

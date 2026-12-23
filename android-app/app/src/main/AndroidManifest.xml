@@ -6,7 +6,9 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
-    <application android:label="IsolView" android:icon="@drawable/ic_isolview"
+    <application android:name=".IsolViewApplication"
+        android:localeConfig="@xml/locales_config"
+        android:label="IsolView" android:icon="@drawable/ic_isolview"
         android:theme="@style/Theme.IsolView" android:allowBackup="false">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>

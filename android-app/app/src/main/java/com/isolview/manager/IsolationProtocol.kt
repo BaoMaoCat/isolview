@@ -58,10 +58,10 @@ internal object IsolationProtocol {
     fun parseViews(text: String): Map<String, NamedView> = buildMap {
         for (line in text.lineSequence().filter { it.isNotBlank() }) {
             val f = line.split('\t')
-            require(f.size == 6 && f.take(4).none { it.isBlank() }) { "视图定义列数或内容错误" }
+            require(f.size == 6 && f.take(4).none { it.isBlank() }) { modelText(R.string.iv_view_columns) { "视图定义列数或内容错误" } }
             require(f[4].startsWith("apps=") && f[5].startsWith("refs="))
             val row = NamedView(f[0], f[1], f[2], f[3], f[4].substring(5).toInt(), f[5].substring(5).toInt())
-            require(row.apps >= 0 && row.refs > 0 && put(row.name, row) == null) { "重复或无效的视图定义" }
+            require(row.apps >= 0 && row.refs > 0 && put(row.name, row) == null) { modelText(R.string.iv_definition_invalid) { "重复或无效的视图定义" } }
         }
     }
 
@@ -74,13 +74,13 @@ internal object IsolationProtocol {
         require(uid in 0..4294967294L && inode > 0)
         val existing = parseConfig(text).targets.filter { it.uid == uid }
         val target = IsolationTarget(uid, inode)
-        if (enabled) check(existing.all { it == target }) { "此 UID 已有其他策略，未覆盖原配置" }
+        if (enabled) check(existing.all { it == target }) { modelText(R.string.iv_uid_policy) { "此 UID 已有其他策略，未覆盖原配置" } }
         if ((target in existing) == enabled) return text
         val marker = text.indexOf(BaselineMarker)
-        check(marker >= 0) { "策略未加载 #BASELINE 基线，请先装载策略" }
+        check(marker >= 0) { modelText(R.string.iv_load_baseline) { "策略未加载 #BASELINE 基线，请先装载策略" } }
         val separator = baselineLine.find(text)
         check(separator != null && separator.range.first + separator.value.indexOf(BaselineMarker) == marker) {
-            "首个 #BASELINE 不在独立分隔行，拒绝改写策略"
+            modelText(R.string.iv_baseline_marker) { "首个 #BASELINE 不在独立分隔行，拒绝改写策略" }
         }
         val start = separator.range.first
         if (!enabled) {
@@ -93,7 +93,7 @@ internal object IsolationProtocol {
         }
         val newline = if ("\r\n" in text) "\r\n" else "\n"
         val next = text.substring(0, start) + "$uid $inode$newline" + text.substring(start)
-        check(next.toByteArray(Charsets.UTF_8).size < 16 * 1024) { "策略达到 16 KiB 上限" }
+        check(next.toByteArray(Charsets.UTF_8).size < 16 * 1024) { modelText(R.string.iv_policy_limit) { "策略达到 16 KiB 上限" } }
         return next
     }
 

@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -28,9 +29,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private enum class Mode(val label: String) { Rows("挂载记录"), Raw("原文"), Changes("修改预览") }
-private enum class Confirm(val title: String) {
-    Import("导入并替换草稿"), Restore("恢复打开时的原文"), Discard("放弃本次修改"),
+private enum class Mode(val label: Int) { Rows(R.string.editor_rows), Raw(R.string.editor_raw), Changes(R.string.editor_changes) }
+private enum class Confirm(val title: Int) {
+    Import(R.string.editor_confirm_import), Restore(R.string.editor_confirm_restore), Discard(R.string.editor_confirm_discard),
 }
 private val mint = Color(0xFF16634D)
 private val rose = Color(0xFF9D344F)
@@ -44,7 +45,8 @@ internal fun BaselineEditorScreen(
     onApply: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val resolver = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val resolver = context.contentResolver
     val scope = rememberCoroutineScope()
     var original by remember { mutableStateOf<String?>(null) }
     var text by remember { mutableStateOf(draft.orEmpty()) }
@@ -65,7 +67,7 @@ internal fun BaselineEditorScreen(
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
-            message = error.message ?: "操作失败，请检查文件与权限"
+            message = error.message ?: context.getString(R.string.editor_operation_failed)
             messageIsError = true
         } finally {
             busy = false
@@ -83,7 +85,7 @@ internal fun BaselineEditorScreen(
         if (uri != null) scope.launch {
             runTask {
                 text = withContext(Dispatchers.IO) {
-                    checkNotNull(resolver.openInputStream(uri)) { "无法打开文件" }.use(BaselineEditor::importText)
+                    checkNotNull(resolver.openInputStream(uri)) { context.getString(R.string.editor_open_failed) }.use(BaselineEditor::importText)
                 }
                 query = ""
                 mode = Mode.Rows
@@ -95,10 +97,10 @@ internal fun BaselineEditorScreen(
             val content = text
             runTask {
                 withContext(Dispatchers.IO) {
-                    checkNotNull(resolver.openOutputStream(uri, "wt")) { "无法写入文件" }
+                    checkNotNull(resolver.openOutputStream(uri, "wt")) { context.getString(R.string.editor_write_failed) }
                         .use { it.write(content.toByteArray()) }
                 }
-                message = "已导出挂载表"
+                message = context.getString(R.string.editor_table_exported)
             }
         }
     }
@@ -116,8 +118,8 @@ internal fun BaselineEditorScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = ::close, enabled = !busy) { Text("取消") }
-                    Text("编辑视图挂载表", Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                    TextButton(onClick = ::close, enabled = !busy) { Text(stringResource(R.string.editor_cancel)) }
+                    Text(stringResource(R.string.editor_table_title), Modifier.weight(1f), fontWeight = FontWeight.Bold, fontSize = 20.sp)
                     Button(enabled = !busy && text.isNotBlank(), onClick = {
                         val content = text
                         scope.launch {
@@ -126,30 +128,30 @@ internal fun BaselineEditorScreen(
                                 onApply(content)
                             }
                         }
-                    }) { Text("应用草稿") }
+                    }) { Text(stringResource(R.string.editor_apply_draft)) }
                 }
                 Text(path, color = mint, fontSize = 12.sp, maxLines = 2)
-                Text("保存视图后写入专用副本；重新装配后覆写只读底包的 mountinfo，并同步派生 mounts 与设备号映射。", fontSize = 12.sp)
+                Text(stringResource(R.string.editor_table_help), fontSize = 12.sp)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     TextButton(enabled = !busy, onClick = {
                         if (text.isBlank()) importer.launch(arrayOf("*/*")) else confirm = Confirm.Import
-                    }) { Text("导入") }
+                    }) { Text(stringResource(R.string.editor_import)) }
                     TextButton(enabled = !busy && text.isNotBlank(), onClick = {
                         exporter.launch("$planId-mountinfo.txt")
-                    }) { Text("导出") }
+                    }) { Text(stringResource(R.string.editor_export)) }
                     TextButton(enabled = !busy && original != null && original != text,
-                        onClick = { confirm = Confirm.Restore }) { Text("恢复原始") }
+                        onClick = { confirm = Confirm.Restore }) { Text(stringResource(R.string.editor_restore)) }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Mode.entries.forEach { tab ->
-                        FilterChip(mode == tab, { mode = tab; message = null }, { Text(tab.label) }, enabled = !busy)
+                        FilterChip(mode == tab, { mode = tab; message = null }, { Text(stringResource(tab.label)) }, enabled = !busy)
                     }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 message?.let { Text(it, color = if (messageIsError) rose else mint, fontSize = 13.sp, maxLines = 3) }
                 if (mode == Mode.Raw) {
                     if (text.length > RAW_LIMIT) {
-                        Text("大文件请使用挂载记录逐条编辑，或导出后修改并重新导入。")
+                        Text(stringResource(R.string.editor_large_table))
                     } else {
                         OutlinedTextField(
                             text, {
@@ -157,7 +159,7 @@ internal fun BaselineEditorScreen(
                                     text = it
                                     message = null
                                 } else {
-                                    message = "粘贴的原文过长，请从文件导入"
+                                    message = context.getString(R.string.editor_paste_limit)
                                     messageIsError = true
                                 }
                             }, enabled = !busy,
@@ -180,16 +182,16 @@ internal fun BaselineEditorScreen(
                                 Text(rows?.exceptionOrNull()?.message.orEmpty(), color = rose)
                                 if (content.isBlank()) OutlinedButton(onClick = {
                                     editing = BaselineEditor.Row(-1, "", List(BaselineEditor.labels.size) { "" })
-                                }) { Text("新增记录") }
+                                }) { Text(stringResource(R.string.editor_new_entry)) }
                             }
                             changes -> ChangeList(baseline, content, data, Modifier.weight(1f))
                             else -> {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     OutlinedTextField(query, { query = it }, Modifier.weight(1f),
-                                        singleLine = true, placeholder = { Text("搜索路径、设备号或文件系统") })
+                                        singleLine = true, placeholder = { Text(stringResource(R.string.editor_search_mount)) })
                                     TextButton(onClick = {
                                         editing = BaselineEditor.Row(-1, "", List(BaselineEditor.labels.size) { "" })
-                                    }) { Text("新增") }
+                                    }) { Text(stringResource(R.string.editor_add)) }
                                 }
                                 val search = query
                                 val matches by produceState(data, search, data) {
@@ -197,7 +199,7 @@ internal fun BaselineEditorScreen(
                                         data.filter { it.text.contains(search, ignoreCase = true) }
                                     }
                                 }
-                                Text("${matches.size} / ${data.size} 条挂载记录", color = mint, fontSize = 13.sp)
+                                Text(stringResource(R.string.editor_matches, matches.size, data.size), color = mint, fontSize = 13.sp)
                                 LazyColumn(
                                     modifier = Modifier.weight(1f),
                                     contentPadding = PaddingValues(bottom = 12.dp),
@@ -231,8 +233,8 @@ internal fun BaselineEditorScreen(
     confirm?.let { action ->
         AlertDialog(
             onDismissRequest = { confirm = null },
-            title = { Text("${action.title}？") },
-            text = { Text("未应用的编辑将被替换或丢弃。") },
+            title = { Text(stringResource(action.title)) },
+            text = { Text(stringResource(R.string.editor_replace_warning)) },
             confirmButton = {
                 TextButton(onClick = {
                     confirm = null
@@ -241,9 +243,9 @@ internal fun BaselineEditorScreen(
                         Confirm.Restore -> { text = original.orEmpty(); query = ""; message = null }
                         Confirm.Discard -> onDismiss()
                     }
-                }) { Text("确认") }
+                }) { Text(stringResource(R.string.editor_confirm)) }
             },
-            dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { confirm = null }) { Text(stringResource(R.string.editor_cancel)) } },
         )
     }
 }
@@ -255,12 +257,13 @@ private fun ChangeList(
     data: List<BaselineEditor.Row>,
     modifier: Modifier = Modifier,
 ) {
-    val diff by produceState<List<String>?>(null, original, content) {
+    val context = LocalContext.current
+    val diff by produceState<List<String>?>(null, original, content, context) {
         value = withContext(Dispatchers.Default) {
             val before = original?.let { runCatching { BaselineEditor.parse(it) }.getOrNull() }
-            if (before == null) listOf("无法读取有效原文，将按新挂载表保存。")
+            if (before == null) listOf(context.getString(R.string.editor_invalid_original))
             else BaselineEditor.diff(before, data).ifEmpty {
-                listOf(if (original == content) "尚无修改" else "仅换行发生变化")
+                listOf(if (original == content) context.getString(R.string.editor_unchanged) else context.getString(R.string.editor_line_breaks))
             }
         }
     }
@@ -286,7 +289,14 @@ private fun RowDialog(row: BaselineEditor.Row, text: String, dismiss: () -> Unit
     val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = { if (!busy) dismiss() },
-        title = { Text(if (deleting) "删除这条挂载记录？" else if (line == null) "新增记录" else "编辑记录") },
+        title = {
+            val title = when {
+                deleting -> R.string.editor_delete_entry_prompt
+                line == null -> R.string.editor_new_entry
+                else -> R.string.editor_edit_entry
+            }
+            Text(stringResource(title))
+        },
         text = {
             Column {
                 error?.let { Text(it, color = rose) }
@@ -297,7 +307,7 @@ private fun RowDialog(row: BaselineEditor.Row, text: String, dismiss: () -> Unit
                             singleLine = true, enabled = !busy)
                     }
                     if (line != null) TextButton(onClick = { deleting = true }, enabled = !busy) {
-                        Text("删除记录", color = rose)
+                        Text(stringResource(R.string.editor_delete_entry), color = rose)
                     }
                 }
             }
@@ -314,8 +324,8 @@ private fun RowDialog(row: BaselineEditor.Row, text: String, dismiss: () -> Unit
                         busy = false
                     }
                 }
-            }) { Text(if (deleting) "确认删除" else "确定") }
+            }) { Text(if (deleting) stringResource(R.string.editor_delete) else stringResource(R.string.editor_ok)) }
         },
-        dismissButton = { TextButton(onClick = dismiss, enabled = !busy) { Text("取消") } },
+        dismissButton = { TextButton(onClick = dismiss, enabled = !busy) { Text(stringResource(R.string.editor_cancel)) } },
     )
 }

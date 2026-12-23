@@ -19,11 +19,11 @@ internal object NamedAssembly {
             p.mounts.instances.map { it.nodes } +
             if (p.mounts.instances.any { it.useServelist } || p.mounts.overrides.isNotEmpty()) listOf(p.mounts.servelist) else emptyList()
         if (fields.any { path -> path.any { it.isWhitespace() || it.isISOControl() } }) {
-            add("命名视图的资源路径不支持空白字符和控制字符")
+            add(modelText(R.string.iv_named_path) { "命名视图的资源路径不支持空白字符和控制字符" })
         }
-        if (p.mounts.instances.none { it.targetSubpath.isEmpty() }) add("缺少根实例")
-        else if (definition(p).toByteArray().size >= 4096) add("视图定义超过 4095 字节")
-        if (!validDelta(p.delta.directory)) add("命名视图的写层需要使用 /data/isolation/delta 下的独立子目录")
+        if (p.mounts.instances.none { it.targetSubpath.isEmpty() }) add(modelText(R.string.iv_root_missing) { "缺少根实例" })
+        else if (definition(p).toByteArray().size >= 4096) add(modelText(R.string.iv_view_bytes) { "视图定义超过 4095 字节" })
+        if (!validDelta(p.delta.directory)) add(modelText(R.string.iv_named_delta) { "命名视图的写层需要使用 /data/isolation/delta 下的独立子目录" })
     }
 
     fun validDelta(path: String) =

@@ -3,6 +3,7 @@
 
 package com.isolview.manager
 
+import androidx.compose.ui.res.stringResource
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -128,8 +129,8 @@ private val LayoutColors = lightColorScheme(
 )
 private val Panel = RoundedCornerShape(22.dp)
 
-private enum class Tab(val label: String, val icon: Glyph) {
-    Home("首页", Glyph.Home), Views("视图", Glyph.Grid), Diagnostics("诊断", Glyph.Pulse)
+private enum class Tab(val label: Int, val icon: Glyph) {
+    Home(R.string.iv_home, Glyph.Home), Views(R.string.iv_views, Glyph.Grid), Diagnostics(R.string.iv_diagnostics, Glyph.Pulse)
 }
 
 private enum class Glyph { Home, Cube, Grid, Pulse, Arrow, Add }
@@ -172,7 +173,7 @@ private fun IsolView(lifecycle: Lifecycle) {
         val initial = loaded?.getOrNull()
         if (initial == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(loaded?.exceptionOrNull()?.message ?: "正在读取视图…")
+                Text(loaded?.exceptionOrNull()?.message ?: stringResource(R.string.iv_loading_views))
             }
             return@MaterialTheme
         }
@@ -310,7 +311,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                 val owners = snapshot?.holders.orEmpty().entries.associate { it.value to it.key }
                 if (snapshot?.namedViews != null) {
                     (snapshot.status as? DeviceRead.Available)?.data?.bindings?.forEach {
-                        put(it.uid, owners[it.view.namespaceInode] ?: "其他运行视图")
+                        put(it.uid, owners[it.view.namespaceInode] ?: appText(R.string.iv_other_active))
                     }
                 }
             }
@@ -333,15 +334,15 @@ private fun IsolView(lifecycle: Lifecycle) {
                     scope.launch {
                         try {
                             require(imported.id == target.id || plans.none { it.id == imported.id }) {
-                                "不能通过导入覆盖其他已有视图"
+                                appText(R.string.iv_import_conflict)
                             }
                             validateOwnership(imported, plans, knownDeviceUids, uidOwners)
-                            persistPlanLocally(imported, "视图「${imported.name}」已保存，重新装配后生效。")
+                            persistPlanLocally(imported, appText(R.string.iv_saved, imported.name))
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             jsonDialogPlan = null
-                            saveBanner = "保存失败，${e.message}"
+                            saveBanner = appText(R.string.iv_save_failed, e.message)
                         }
                     }
                 },
@@ -351,9 +352,9 @@ private fun IsolView(lifecycle: Lifecycle) {
         confirmDeletePlan?.let { target ->
             AlertDialog(
                 onDismissRequest = { confirmDeletePlan = null },
-                title = { Text("删除本地视图") },
+                title = { Text(stringResource(R.string.iv_delete_local)) },
                 text = {
-                    Text("确认删除本地配置文件 files/profiles/${target.id}.json？此操作不会拆卸或更改内核当前运行态。")
+                    Text(stringResource(R.string.iv_delete_prompt, target.id))
                 },
                 confirmButton = {
                     Button(
@@ -373,10 +374,10 @@ private fun IsolView(lifecycle: Lifecycle) {
                                 triggerUnifiedReadback()
                             }
                         },
-                    ) { Text("删除") }
+                    ) { Text(stringResource(R.string.iv_delete)) }
                 },
                 dismissButton = {
-                    TextButton(onClick = { confirmDeletePlan = null }) { Text("取消") }
+                    TextButton(onClick = { confirmDeletePlan = null }) { Text(stringResource(R.string.iv_cancel)) }
                 },
             )
         }
@@ -427,7 +428,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                                 (slideOutHorizontally(tween(215)) { -direction * it / 10 } + fadeOut(tween(145)))
                         }
                     },
-                    label = "页面导航",
+                    label = stringResource(R.string.iv_navigation),
                 ) { shown ->
                     val pageModifier = Modifier.fillMaxSize().activePage(shown == page)
                     val activeEditor = shown.editor
@@ -451,7 +452,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                                     overridesChanged = ovChanged,
                                     nodeDrafts = nodeDrafts,
                                 )
-                                persistPlanLocally(prepared, "视图「${prepared.name}」已保存，重新装配后生效。")
+                                persistPlanLocally(prepared, appText(R.string.iv_saved, prepared.name))
                             },
                         )
                     } else if (shown.detailId != null) {
@@ -482,7 +483,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                                     onDeletePlan = { target ->
                                         if (data?.holders?.containsKey(target.id) == true ||
                                             data?.namedViews?.containsKey(target.id) == true
-                                        ) saveBanner = "请先解除当前视图装配，再删除配置。"
+                                        ) saveBanner = appText(R.string.iv_unmount_first)
                                         else confirmDeletePlan = target
                                     },
                                     onRefreshReadback = ::triggerUnifiedReadback,
@@ -530,7 +531,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                                         }
                                         Tab.Views -> {
                                             item {
-                                                Text("视图", color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                                                Text(stringResource(R.string.iv_views), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold)
                                             }
                                             items(plans, key = { it.id }) { plan ->
                                                 val state = if (plan.id == selectedPlanId) evaluation else
@@ -554,7 +555,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                                         Tab.Diagnostics -> if (snapshot != null) {
                                             diagnosticsPage(snapshot)
                                         } else {
-                                            item { CardPanel { Text("正在读取设备数据。若弹出 Root 请求，请授权。") } }
+                                            item { CardPanel { Text(stringResource(R.string.iv_device_loading)) } }
                                         }
                                     }
                                 }
@@ -576,7 +577,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                     Surface(
                         onClick = {
                             val id = AssemblyPlanIds.nextId(plans.map { it.id }.toSet(), "plan")
-                            editorSession = EditorSession(AssemblyPlanDefaults.createBlank(id, "新建视图"), true)
+                            editorSession = EditorSession(AssemblyPlanDefaults.createBlank(id, appText(R.string.iv_new_view)), true)
                         },
                         enabled = showCreate && !busy && !pager.isScrollInProgress,
                         modifier = Modifier.size(56.dp),
@@ -584,7 +585,7 @@ private fun IsolView(lifecycle: Lifecycle) {
                         color = MintSurface,
                         shadowElevation = 1.dp,
                     ) {
-                        Box(contentAlignment = Alignment.Center) { IconMark(Glyph.Add, Mint, "新建视图") }
+                        Box(contentAlignment = Alignment.Center) { IconMark(Glyph.Add, Mint, appText(R.string.iv_new_view)) }
                     }
                 }
 
@@ -621,11 +622,11 @@ private fun SavedViewCard(
     onOpen: () -> Unit,
 ) {
     val (label, tint) = when (state) {
-        is PlanRuntimeEvaluation.MountedMatched -> "已装配" to Mint
-        is PlanRuntimeEvaluation.MountedDrift -> "配置不一致" to Amber
-        is PlanRuntimeEvaluation.Unmounted -> "未装配" to Muted
-        is PlanRuntimeEvaluation.Unavailable -> "未就绪" to Rose
-        is PlanRuntimeEvaluation.Loading -> "读取中" to Muted
+        is PlanRuntimeEvaluation.MountedMatched -> stringResource(R.string.iv_mounted) to Mint
+        is PlanRuntimeEvaluation.MountedDrift -> stringResource(R.string.iv_drift) to Amber
+        is PlanRuntimeEvaluation.Unmounted -> stringResource(R.string.iv_unmounted) to Muted
+        is PlanRuntimeEvaluation.Unavailable -> stringResource(R.string.iv_not_ready) to Rose
+        is PlanRuntimeEvaluation.Loading -> stringResource(R.string.iv_loading) to Muted
     }
     Column(
         Modifier.fillMaxWidth().clip(Panel).background(SurfaceColor).border(1.dp, Border, Panel)
@@ -648,7 +649,7 @@ private fun SavedViewCard(
         }
         HorizontalDivider(Modifier.padding(horizontal = 18.dp), color = Border)
         Text(
-            "${plan.policy.targets.size} 个应用   ·   ${plan.mounts.physicalInstances.size} 个挂载点   ·   ${if (plan.mounts.mntinfo.startsWith("/data/isolation/profiles/${plan.id}/")) "独立基线" else "文件基线"}",
+            stringResource(R.string.iv_counts, plan.policy.targets.size, plan.mounts.physicalInstances.size, if (plan.mounts.mntinfo.startsWith("/data/isolation/profiles/${plan.id}/")) stringResource(R.string.iv_private_baseline) else stringResource(R.string.iv_file_baseline)),
             Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
             color = Muted, fontSize = 13.sp,
         )
@@ -728,12 +729,12 @@ internal fun ExpandableSection(
     },
     content: @Composable () -> Unit,
 ) {
-    val angle by animateFloatAsState(if (expanded) -90f else 90f, label = "$title 箭头")
-    val action = if (expanded) "收起" else "展开"
+    val angle by animateFloatAsState(if (expanded) -90f else 90f, label = appText(R.string.iv_arrow, title))
+    val action = if (expanded) stringResource(R.string.iv_collapse) else stringResource(R.string.iv_expand)
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth()
-                .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+                .semantics { stateDescription = if (expanded) appText(R.string.iv_expanded) else appText(R.string.iv_collapsed) }
                 .clickable(
                     interactionSource = interactionSource,
                     indication = null,
@@ -785,7 +786,7 @@ internal fun EditorAppList(
     val highlight by animateFloatAsState(
         targetValue = if (pressed) 0.06f else 0f,
         animationSpec = tween(if (pressed) 60 else 160),
-        label = "管理应用卡片按压反馈",
+        label = stringResource(R.string.iv_apps_press),
     )
     Column(
         Modifier.fillMaxWidth().clip(Panel).background(SurfaceColor)
@@ -796,7 +797,7 @@ internal fun EditorAppList(
             },
     ) {
         ExpandableSection(
-            title = "管理应用",
+            title = stringResource(R.string.iv_manage),
             expanded = expanded,
             onToggle = {
                 if (expanded) focus.clearFocus()
@@ -805,7 +806,7 @@ internal fun EditorAppList(
             interactionSource = headerInteractions,
             headerPadding = PaddingValues(horizontal = 18.dp, vertical = 15.dp),
             heading = {
-                Section("管理应用")
+                Section(stringResource(R.string.iv_manage))
                 Tag(selected.size.toString(), Mint)
                 Spacer(Modifier.weight(1f))
             },
@@ -814,10 +815,10 @@ internal fun EditorAppList(
                 Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("保存后写入本地视图，下次装配时生效。", color = Muted, fontSize = 13.sp)
+                Text(stringResource(R.string.iv_apply_next), color = Muted, fontSize = 13.sp)
                 OutlinedTextField(
                     apps.query, apps.changeQuery, Modifier.fillMaxWidth(),
-                    label = { Text("搜索应用或包名") }, singleLine = true,
+                    label = { Text(stringResource(R.string.iv_search)) }, singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                 )
                 LazyColumn(
@@ -843,47 +844,47 @@ internal fun EditorAppList(
 }
 
 private fun androidx.compose.foundation.lazy.LazyListScope.diagnosticsPage(snapshot: DeviceSnapshot) {
-    item { Heading("内核状态", "诊断", "/proc/isolation/status 与 /proc/isolation/config 实时回读。") }
+    item { Heading(stringResource(R.string.iv_kernel_status), stringResource(R.string.iv_diagnostics), stringResource(R.string.iv_live_status)) }
     when (val result = snapshot.status) {
         is DeviceRead.Unavailable -> item { ReadError(result.reason) }
         is DeviceRead.Available -> {
             val status = result.data
             item {
                 CardPanel {
-                    Fact("策略目标数 (cfg_targets)", status.configTargets.toString())
-                    Fact("已注册视图", status.views.count { it.registered }.toString())
-                    Fact("有挂载引用的视图", status.views.count { it.mountRefs > 0 }.toString())
-                    Fact("绑定落点 (bind)", status.bindings.size.toString())
+                    Fact(stringResource(R.string.iv_policy_count), status.configTargets.toString())
+                    Fact(stringResource(R.string.iv_registered_views), status.views.count { it.registered }.toString())
+                    Fact(stringResource(R.string.iv_referenced_views), status.views.count { it.mountRefs > 0 }.toString())
+                    Fact(stringResource(R.string.iv_bind_count), status.bindings.size.toString())
                     if (snapshot.namedViews == null) {
-                        Fact("策略与绑定差额", status.unboundTargetCount.toString())
+                        Fact(stringResource(R.string.iv_difference), status.unboundTargetCount.toString())
                     } else {
-                        Fact("命名视图定义", snapshot.namedViews.size.toString())
-                        Fact("已核实的持有进程", snapshot.holders.size.toString())
+                        Fact(stringResource(R.string.iv_definitions), snapshot.namedViews.size.toString())
+                        Fact(stringResource(R.string.iv_holders), snapshot.holders.size.toString())
                     }
-                    Fact("配置字节数 (cfg_bytes)", status.configBytes.toString())
-                    Fact("基线记录数 (cfg_baseline)", status.configBaseline.toString())
-                    Fact("UTS", if (status.utsAvailable) "已配置" else "未配置")
+                    Fact(stringResource(R.string.iv_config_bytes), status.configBytes.toString())
+                    Fact(stringResource(R.string.iv_baseline_count), status.configBaseline.toString())
+                    Fact("UTS", if (status.utsAvailable) stringResource(R.string.iv_configured) else stringResource(R.string.iv_unset))
                     if (status.utsAvailable) {
                         Text(status.utsRelease, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                         Text(status.utsVersion, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                     }
                 }
             }
-            item { Section("视图 · ${status.views.size}") }
+            item { Section(stringResource(R.string.iv_views_count, status.views.size)) }
             items(status.views) { view -> CardPanel { ViewFacts(view) } }
-            item { Section("UID 绑定 · ${status.bindings.size}") }
+            item { Section(stringResource(R.string.iv_uids, status.bindings.size)) }
             items(status.bindings) { binding -> CardPanel { Fact("UID", binding.uid.toString()); ViewFacts(binding.view) } }
-            item { Section("项目隐藏 ID · ${status.projectIds.size}") }
+            item { Section(stringResource(R.string.iv_hidden_ids, status.projectIds.size)) }
             items(status.projectIds) { id -> CardPanel { Text(id.toString()) } }
         }
     }
     when (val config = snapshot.config) {
         is DeviceRead.Unavailable -> {
-            item { Section("策略原文") }
+            item { Section(stringResource(R.string.iv_raw_policy)) }
             item { ReadError(config.reason) }
         }
         is DeviceRead.Available -> {
-            item { Section("策略原文 · ${config.data.baseline.size} 条基线") }
+            item { Section(stringResource(R.string.iv_raw_count, config.data.baseline.size)) }
             items(config.data.rawText.lines()) { line ->
                 Text(line, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
             }
@@ -895,8 +896,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.diagnosticsPage(snaps
 
 @Composable private fun ViewFacts(view: IsolationView) {
     Fact("ns_inum", view.namespaceInode.toString())
-    Fact("注册状态", if (view.registered) "已注册" else "未注册")
-    Fact("挂载引用", view.mountRefs.toString())
+    Fact(stringResource(R.string.iv_registration), if (view.registered) stringResource(R.string.iv_registered) else stringResource(R.string.iv_unregistered))
+    Fact(stringResource(R.string.iv_mount_refs), view.mountRefs.toString())
 }
 
 @Composable
@@ -988,7 +989,7 @@ private fun Dock(tab: Tab, backdrop: Backdrop?, modifier: Modifier, onSelect: (T
                             val color = if (picked) Mint else Ink.copy(alpha = .88f)
                             IconMark(item.icon, color)
                             Text(
-                                item.label,
+                                stringResource(item.label),
                                 color = color,
                                 fontSize = 12.sp,
                                 lineHeight = 16.sp,
@@ -1013,7 +1014,7 @@ private fun Dock(tab: Tab, backdrop: Backdrop?, modifier: Modifier, onSelect: (T
                             val color = if (picked) Mint else Ink.copy(alpha = .88f)
                             IconMark(item.icon, color)
                             Text(
-                                item.label,
+                                stringResource(item.label),
                                 color = color,
                                 fontSize = 12.sp,
                                 lineHeight = 16.sp,
