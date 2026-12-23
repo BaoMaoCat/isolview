@@ -1154,8 +1154,17 @@ int isolview_rename(struct user_namespace *mnt_userns, struct inode *old_dir,
 		iso_tree_unlock(info);
 		goto out_rel;
 	}
-	if (dst)
+	if (dst) {
+		struct inode *dst_inode = d_inode(new_dentry);
+
+		if (dst_inode && dst_inode->i_nlink > 0)
+			drop_nlink(dst_inode);
+		iso_bind_lock(dst->obj);
+		if (dst->obj->nlink > 0)
+			dst->obj->nlink--;
+		iso_bind_unlock(dst->obj);
 		iso_node_drop(dst);
+	}
 	ret = iso_node_rekey(src, np, tgt_name);
 	if (ret) {
 		/* Undo the backing rename if rekey fails with ENOMEM. */

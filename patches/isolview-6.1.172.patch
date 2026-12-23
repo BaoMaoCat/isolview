@@ -5781,10 +5781,10 @@ index 000000000..24973a497
 +#endif /* _FS_ISOLVIEW_H */
 diff --git a/fs/isolview/namei.c b/fs/isolview/namei.c
 new file mode 100644
-index 000000000..4fbcc131c
+index 000000000..81fdc5300
 --- /dev/null
 +++ b/fs/isolview/namei.c
-@@ -0,0 +1,1879 @@
+@@ -0,0 +1,1888 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -6941,8 +6941,17 @@ index 000000000..4fbcc131c
 +		iso_tree_unlock(info);
 +		goto out_rel;
 +	}
-+	if (dst)
++	if (dst) {
++		struct inode *dst_inode = d_inode(new_dentry);
++
++		if (dst_inode && dst_inode->i_nlink > 0)
++			drop_nlink(dst_inode);
++		iso_bind_lock(dst->obj);
++		if (dst->obj->nlink > 0)
++			dst->obj->nlink--;
++		iso_bind_unlock(dst->obj);
 +		iso_node_drop(dst);
++	}
 +	ret = iso_node_rekey(src, np, tgt_name);
 +	if (ret) {
 +		/* Undo the backing rename if rekey fails with ENOMEM. */
@@ -10209,10 +10218,10 @@ index 000000000..aafb5237a
 +EXPORT_SYMBOL_GPL(isolview_uts_fill);
 diff --git a/fs/isolview/tree.c b/fs/isolview/tree.c
 new file mode 100644
-index 000000000..5c44260b7
+index 000000000..775abe85e
 --- /dev/null
 +++ b/fs/isolview/tree.c
-@@ -0,0 +1,3129 @@
+@@ -0,0 +1,3142 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -10754,8 +10763,14 @@ index 000000000..5c44260b7
 +
 +	list_for_each_entry_safe(cur, tmp, &dead_objs, link) {
 +		struct iso_node *node = cur->home;
++		enum node_state st = READ_ONCE(cur->state);
 +
 +		list_del(&cur->link);
++		if (st == NODE_DELTA || st == NODE_BASE_DELTA) {
++			WRITE_ONCE(cur->state, NODE_GONE);
++			isolview_space_on_kill(info, cur->backend, st,
++					       cur->blocks);
++		}
 +		iso_obj_release(cur);
 +		kfree(node->name);
 +		iso_node_free_rcu(node);
@@ -11283,6 +11298,13 @@ index 000000000..5c44260b7
 +	}
 +	iso_tree_unlock(info);
 +	if (free_obj) {
++		enum node_state st = READ_ONCE(obj->state);
++
++		if (st == NODE_DELTA || st == NODE_BASE_DELTA) {
++			WRITE_ONCE(obj->state, NODE_GONE);
++			isolview_space_on_kill(info, obj->backend, st,
++					       obj->blocks);
++		}
 +		iso_obj_release(obj);	/* Release outside the lock. This can sleep. */
 +		kfree(node->name);
 +		iso_node_free_rcu(node);

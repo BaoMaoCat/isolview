@@ -539,8 +539,14 @@ static void iso_finish_detach(struct iso_object *obj, bool last_name)
 
 	list_for_each_entry_safe(cur, tmp, &dead_objs, link) {
 		struct iso_node *node = cur->home;
+		enum node_state st = READ_ONCE(cur->state);
 
 		list_del(&cur->link);
+		if (st == NODE_DELTA || st == NODE_BASE_DELTA) {
+			WRITE_ONCE(cur->state, NODE_GONE);
+			isolview_space_on_kill(info, cur->backend, st,
+					       cur->blocks);
+		}
 		iso_obj_release(cur);
 		kfree(node->name);
 		iso_node_free_rcu(node);
@@ -1068,6 +1074,13 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 	}
 	iso_tree_unlock(info);
 	if (free_obj) {
+		enum node_state st = READ_ONCE(obj->state);
+
+		if (st == NODE_DELTA || st == NODE_BASE_DELTA) {
+			WRITE_ONCE(obj->state, NODE_GONE);
+			isolview_space_on_kill(info, obj->backend, st,
+					       obj->blocks);
+		}
 		iso_obj_release(obj);	/* Release outside the lock. This can sleep. */
 		kfree(node->name);
 		iso_node_free_rcu(node);
