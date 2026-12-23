@@ -1,103 +1,87 @@
-# isolview — Android 文件系统视图与写层隔离实验
+# IsolView — Per-app filesystem views for Android
 
-版权所有 (C) 2026 BaoMaoCat。
+English | [简体中文](README.zh-CN.md)
 
-> **当前源码基线为开发内核 #176 的文件视图部分，配套命名视图管理端和独立存储守护进程。** 已发布的 `v0.1.0-preview` 镜像、APK 和 run-101 数据对应旧版。请按[集成说明](docs/integration.md)成套构建和验证，勿将旧版二进制与当前源码混用。
+IsolView is an experimental Android GKI filesystem that gives selected apps a read-only snapshot, a separate layer for writes, and per-view FUSE storage.
 
-`isolview` 是一个面向 Android 内核（6.1 GKI）的文件系统视图隔离实验项目。它通过独立的挂载命名空间与自定义内核文件系统 `isolview`，把目标应用看到的文件树拆成三层：
+> **Build the components together.** The file view in `main` is based on development kernel #176. It works with the named-view manager and a standalone storage daemon. The [v0.1.0-preview release](https://github.com/BaoMaoCat/isolview/releases/tag/v0.1.0-preview) and run-101 measurements cover an older implementation. Do not mix the preview kernel or APK with the current sources.
 
-- **只读快照层（base）**：由采集表与只读 EROFS 镜像提供既有文件的元数据与内容（T0 快照项默认不可改写或改名）。
-- **独立增量层（delta）**：承接视图内新建文件、目录、符号链接及目录元数据的写入，与宿主原目录物理分路径存放。
-- **实时委托层（forward / live）**：对必须保持实时性的系统接口（如 `/proc` 进程树、选定 `/sys` 节点）按策略委托给宿主内核对象，同时对命名空间身份文件（如 `mountinfo`、`mounts`、`mountstats`）进行按名拦截回放。
+[Build the kernel](patches/README.md) · [Build the manager](android-app/README.md) · [Build the daemon](android-app/storage/README.md) · [Assemble and verify a view](docs/integration.md)
 
-这里的「物理分路径」指增量数据与宿主原始文件分开存放，两者仍可能位于同一块存储介质并共用同一个内核；它**不是**硬件或虚拟化级别的强安全边界。
+## Before you start
 
----
+- Use a dedicated test device and back up its data. This source preview is for kernel research and reproducing experiments. It requires a custom kernel and manual setup. Functional and performance testing has been limited to a Pixel 8 Pro with a specific 6.1 kernel configuration.
+- **The APK does not include the storage daemon.** The repository ships the IsolView kernel sources, a complete integration patch for Linux 6.1.172, the Android manager, the Rust daemon, and snapshot and image tools.
+- **Android services can still modify the host.** For example, after an app deletes its external cache directory inside a view, calling `getExternalCacheDir()` may recreate the directory on the host and change the project ID and default ACL of the host package directory. Use only disposable or recoverable data.
+- The view and host share a kernel and may share a storage device. Separate paths for writes do not provide hardware or virtual machine isolation. Do not rely on IsolView to protect production data.
+- The project focuses on filesystem views and write isolation. Bypassing detection or risk controls in third-party apps is outside its scope.
 
-## 项目现状与使用边界
+## How a view works
 
-- **实验性源码预览**：本仓库面向内核研究与实验复现，不是可直接刷入的成品发行版，也不适合用于保护真实业务数据。
-- **验证范围有限**：目前仅在 Pixel 8 Pro 的指定 6.1 内核环境下做过有限的功能与性能测试。
-- **分发范围**：仓库包含 6.1.172 [集成补丁](patches/README.md)、内核源码快照、[管理端](android-app/README.md)、[Rust 存储守护进程](android-app/storage/README.md)及采集和镜像工具。APK 不包含守护进程。
-- **存储边界**：文件路径访问和 Android 系统服务代办操作走不同的路径。视图内删除外部缓存目录后，调用 `getExternalCacheDir()` 可能在宿主创建目录并修改宿主包目录的项目编号和默认 ACL。请只用可恢复的测试数据。
-- **维护边界**：项目聚焦于 Android 文件系统视图与读写分层机制本身，不针对任何第三方应用的风控或检测机制提供绕过支持。
+On Android GKI 6.1, IsolView combines a private mount namespace with the `isolview` filesystem. Each view can use three sources for the files an app sees.
 
----
-
-## 工作机制概览
+| Layer | What the app sees |
+| --- | --- |
+| Read-only snapshot (`base`) | The capture table supplies metadata and a read-only EROFS image supplies file contents. By default, entries captured at T0 cannot be overwritten or renamed. |
+| Writable layer (`delta`) | New files, directories, symbolic links, and directory metadata changes go to a separate directory, leaving the original host paths untouched for these operations. |
+| Live forwarding (`forward` / `live`) | Policy selects host kernel objects for interfaces that need live data, including the process tree in `/proc` and selected `/sys` nodes. For namespace identity files such as `mountinfo`, `mounts`, and `mountstats`, the kernel intercepts reads by name and replays the view's data. |
 
 ```text
-Zygote 子进程执行 setresuid()
+Zygote child calls setresuid()
    │  kernel/sys.c -> isolation_handle_setid()
    ▼
-匹配命名视图的 UID 绑定 → 切入对应挂载命名空间
+Match UID to a named view and enter its mount namespace
    │
    ▼
-isolview 根实例（可同时管理多个逻辑区域）
-   ├── /storage/emulated → 独立 FUSE 挂载，使用每个视图自己的后端
-   ├── 快照节点（NODE_BASE）        只读元数据来自采集表，文件内容委托 EROFS（nid）
-   ├── 增量层（NODE_DELTA 等）      新建与目录变异落入独立 delta 目录，不写宿主原路径
-   ├── 委托层（FWD_LIVE / PERM / ALIAS）按策略表与挂载选项决定活体透传或权限委托
-   └── 身份回放（I 行 + 内核钩子）  对视图内读者回放 mountinfo/mnt_id/statfs/uts 等身份面
+One isolview root instance can manage multiple logical regions
+   ├── /storage/emulated       Separate FUSE mount with a per-view backend
+   ├── NODE_BASE               Captured metadata and EROFS content by nid
+   ├── NODE_DELTA and related  New entries and directory changes in the delta layer
+   ├── FWD_LIVE / PERM / ALIAS Forward operations or permission checks by policy and mount options
+   └── I rows and kernel hooks Replay mountinfo, mnt_id, statfs and UTS data for readers in the view
 ```
 
----
+## Documentation
 
-## 仓库目录
+- [Architecture and implementation](docs/architecture.md)
+- [Passthrough, aliases, and identity replay](docs/passthrough.md)
+- [Integration and maintenance](docs/integration.md), including [when the device SELinux rules apply](docs/integration.md#selinux)
+- [Performance and open questions](docs/benchmark.md) · [#176 file view and shared storage results](docs/benchmarks/2026-12-22/README.md) · [Historical run-101 data](docs/benchmarks/2026-12-14/)
 
-```text
-isolview/
-├── android-app/       Android 管理端与单元测试
-│   └── storage/       独立 Rust 工程、存储策略与修改过的 fuser
-├── docs/              架构说明、透传与身份回放、装配参考与性能基准（含 6.1.172 实测数据）
-├── fs/isolview/       文件系统实现、区域委托、动态内容与容量记账
-├── kernel/            UID 触发、/proc/isolation/* 控制面与 mount-ns 切入（isolation*.c）
-├── include/linux/     内核对外头文件（isolation.h / isolation_table.h / isolation_carrier.h）
-├── patches/           6.1.172 完整集成补丁及应用说明
-├── tools/             快照采集（snapcopy）、EROFS 打包（mkimg）及透传策略校验工具
-├── sepolicy.rule      测试设备的 SELinux 模块规则快照（适用范围见 docs/integration.md）
-├── LICENSE            内核及配套工具的 GPL-2.0-only 许可
-└── NOTICE             第三方组件与补丁修改范围声明
-```
+## Repository layout
 
----
-
-## 内核开发历史
-
-[kernel-history 分支](https://github.com/BaoMaoCat/isolview/tree/kernel-history)保留了精简仓库的 [21 个提交](https://github.com/BaoMaoCat/isolview/commits/kernel-history/)，可逐次查看隔离文件系统、内核控制接口和集成补丁的演进。该分支与 `main` 的提交历史独立，仅包含隔离相关源码、配置和集成补丁，不含完整内核树。
-
-构建当前版本请使用 `main` 的[完整补丁与构建说明](patches/README.md)。
-
----
-
-## 文档导航
-
-- [Android 管理端构建、运行与授权](android-app/README.md)
-- [架构与核心实现](docs/architecture.md)
-- [透传、别名与身份回放机制](docs/passthrough.md)
-- [实验装配与维护参考](docs/integration.md)
-- [设备侧 SELinux 规则](sepolicy.rule)及[适用范围](docs/integration.md#selinux)
-- [补丁说明与应用方式](patches/README.md)
-- [性能测试与待复测项](docs/benchmark.md) · [#176 文件视图和公共存储实测](docs/benchmarks/2026-12-22/README.md) · [历史 run-101 数据](docs/benchmarks/2026-12-14/)
-
----
-
-## 许可证
-
-| 范围 | 许可证 |
+| Path | Contents |
 | --- | --- |
-| 内核、补丁与配套工具中的项目自有代码 | [GPL-2.0-only](LICENSE) |
-| `android-app/` 中的管理端、存储守护进程自有代码及测试 | [AGPL-3.0-only](android-app/LICENSE) |
-| 修改过的 fuser 0.22.0 | [MIT](android-app/storage/vendor/fuser/LICENSE.md) |
+| [android-app/](android-app/) | Android manager and unit tests |
+| [android-app/storage/](android-app/storage/) | Standalone Rust project, storage policy, and modified fuser |
+| [docs/](docs/) | Design, integration instructions, and benchmarks for 6.1.172 |
+| [fs/isolview/](fs/isolview/) | Filesystem, region forwarding, dynamic content, and space accounting |
+| [kernel/](kernel/) | UID handling, the `/proc/isolation/*` control interface, and mount namespace switching in `isolation*.c` |
+| [include/linux/](include/linux/) | Kernel headers `isolation.h`, `isolation_table.h`, and `isolation_carrier.h` |
+| [patches/](patches/) | Full integration patch for 6.1.172 and instructions |
+| [tools/](tools/) | Snapshot capture (`snapcopy`), EROFS image creation (`mkimg`), and policy checks |
+| [sepolicy.rule](sepolicy.rule) | SELinux module rules from the test device |
+| [LICENSE](LICENSE) | GPL-2.0-only for the kernel components and tools |
+| [NOTICE](NOTICE) | Third-party components and files changed by the patch |
 
-第三方组件保留原有许可。Kyant 的液态玻璃组件及其改编文件沿用 Apache-2.0，详见[前端声明](android-app/NOTICE)和[仓库声明](NOTICE)。
+## Kernel development history
 
----
+The [kernel-history branch](https://github.com/BaoMaoCat/isolview/tree/kernel-history) preserves [21 commits](https://github.com/BaoMaoCat/isolview/commits/kernel-history/) showing how the filesystem, kernel control interface, and integration patch evolved. Its history is independent of `main`. It contains only the isolation sources, configuration, and integration patch. For a current build, follow the [patch and build instructions on main](patches/README.md).
 
-## 免责声明
+## Licensing
 
-本项目按「现状（AS IS）」提供，不附带任何明示或默示的担保（包括但不限于适销性、特定用途适用性、稳定性与数据安全性）。
+Copyright (C) 2026 BaoMaoCat.
 
-- **设备与数据风险**：内核修改、刷机与文件系统实验存在导致数据丢失、系统崩溃或设备无法启动的风险，请仅在专用测试设备上使用，并自行做好完整备份。
-- **合规与使用责任**：使用者应自行确保其使用、修改与分发行为符合所在地区的法律法规及相关平台规则；作者不对任何使用者或第三方基于本项目代码产生的行为及后果承担责任。
-- 本声明仅用于重申风险提示与无担保边界，不对各许可证授予的权利附加额外限制。
+| Component | License |
+| --- | --- |
+| Original kernel code, patches, and tools | [GPL-2.0-only](LICENSE) |
+| Original manager, storage daemon, and test code under `android-app/` | [AGPL-3.0-only](android-app/LICENSE) |
+| Modified fuser 0.22.0 | [MIT](android-app/storage/vendor/fuser/LICENSE.md) |
+
+Third-party components retain their original licenses. Kyant's liquid glass components and adaptations remain under Apache-2.0. See the [manager notice](android-app/NOTICE) and [repository notice](NOTICE).
+
+## Disclaimer
+
+IsolView is provided **as is**, without express or implied warranties, including merchantability, fitness for a particular purpose, stability, or data security. Kernel changes, flashing, and filesystem experiments can cause data loss, crashes, or boot failure.
+
+Users are responsible for complying with applicable laws and platform rules when using, modifying, or distributing this project. The author accepts no responsibility for actions taken by users or third parties based on this code or for their consequences. This disclaimer adds no restrictions to the rights granted by the licenses.

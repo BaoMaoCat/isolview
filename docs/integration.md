@@ -1,51 +1,52 @@
-# 实验装配与维护参考
+# Assembling and maintaining a test view
 
-[返回项目首页](../README.md)
+English | [简体中文](integration.zh-CN.md)
 
-> 本文记录已有实验环境的装配流程与检查口径。[Android 管理端](../android-app/README.md)可编辑方案、执行装配并读取内核状态。历史应用域探针未随仓库分发。请在专用测试设备上实验，切勿用于保护真实数据。
+[Project home](../README.md)
+
+> This guide describes the assembly and validation steps used in the test environment. The [Android manager](../android-app/README.md) can edit plans, assemble views, and read kernel status. The repository does not include the earlier app-domain probes. Use a dedicated test device. Do not rely on this setup to protect real data.
 
 ---
 
-## 1. 前置条件
+## 1. Prerequisites
 
-管理端可以独立构建。实际装配还需要设备上的 Root 授权、匹配的内核接口和下列配套数据。安装 APK 不会自动刷入内核或生成快照。
+You can build the manager independently. Assembling a view requires root access on the device, matching kernel interfaces, and the data described below. Installing the APK does not flash the kernel or create snapshots.
 
-- **内核集成**：需使用与 [6.1.172 完整补丁](../patches/README.md) 匹配的 Android 6.1 内核树。补丁已包含 `gki_defconfig`、`fs/Kconfig`、`fs/Makefile`、`kernel/Makefile` 及 `erofs_iget` 导出等接入项，但未提供面向任意设备的通用刷机/模块安装脚本。
-- **用户态配套数据**：准备根节点表及所选区域的节点表、对应 EROFS 镜像、视图专用增量目录、挂载表和透传策略。一个根实例可同时加载多个区域。节点表数量与实际挂载数量可以不同。
-- **独立存储**：先按 [Rust 工程说明](../android-app/storage/README.md) 构建和部署。命名视图启动前应检查存储程序、策略、文件系统能力和目标包 UID。历史预览 APK 不包含这些步骤。
+- **Kernel integration.** Use an Android 6.1 kernel tree compatible with the [full 6.1.172 patch](../patches/README.md). The patch includes the changes to `gki_defconfig`, `fs/Kconfig`, `fs/Makefile`, and `kernel/Makefile` and exports `erofs_iget`. The project supplies no universal flashing or module installation script.
+- **Userspace data.** Prepare node tables for the root and selected regions, corresponding EROFS images, view-specific delta directories, mount tables, and passthrough policies. One root instance can load multiple regions, so the number of node tables can differ from the number of mounts.
+- **Independent storage.** Build and deploy the daemon first using the [Rust project instructions](../android-app/storage/README.md). Before starting a named view, check the storage executable, policy, filesystem capabilities, and target package UID. The earlier preview APK does not perform these steps.
 
 <a id="selinux"></a>
 
-### 设备侧 SELinux 规则
+### Device SELinux rules
 
-仓库根目录的 [sepolicy.rule](../sepolicy.rule) 保留早期 Pixel 8 Pro 设备规则快照。新存储后端还需单独评估 [storage/sepolicy.rule](../android-app/storage/sepolicy.rule) 的 `isolview_storage_file` 类型及访问权限。若已有同名类型，请先对照现有规则，避免重复声明。内核构建不会自动加载这些文件。
+The repository's top-level [sepolicy.rule](../sepolicy.rule) preserves an early snapshot of the rules used on the Pixel 8 Pro. For the new storage backend, separately review the `isolview_storage_file` type and permissions in [storage/sepolicy.rule](../android-app/storage/sepolicy.rule). If that type already exists, compare the existing rules first to avoid a duplicate declaration. Building the kernel does not load either file.
 
-这份规则声明了增量层文件类型 `mt_delta_file`，并为特定应用域、`ksu` 和 `fuse` 定义访问权限。部分规则还涉及 `adb_data_file` 和 `app_data_file`。**这些授权按 SELinux 域和类型生效，范围可能超出视图中选定的应用。** 在其他设备上评估时，请先核对目标系统的域、文件标签和实际权限需求，避免直接套用整份规则。
+The top-level policy declares the delta file type `mt_delta_file` and grants access to specific app domains, `ksu`, and `fuse`. Some rules also reference `adb_data_file` and `app_data_file`. **These permissions apply by SELinux domain and type and may extend beyond the apps selected for the view.** On another device, check its domains, file labels, and actual access requirements before applying any rules. Avoid applying the entire file unchanged.
 
-下文的 `tools/serve_policy.tsv` 用于生成文件系统透传清单，与 SELinux 访问控制分开维护。
-
----
-
-## 2. 装配流程概览
-
-1. **采集与构建镜像**
-   - 使用 [tools/snapcopy.c](../tools/snapcopy.c) 采集元数据与身份面原文，并按采集表及补充清单准备打包源目录（`mounts` 等身份面文件在重建镜像时需从真机原文补采，不要通过 `mountinfo` 投影合成）。
-   - 使用 [tools/mkimg.c](../tools/mkimg.c)（底层调用 `mkfs.erofs`）生成只读 EROFS 镜像，并核对镜像 `nid` 与节点表中的回填值一致。
-2. **生成并校验透传清单**
-   - 策略以 [tools/serve_policy.tsv](../tools/serve_policy.tsv) 为单一权威源；使用 [tools/t132_wl_gen.sh](../tools/t132_wl_gen.sh) 生成 `serve_list`，并用 [tools/wl_check.py](../tools/wl_check.py) 检查策略表与 `snapcopy.c` 的一致性。
-3. **预建命名空间并注册**
-   - 当前管理端通过 `/proc/isolation/views` 定义命名视图，校验各视图的写层不重叠。在私有命名空间装配根实例、区域、必要的绑定挂载和独立外部存储，检查包目录后再绑定 UID。控制流程见 [NamedAssembly.kt](../android-app/app/src/main/java/com/isolview/manager/NamedAssembly.kt) 与 [PlanExecutor.kt](../android-app/app/src/main/java/com/isolview/manager/PlanExecutor.kt)。
-   - 使用旧内核时的 `ns`、`config` 全局装配流程不能替代命名视图管理。不要在同一设备上混用两种配置方式。
-   - 设备重启后需重新装配与注册；运行期可通过只读接口 `/proc/isolation/status` 与 `/proc/isolation/events` 观察挂载实例与切入事件。
+The `tools/serve_policy.tsv` file described below generates the filesystem passthrough list. It is maintained separately from SELinux access control.
 
 ---
 
-## 3. 日常验证与判读要点
+## 2. Assembly workflow
 
-- **系统服务边界**：即使文件读写已落到视图后端，Framework 仍可能请求宿主 vold 修改目录。用测试包验证时请同时核对宿主与视图的元数据。外部 cache 缺失时已观察到宿主目录创建、Project ID 和默认 ACL 改变。
+1. **Capture data and build images**
+   - Use [tools/snapcopy.c](../tools/snapcopy.c) to capture metadata and the original contents of identity files. Prepare the image source directory from the captured table and supplementary lists. When rebuilding an image, collect files such as `mounts` directly from the device again. Do not synthesize them from `mountinfo`.
+   - Use [tools/mkimg.c](../tools/mkimg.c), which invokes `mkfs.erofs`, to create read-only EROFS images. Verify that each image `nid` matches the value written back to the node table.
+2. **Generate and validate the passthrough list**
+   - Treat [tools/serve_policy.tsv](../tools/serve_policy.tsv) as the authoritative policy. Generate `serve_list` with [tools/t132_wl_gen.sh](../tools/t132_wl_gen.sh) and use [tools/wl_check.py](../tools/wl_check.py) to check the policy table against `snapcopy.c`.
+3. **Prepare and register the namespace**
+   - The current manager defines named views through `/proc/isolation/views` and checks that their write layers do not overlap. It assembles the root instance, regions, required bind mounts, and independent external storage in a private namespace. It checks package directories before binding UIDs. See [NamedAssembly.kt](../android-app/app/src/main/java/com/isolview/manager/NamedAssembly.kt) and [PlanExecutor.kt](../android-app/app/src/main/java/com/isolview/manager/PlanExecutor.kt) for the control flow.
+   - The global `ns` and `config` workflow on older kernels cannot manage named views. Do not mix the two configuration methods on the same device.
+   - Repeat assembly and registration after each reboot. At runtime, use the read-only `/proc/isolation/status` and `/proc/isolation/events` interfaces to monitor mounted instances and view entry events.
 
-- **区分读者视角**：验证 `mountinfo`、`mnt_id`、`statfs`、`uname` 等身份面时，必须明确观测进程是处于视图命名空间内还是宿主命名空间内，不能仅凭设备号或应用启动成功下结论。
-- **路径对照口径**：对比视图与宿主路径时，建议区分视图缺失（`GAP`）、宿主缺失（`REV`）、双侧均失败（`DEAD`）与模式差异（`MODE`）；双侧失败时需核对 `errno`，符号链接测试应同时比较 `readlink` 目标、返回码及跟随结果。
-- **写入隔离核查**：验证写层分离时，不能只看视图内能否读回，必须同时检查 `delta` 目录是否落盘以及宿主原路径是否保持未变。
-- **策略更新生效方式**：修改 [tools/serve_policy.tsv](../tools/serve_policy.tsv) 后需重新生成清单并重新装配命名空间，运行中的实例不会热重载 `servelist`。
-- **性能复测口径**：6.1.172 原生文件系统性能基准的采样与分轮规则详见 [性能测试报告](benchmark.md)。
+---
+
+## 3. Validation and interpretation
+
+- **System services.** Even when the view backend handles file I/O, the Android framework can still ask the host's vold to modify directories. Check both host and view metadata when testing a package. In tests with a missing external cache directory, the host created a directory and changed the project ID and default ACL.
+- **Reader namespace.** When checking `mountinfo`, `mnt_id`, `statfs`, or `uname`, establish whether the observer runs in the view or host mount namespace. A device number or successful app launch alone cannot establish isolation.
+- **Path comparisons.** Distinguish paths missing from the view (`GAP`), paths missing from the host (`REV`), failures on both sides (`DEAD`), and mode differences (`MODE`). Compare `errno` when both calls fail. For symbolic links, compare `readlink` targets, return codes, and the results of following the links.
+- **Write isolation.** Reading data back inside the view is only one check. Verify that the data reached the `delta` directory on disk and that the original host path remained unchanged.
+- **Policy changes.** After editing [tools/serve_policy.tsv](../tools/serve_policy.tsv), regenerate the list and reassemble the namespace. Running instances do not reload `servelist` automatically.
+- **Performance retests.** See [Benchmarks](benchmark.md) for sampling and round selection in the native filesystem baseline on 6.1.172.

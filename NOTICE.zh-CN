@@ -1,0 +1,49 @@
+isolview 第三方组件声明（NOTICE）
+=================================
+
+本项目（isolview）在构建或运行时涉及以下第三方组件。各组件按其自身许可
+分发，本项目不改变其许可条款。
+
+
+1. erofs-utils（mkfs.erofs / fsck.erofs）
+----------------------------------------------
+用途：  tools/mkimg.c 以子进程方式调用，构建和检查 EROFS 内容镜像。
+状态：  不随本项目分发；使用者自行获取 erofs-utils。
+许可：  以实际使用版本的上游许可证及各文件版权声明为准。
+
+
+2. Linux Kernel
+----------------------------------------------
+用途：  isolview / isolation 以内核树代码形式集成
+        （fs/isolview/、kernel/isolation.c、kernel/isolation_container.c、
+        include/linux/isolation*.h）。
+        6.1.172 完整集成补丁（patches/isolview-6.1.172.patch）修改的既有
+        内核文件包括：arch/arm64/configs/gki_defconfig、fs/Kconfig、
+        fs/Makefile、fs/erofs/inode.c、fs/f2fs/dir.c、fs/namei.c、fs/namespace.c、
+        fs/proc/base.c、fs/proc/fd.c、fs/proc/task_mmu.c、fs/proc_namespace.c、
+        fs/quota/quota.c、fs/stat.c、fs/statfs.c、include/linux/proc_fs.h、
+        include/linux/quota.h、include/linux/sched.h、kernel/Makefile、
+        kernel/nsproxy.c、kernel/pid.c、kernel/sys.c、net/unix/af_unix.c、
+        security/selinux/hooks.c、security/selinux/ss/services.c。
+许可：  内核代码及补丁按其适用的 GPL-2.0 条款分发。
+
+
+3. ReSukiSU / KernelSU
+----------------------------------------------
+用途：  仅作为构建与部署环境使用（KernelSU root 环境等）。
+状态：  第三方开源项目（https://github.com/ReSukiSU/ReSukiSU），
+        发布树不附带 ReSukiSU / KernelSU 源码或二进制。
+
+
+4. Android 管理端（android-app/）
+----------------------------------------------
+IsolView 管理端自有代码按 AGPL-3.0-only 分发，全文见 android-app/LICENSE。
+管理端使用 Kyant 的 Backdrop 和 Shapes，并改编了 AndroidLiquidGlass 示例组件。
+这些组件保留 Apache-2.0 许可及原作者声明，文件清单与许可说明见 android-app/NOTICE。
+
+
+5. 独立存储（android-app/storage/）
+----------------------------------------------
+项目自有代码沿用 android-app/LICENSE。随附 fuser 0.22.0 的修改版本，
+其 MIT 许可和版权声明见 android-app/storage/vendor/fuser/LICENSE.md。
+其余 Rust 依赖由 Cargo 解析，版本见 android-app/storage/Cargo.lock。

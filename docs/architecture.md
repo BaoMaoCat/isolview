@@ -1,90 +1,92 @@
-# 架构与核心实现
+# Architecture and implementation
 
-[返回项目首页](../README.md)
+English | [简体中文](architecture.zh-CN.md)
 
-> 透传与身份回放细节见 [透传机制](passthrough.md)，装配流程见 [实验装配参考](integration.md)，实测性能见 [性能测试报告](benchmark.md)。
+[Project home](../README.md)
 
----
-
-## 1. 设计目标与边界
-
-`isolview` 的核心思路是在内核 VFS 层构造一个**由采集表驱动的白名单文件系统视图**，并将其挂载在独立的 mount namespace 中：
-
-- **可见性受控**：每个 `isolview` 实例接管一个挂载范围（`scope`，例如 `/`、`/system`、`/vendor`、`/data`、`/proc`、`/sys`、`/dev`）。默认只有出现在节点表、增量层或活体委托规则里的路径可见，其余路径返回 `ENOENT`。
-- **读写分层**：只读快照内容由 EROFS 镜像承接，视图内新建和允许变更的对象落入独立的 `delta` 宿主目录，避免写入污染宿主原目录。
-- **非强安全沙箱**：视图内的进程与宿主共用同一个 Linux 内核，透传路径与直接绑定挂载也仍由宿主内核对象提供服务；设计目标在于文件系统视图与写路径分层，而非防内核逃逸。
+> See [Passthrough and identity replay](passthrough.md) for forwarding details, [Integration](integration.md) for assembly instructions, and [Benchmarks](benchmark.md) for measurements.
 
 ---
 
-## 2. 进程接入与控制面
+## 1. Goals and limits
 
-目标应用如何进入隔离视图由 `kernel/isolation.c` 与 `kernel/isolation_container.c` 协同完成：
+At the VFS layer, `isolview` builds **a filesystem view from an allowlist derived from captured node tables** and mounts it in a separate mount namespace.
 
-1. 管理端在私有挂载命名空间内装配根实例、逻辑区域、应用私有挂载和独立外部存储。
-2. 命名视图通过 `/proc/isolation/views` 定义视图并绑定 UID。旧流程使用 `ns` 和 `config`。
-3. **触发切入**：`kernel/sys.c` 在 `__sys_setresuid()` 提交新凭证后调用 `isolation_handle_setid()`。内核仅对 Zygote 子进程生效，查表命中后调用 `isolation_switch_mntns()` 切换任务的 `mnt_ns` 并同步更新 `fs->root` / `fs->pwd`（不涉及在应用域执行 `mount` 系统调用，避免触发 SELinux mount 能力限制）。
+- **Visibility.** Each `isolview` instance manages a mount scope (`scope`), such as `/`, `/system`, `/vendor`, `/data`, `/proc`, `/sys`, or `/dev`. By default, only paths in the node table, the delta layer, or the live forwarding rules are visible. Other paths return `ENOENT`.
+- **Read and write layers.** EROFS images store the read-only snapshot. New objects and permitted changes go to a separate `delta` directory on the host, leaving the original host directories untouched by those writes.
+- **Security boundary.** Processes in the view share the host Linux kernel. Host kernel objects still serve passthrough paths and direct bind mounts. The design separates filesystem views and write paths. It provides no protection against kernel escapes.
 
-`/proc/isolation/` 目录在源码中提供 7 个控制与观测接口（[isolation.c](../kernel/isolation.c)）：
+---
 
-| 接口 | 权限 | 用途 |
+## 2. How processes enter a view
+
+`kernel/isolation.c` and `kernel/isolation_container.c` coordinate entry into the target app's view.
+
+1. The manager assembles the root instance, logical regions, app-private mounts, and independent external storage in a private mount namespace.
+2. The manager defines named views and binds UIDs through `/proc/isolation/views`. The legacy workflow uses `ns` and `config`.
+3. After `__sys_setresuid()` commits the new credentials, `kernel/sys.c` calls `isolation_handle_setid()`. Only Zygote children qualify. On a match, `isolation_switch_mntns()` switches the task's `mnt_ns` and updates both `fs->root` and `fs->pwd`. This requires no `mount` syscall in the app domain, where SELinux restricts mount privileges.
+
+The kernel exposes seven control and monitoring interfaces under `/proc/isolation/` (see [isolation.c](../kernel/isolation.c)).
+
+| Interface | Mode | Purpose |
 | --- | --- | --- |
-| `config` | `0600` | 读写目标 UID 与基准配置策略 |
-| `ns` | `0200` | 注册 / 注销已装配的视图 mount namespace |
-| `views` | `0600` | 命名视图的 define、bind、unbind、drop 与查询 |
-| `proj` | `0200` | 登记外部容器配额项目，用于 `statfs` 容量扣除/回补 |
-| `uts` | `0200` | 写入视图内 `uname(2)` 回放用的内核版本字符串 |
-| `status` | `0400` | 只读查看已注册视图、活跃 `isolview` 实例与挂载参数 |
-| `events` | `0400` | 只读输出触发与接入事件日志 |
+| `config` | `0600` | Read and write target UIDs and baseline policy |
+| `ns` | `0200` | Register or unregister the mount namespace of an assembled view |
+| `views` | `0600` | Define, bind, unbind, drop, and query named views |
+| `proj` | `0200` | Register external container quota projects for deductions and credits in `statfs` capacity accounting |
+| `uts` | `0200` | Supply the kernel version string for `uname(2)` replay inside the view |
+| `status` | `0400` | Inspect registered views, active `isolview` instances, and mount parameters |
+| `events` | `0400` | Read the log of triggers and view entries |
 
 ---
 
-## 3. `isolview` 文件系统内部模型
+## 3. The `isolview` filesystem model
 
-### 3.1 路径边与身份体分离
+### 3.1 Directory entries and object identity
 
-源码将目录树拆分为两层结构（[isolview.h](../fs/isolview/isolview.h)）：
+The directory tree uses two structures defined in [isolview.h](../fs/isolview/isolview.h).
 
-- **`struct iso_node`（路径边）**：表示父目录下的一个名字条目（红黑树子节点），不直接保存文件内容与生命周期状态。重命名时仅调整树边，无需递归重写子树路径字符串。
-- **`struct iso_object`（身份体）**：保存元数据（`ino`、`nid`、`mode`、`uid/gid`、时间戳、`dev`、SELinux 标签）、子节点红黑树、`state`、`delta_d` 绑定与 `fwd` 委托引用。硬链接或别名边共享同一个 `iso_object`，由 `home` 指向规范边，`inode->i_private` 绑定 `iso_object` 而非 `iso_node`，避免删除规范名时产生悬垂指针。
+- **`struct iso_node` (path edge)** represents one name in a parent directory's red-black tree. It stores no file contents or lifecycle state. A rename changes the tree edges without rewriting path strings throughout the subtree.
+- **`struct iso_object` (object identity)** holds metadata (`ino`, `nid`, `mode`, `uid/gid`, timestamps, `dev`, and the SELinux label), the red-black tree of children, `state`, the `delta_d` binding, and the `fwd` forwarding reference. Hard links and aliases share an `iso_object`. Its `home` points to the canonical edge. Storing the `iso_object` in `inode->i_private` keeps the inode independent of any one `iso_node`, preventing a dangling pointer when the canonical name disappears.
 
-### 3.2 节点生命周期状态（`enum node_state`）
+### 3.2 Node lifecycle (`enum node_state`)
 
-每个 `iso_object` 通过单值状态机管理本地生命周期（[isolview.h](../fs/isolview/isolview.h)）：
+Each `iso_object` has one local lifecycle state at a time (see [isolview.h](../fs/isolview/isolview.h)).
 
-| 状态 | 含义 |
+| State | Meaning |
 | --- | --- |
-| `NODE_ABSENT` | 尚未具备有效身份面（新建前占位） |
-| `NODE_BASE` | 仅来自 T0 采集表，元数据与内容均冻结 |
-| `NODE_DELTA` | 仅存在于增量层（视图内新建或重建的对象） |
-| `NODE_BASE_DELTA` | 来自 T0 采集表且已在 delta 层物化（如 T0 目录变更属性或承接新建子项） |
-| `NODE_GONE` | 曾有 delta 实体但已被删除；保留 `delta_d` 绑定以继续服务已打开的僵尸 fd，不再回落到 base |
+| `NODE_ABSENT` | Placeholder with no valid identity yet, pending creation |
+| `NODE_BASE` | Present only in the initial (T0) capture, with frozen metadata and contents |
+| `NODE_DELTA` | Present only in the delta layer, created or recreated inside the view |
+| `NODE_BASE_DELTA` | Captured at T0 and materialized in the delta layer, for example when a T0 directory gains a child or its attributes change |
+| `NODE_GONE` | The delta object has been deleted. The `delta_d` binding remains available to open file descriptors, with no fallback to the base layer. |
 
-删除后同名重建时，`isolview_iget()` 使用对象指针和本次的合成 inode 号共同计算哈希并匹配代际。旧文件描述符对应的 inode 被回收时，只有它仍是当前代际才会清除对象的 inode 指针。
+When a name is reused after deletion, `isolview_iget()` hashes the object pointer together with the current synthetic inode number and checks the generation. When the kernel evicts an inode associated with an old descriptor, it clears the object's inode pointer only if that inode still belongs to the current generation.
 
-对符合 [iso_private_leaf()](../fs/isolview/tree.c) 条件的私有普通文件，删除最后一个名字时先从父目录红黑树移除目录项。同名新文件可以取得独立对象。旧对象在最后一个关联 inode 释放后进入回收流程，节点和对象内存由 RCU 延迟释放。目录、硬链接及共享别名不适用该私有文件路径。
+For private regular files that satisfy [iso_private_leaf()](../fs/isolview/tree.c), unlinking the last name first removes the entry from the parent directory's red-black tree. A new file of the same name can then get its own object. Reclamation of the old object begins when the last associated inode is released. RCU defers freeing the node and object memory. Directories, hard links, and shared aliases follow other paths.
 
-### 3.3 T0 快照只读边界（与 overlayfs 的关键区别）
+### 3.3 Read-only T0 snapshot and differences from overlayfs
 
-当前实现**并不是**通用的 overlayfs 写时拷贝（copy-up）语义，而是对 T0 快照施加了明确的不变约束（[isolview.h](../fs/isolview/isolview.h)）：
+The snapshot has explicit immutability rules that preclude general overlayfs-style copy-up (see [isolview.h](../fs/isolview/isolview.h)).
 
-- **T0 内容文件只读（`t0_content_ro`）**：具有 EROFS 索引、基线内容或动态内容来源的 T0 文件，在权限检查与物化阶段直接返回 `-EROFS`，不支持对既有快照内容文件直接覆写或 copy-up。
-- **T0 名称不可变（`t0_name_immutable`）**：状态为 `NODE_BASE` 或 `NODE_BASE_DELTA` 的既有条目，在 `unlink` / `rmdir` / `rename` / `link` 操作中返回 `-EROFS`。
-- **增量层承接范围**：在 T0 目录（`nid == 0`）下新建的文件、目录、符号链接与硬链接落入 `delta` 目录（`NODE_DELTA`，分配 `1ULL << 32` 以上的合成 `ino` 以隔离 32 位采集 `ino`）；这些 delta 对象支持正常的读写、改名、xattr、删除等操作。
+- **Read-only T0 contents (`t0_content_ro`).** For T0 files with an EROFS index, baseline contents, or a dynamic content source, permission checks and materialization return `-EROFS` on attempts to overwrite or copy up existing snapshot contents.
+- **Immutable T0 names (`t0_name_immutable`).** For existing `NODE_BASE` or `NODE_BASE_DELTA` entries, `unlink`, `rmdir`, `rename`, and `link` return `-EROFS`.
+- **Delta writes.** New files, directories, symbolic links, and hard links under T0 directories (`nid == 0`) go to `delta`. New `NODE_DELTA` objects receive synthetic `ino` values starting at `1ULL << 32`, outside the captured 32-bit `ino` range. Delta objects support normal reads, writes, renames, extended attributes, and deletion.
 
 ---
 
-## 4. 挂载选项与内核集成点
+## 4. Mount options and kernel integration
 
-挂载参数由 [super.c](../fs/isolview/super.c) 解析。
+[super.c](../fs/isolview/super.c) parses the mount options.
 
-- **必需**：`nodes=`（采集节点表路径）、`scope=`（本实例负责的逻辑根路径，如 `/data` 或 `/`）。
-- **区域**：根实例可按顺序接入 6 个静态区域，再成对加入 /proc、/sys 和 /data、/storage。对应参数为 `region`、`region_base`。逻辑区域共享根实例的超级块。
-- **来源与策略**：`view` 指定视图名，`base`、`delta`、`live`、`mntinfo` 和 `servelist` 描述内容与元数据来源。`pt`、`pt_allow`、`pt_hide` 控制透传范围。容量和动态内容参数见 `space_*` 与 `dyn*`。外部存储另由 [Rust 守护进程](../android-app/storage/README.md) 装配。
+- **Required options.** `nodes=` supplies the captured node table path. `scope=` sets the logical root of the instance, such as `/data` or `/`.
+- **Regions.** The root instance can load six static regions in order, then add /proc and /sys as one pair and /data and /storage as another. The options are `region` and `region_base`. Logical regions share the root instance's superblock.
+- **Sources and policy.** `view` names the view. `base`, `delta`, `live`, `mntinfo`, and `servelist` describe content and metadata sources. `pt`, `pt_allow`, and `pt_hide` control passthrough. See `space_*` for capacity settings and `dyn*` for dynamic content. The [Rust daemon](../android-app/storage/README.md) handles external storage separately.
 
-除了 `fs/isolview/` 和 `kernel/isolation*.c`，6.1.172 完整补丁还在既有内核子系统中接入了以下最小钩子：
+In addition to `fs/isolview/` and `kernel/isolation*.c`, the full 6.1.172 patch integrates with these kernel subsystems.
 
-- **EROFS**：`fs/erofs/inode.c` 导出 `erofs_iget`，供 `isolview` 按 `nid` 直接读取只读镜像内容。
-- **F2FS**：`fs/f2fs/dir.c` 补齐 `O_TMPFILE` 首次链接时的 ACL、SELinux 与 fscrypt 上下文持久化，避免 delta 侧临时文件链接后打开报加密上下文不一致。
-- **命名空间与身份出口**：`fs/namespace.c`、`fs/stat.c`、`fs/proc/fd.c`、`fs/proc/task_mmu.c`、`kernel/sys.c` 对视图内读者执行挂载切换、`st_dev` / `mnt_id` 与 `uname` 回放。
-- **配额归属转发**：`fs/quota/quota.c`、`include/linux/quota.h` 利用 KABI 保留槽增加 `resolve_quota_target`，将 `isolview` 上的配额查询转发到底层真实文件系统。
-- **SELinux**：`security/selinux/ss/services.c` 内置 `selinux_fsuse_builtin()`，让 `isolview` 沿用 `ext4`/`f2fs` 的 `SECURITY_FS_USE_XATTR` 标签处理方式，无需为此修改出厂策略。`security/selinux/hooks.c` 放行新旧 SID 相同的 no-op `setxattr`。测试环境对增量层等对象的访问授权另见[设备侧 SELinux 规则](integration.md#selinux)。
+- **EROFS.** `fs/erofs/inode.c` exports `erofs_iget` so `isolview` can read the image directly by `nid`.
+- **F2FS.** `fs/f2fs/dir.c` persists the ACL, SELinux context, and fscrypt context on the first link of an `O_TMPFILE` file. This prevents encryption context mismatches when opening a delta temporary file after linking it.
+- **Namespaces and identity.** `fs/namespace.c`, `fs/stat.c`, `fs/proc/fd.c`, `fs/proc/task_mmu.c`, and `kernel/sys.c` implement mount namespace switching and replay of `st_dev`, `mnt_id`, and `uname` for readers inside the view.
+- **Quota forwarding.** `fs/quota/quota.c` and `include/linux/quota.h` use a reserved KABI slot for `resolve_quota_target` to forward quota queries on `isolview` to the underlying filesystem.
+- **SELinux.** The built-in `selinux_fsuse_builtin()` in `security/selinux/ss/services.c` gives `isolview` the same `SECURITY_FS_USE_XATTR` labeling behavior as `ext4` and `f2fs` without a change to the stock policy for this purpose. `security/selinux/hooks.c` allows a no-op `setxattr` when the old and new SIDs match. See [Device SELinux rules](integration.md#selinux) for access to the delta layer and other objects in the test environment.

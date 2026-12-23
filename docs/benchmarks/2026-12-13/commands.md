@@ -1,6 +1,8 @@
-# 本次测试的主要命令记录
+# Benchmark command log
 
-以下是测试机当时的命令记录，设备挂载、PID 和路径仅对应本次运行。表格数据为每轮汇总，并未保存每次调用的独立耗时。raw.csv 中 r 表示常规预热，s 表示增加 CPU 预热，view 0 为宿主、1 为隔离。focus.csv 中 0 为固定名称，1 为 32 个名称轮换，2 为每次新名称。
+English | [简体中文](commands.zh-CN.md)
+
+These commands record one run on the test device. The mounts, PIDs and paths are specific to that run. The tables summarize each round. Individual call timings were not retained. In `raw.csv`, `r` uses standard warm-up and `s` adds CPU warm-up. View 0 is the host and 1 is the isolated view. In `focus.csv`, 0 reuses one name, 1 rotates through 32 names and 2 uses a fresh name each time.
 
 ```powershell
 adb devices -l

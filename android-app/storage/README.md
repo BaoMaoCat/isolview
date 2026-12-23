@@ -1,12 +1,14 @@
-# IsolView 外部存储
+# IsolView external storage
 
-[管理端](../README.md) · [设备装配](../../docs/integration.md) · [许可与第三方声明](../NOTICE)
+English | [简体中文](README.zh-CN.md)
 
-`isolview-storage` 为命名视图提供独立的 `/storage/emulated` 挂载。当前实现针对 Android 用户 0。应用通过文件路径读写视图后端。系统服务、媒体数据库和 Binder 仍由宿主提供。
+[Android manager](../README.md) · [Device setup](../../docs/integration.md) · [Licensing and third-party notices](../NOTICE)
 
-## 构建
+`isolview-storage` gives each named view its own `/storage/emulated` mount. The current implementation targets Android user 0. Apps that access files by path read from and write to the view's storage backend. The host still provides system services, the media database, and Binder.
 
-在 Linux 或 WSL 下进入本目录，使用支持 Rust 2024 的工具链、Android NDK 和 cargo-ndk。验证环境使用 NDK 27.0.12077973，目标为 arm64-v8a，平台级别 31。设置 `ANDROID_NDK_HOME` 指向 NDK 根目录。首次构建需有网络或本地依赖缓存。
+## Build
+
+From this directory on Linux or WSL, use a toolchain that supports Rust 2024, the Android NDK, and cargo-ndk. The verified build used NDK 27.0.12077973, targeting arm64-v8a at API level 31. Set `ANDROID_NDK_HOME` to the NDK root. The first build requires network access or a local dependency cache.
 
 ```sh
 rustup target add aarch64-linux-android
@@ -16,18 +18,18 @@ cargo ndk -t arm64-v8a --platform 31 build --release --locked
 cargo ndk -t arm64-v8a --platform 31 test --release --no-run --locked
 ```
 
-要执行设备测试，还需将交叉编译的测试程序部署到专用测试机。`--no-run` 只验证编译。不要将 `vendor/fuser` 直接换成 crates.io 的同版本包，[reply.rs](vendor/fuser/src/reply.rs) 提供 Android Backing 所需的扩展回复。
+To run the tests on a device, deploy the cross-compiled test binaries to a dedicated test device. The `--no-run` flag checks compilation only. Keep the vendored copy of `vendor/fuser` even if crates.io offers the same version. Its [reply.rs](vendor/fuser/src/reply.rs) provides the extended replies required for Android Backing.
 
-## 设备条件和数据布局
+## Device requirements and data layout
 
-- 核对 `/dev/fuse` 和 `/sys/fs/fuse/features/fuse_bpf`。后者应返回 `supported`。后端需要 F2FS Casefold、项目配额、ACL 和兼容的 SELinux 标签。只有空目录可以原地启用 Casefold。
-- 管理端要求 `/data/adb/isolview/isolview-storage` 可执行。由设备管理员把 `target/aarch64-linux-android/release/isolview-storage` 部署到该位置，目录与程序由 root 持有且仅 root 可写。按设备策略审查 [存储规则](sepolicy.rule) 和[基础规则](../../sepolicy.rule)，不要假定旧版规则已包含存储类型。
-- 管理端在私有命名空间调用 `mount` 子命令，目标固定为 `/mnt/.new/storage/emulated`，传入视图名和包名、UID 对。工作进程通过文件描述符接管 FUSE 会话。请使用管理端装配和拆卸，不要直接在宿主根目录运行挂载命令。
-- 后端位于 `/data/adb/isolview/views/<视图名>/emulated/0`。运行日志为 `/data/adb/isolview/storage.log`。视图后端和文件视图 delta 是不同目录。
-- `/data/adb/isolview/projects.v1` 保存项目编号映射。公共目录按视图记账，应用的 data 和 media 共用数据项目，cache 和 obb 各自独立。项目编号从区间 `[0x70000000, 0x71000000)` 分配，跳过已登记或已有使用量、限额的项目。应同时核对设备上其他分配器的编号范围。
+- Check `/dev/fuse` and `/sys/fs/fuse/features/fuse_bpf`. The latter should report `supported`. The backend requires F2FS casefolding, project quotas, ACLs, and compatible SELinux labels. You can enable casefolding in place only on an empty directory.
+- The manager requires an executable at `/data/adb/isolview/isolview-storage`. The device administrator must deploy `target/aarch64-linux-android/release/isolview-storage` there. Only root may write to the directory and executable, and root must own both. Review the [storage rules](sepolicy.rule) and [base rules](../../sepolicy.rule) against the device policy. Older rules may lack the storage types.
+- The manager invokes the `mount` subcommand in a private mount namespace with the fixed target `/mnt/.new/storage/emulated`. It passes the view name and package name/UID pairs. A worker takes over the FUSE session through a file descriptor. Use the manager to assemble and tear down views. Do not run the mount command directly at the host root.
+- The backend resides at `/data/adb/isolview/views/<view-name>/emulated/0`. The runtime log is `/data/adb/isolview/storage.log`. The storage backend and the file view's delta layer use separate directories.
+- `/data/adb/isolview/projects.v1` stores project ID mappings. The daemon tracks public directories per view. An app's data and media share one project, while cache and obb each have their own. The allocator draws IDs from `[0x70000000, 0x71000000)`, skipping registered projects and those with existing usage or quota limits. Check the ranges used by other allocators on the device as well.
 
-## 升级与限制
+## Upgrades and limitations
 
-先停止目标应用并拆卸视图，备份原程序、项目映射及完整后端，保留所有权、标签、ACL 和项目属性。出现 `offline migration required`、已有同名冲突或 Casefold 缺失时，先保留原树，在离线副本上核对目录与记账。不要删除映射或清空后端来消除错误。
+Stop the target apps and tear down the view first. Back up the original executable, project mappings, and entire backend, preserving ownership, labels, ACLs, and project attributes. If you see `offline migration required`, find a name collision, or discover that casefolding is missing, preserve the original tree and inspect the directories and quota accounting on an offline copy. Do not delete the mappings or clear the backend to suppress errors.
 
-在已授权的包目录下，内核 Backing 可直接处理子项操作。运行期删除并直接重建 cache 根目录时，它可能继承 data 项目。Framework 代办目录创建或修复还可能落到宿主。测试应同时检查视图和宿主的目录、Project ID 与默认 ACL，不能仅凭 API 返回路径判定隔离成功。
+The kernel's Backing mechanism can handle operations on entries under authorized package directories directly. If the cache root is deleted and recreated directly at runtime, it may inherit the data project ID. The Android framework may also create or repair directories on the host on behalf of an app. Verify directories, project IDs, and default ACLs in both the view and the host. An API's return path alone cannot establish isolation.

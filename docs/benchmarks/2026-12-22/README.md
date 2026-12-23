@@ -1,29 +1,31 @@
-# #176 文件视图性能实测 · 2026-12-22
+# File view benchmarks for kernel #176 · 2026-12-22
 
-Pixel 8 Pro，开发内核 6.1.172 #176，现有 mt_default，root 单进程，固定 CPU 4。使用[开源套件](../2026-12-13/methods/)，未刷机。设备上运行的 isolview-storage SHA-256 为 `c8ca357701b5635b539d06c1314ff8185bbc253ad255be53f529fa7f8b4ce7be`，与本地重编产物不同。结果仅代表现有设备组合。
+English | [简体中文](README.zh-CN.md)
 
-- 每条路径按 r 阶段 8 组、s 阶段 10 组轮换宿主和视图的先后顺序。s 在每轮增加 250 ms CPU 预热。均为热缓存测试。两套各计 1,534,000 次非空计时，含重复系统项和预期错误，另各做 19,200 次专项操作。未测普通应用身份、冷缓存、并发和长时间负载。
-- 表中延迟单位为微秒，取各轮分位数的中位数。倍数为逐组视图 p50 / 宿主 p50 的中位数。末列为视图较慢组数。SIZE 表示返回范围不一致，ENOENT 表示预期路径缺失。ENOENT 倍数仅比较未命中路径耗时，失败调用不作为成功吞吐量。目录测试只发起一次 getdents64，不代表完整遍历。
-- 原始 CSV 每行记录一轮的一项统计。runs.log 记录执行顺序、隔离标记和每组结束时的温度及热状态。第一次宿主预跑的标记在 stderr，采集器修正后从第 1 组重新开始，预跑未计入。
+We ran the [published benchmark suite](../2026-12-13/methods/) on a Pixel 8 Pro with development kernel 6.1.172 #176 and the existing `mt_default` view. A single process ran as root on CPU 4. We did not flash the device. The SHA-256 digest of the running `isolview-storage` binary was `c8ca357701b5635b539d06c1314ff8185bbc253ad255be53f529fa7f8b4ce7be`, which differs from the local rebuild. These results apply only to this device configuration.
 
-## 主要发现
+- For each path, the host and view alternated first place across 8 pairs in phase `r` and 10 in phase `s`. Phase `s` added 250 ms of CPU warm-up per round. Both phases used warm caches. Each suite recorded 1,534,000 timed operations excluding timer controls but including repeated system tests and expected errors, plus 19,200 operations in a separate filename test. We did not test ordinary app identities, cold caches, concurrency or sustained workloads.
+- Latencies are medians of per-round percentiles in microseconds. The ratio is the median of view p50 divided by host p50 for each pair. The last column counts pairs in which the view was slower. `SIZE` means the calls returned different amounts of data. `ENOENT` indicates an expected missing path. Its ratio compares lookup misses only. Failed calls do not count toward successful throughput. Each directory test makes one `getdents64` call, so it cannot measure a full traversal.
+- Each raw CSV row records one result for one round. `runs.log` records execution order, isolation markers, temperature and thermal status at the end of each pair. The first host trial emitted its marker on stderr. After correcting the collector, we restarted at pair 1 and excluded the trial.
 
-- 在 /data/local/tmp，预热后的打开再关闭从 #101 的 3.988 µs 增至 17.863 µs，配对倍数从 1.849× 增至 8.000×。已打开文件的 4 KiB 定位读为宿主的约 1.07 倍。建议先分解路径解析、后端打开和关闭的耗时。
-- 在 Download，预热后重复 stat 和 4 KiB 定位写分别达到宿主耗时的 268.171 和 51.431 倍。打开再关闭和建写删 4 KiB 则分别为 0.416 和 0.389 倍。两侧的 user.ivbench 属性操作均返回 errno 95。目录单次枚举返回量不同，不能据此判断完整遍历速度。
-- 两条路径的视图同名建写删前后 3 批中位数均相差不到 1%。本轮未见明显累积变慢，仍需长时间负载验证。
-- 测后两侧标记复核通过，已清理临时目录。/proc/isolation 下的 config、views、status 三项摘要与测试前一致。
+## Key findings
 
-## 文件视图 · /data/local/tmp
+- In `/data/local/tmp`, opening and closing a file after warm-up took 17.863 µs, up from 3.988 µs on #101. The paired ratio rose from 1.849× to 8.000×. A 4 KiB positional read on an open file took about 1.07 times as long as on the host. The next step is to time path resolution, backend open and close separately.
+- In `Download`, repeated `stat` calls and 4 KiB positional writes after warm-up took 268.171 and 51.431 times as long as on the host, respectively. The ratios for open/close and a 4 KiB create/write/delete cycle were 0.416 and 0.389. Operations on the `user.ivbench` attribute returned errno 95 on both sides. Single directory reads returned different amounts of data, so these results cannot establish full traversal speed.
+- On both paths, median latency for create/write/delete cycles reusing one filename in the view differed by less than 1% between the first and last 3 batches. We saw no clear cumulative slowdown in this run. Sustained workloads still need testing.
+- Both sides passed the final marker checks. We removed the temporary directories and confirmed that the digests of `config`, `views` and `status` under `/proc/isolation` matched their initial values.
+
+## File view · /data/local/tmp
 
 [summary.csv](data/summary.csv) · [raw.csv](data/raw.csv) · [focus.csv](data/focus.csv) · [focus.log](data/focus.log) · [runs.log](data/runs.log)
 
-电池上报温度 9.8–9.9 °C，热状态记录值 0。
+The battery reported 9.8–9.9 °C. Thermal status was 0.
 
-### s 阶段 · 10 组
+### Phase s · 10 pairs
 
-33 个等返回范围成功项中，24 项每组都慢于宿主。
+Of 33 successful tests with matching return sizes, 24 were slower in the view in every pair.
 
-| 项目 | 状态 | 宿主 p50 | 视图 p50 | 倍数 | 宿主 p99 | 视图 p99 | 较慢组数 |
+| Test | Status | Host p50 | View p50 | Ratio | Host p99 | View p99 | Pairs with slower view |
 |---|---|---:|---:|---:|---:|---:|---:|
 | system_stat | OK | 0.936 | 3.418 | 3.652× | 0.977 | 3.499 | 10 |
 | system_access | OK | 1.099 | 1.709 | 1.555× | 1.180 | 1.790 | 10 |
@@ -64,11 +66,11 @@ Pixel 8 Pro，开发内核 6.1.172 #176，现有 mt_default，root 单进程，�
 | data_create1M | OK | 427.613 | 498.474 | 1.166× | 476.217 | 561.625 | 10 |
 | data_append | OK | 2.360 | 2.645 | 1.121× | 8.444 | 8.668 | 10 |
 
-### r 阶段 · 8 组
+### Phase r · 8 pairs
 
-28 个等返回范围成功项中，13 项每组都慢于宿主。
+Of 28 successful tests with matching return sizes, 13 were slower in the view in every pair.
 
-| 项目 | 状态 | 宿主 p50 | 视图 p50 | 倍数 | 宿主 p99 | 视图 p99 | 较慢组数 |
+| Test | Status | Host p50 | View p50 | Ratio | Host p99 | View p99 | Pairs with slower view |
 |---|---|---:|---:|---:|---:|---:|---:|
 | system_stat | OK | 5.371 | 19.511 | 3.633× | 5.676 | 20.813 | 8 |
 | system_access | OK | 4.455 | 5.656 | 1.255× | 5.168 | 7.120 | 8 |
@@ -105,21 +107,21 @@ Pixel 8 Pro，开发内核 6.1.172 #176，现有 mt_default，root 单进程，�
 | data_create1M | OK | 433.024 | 497.904 | 1.140× | 503.397 | 544.801 | 7 |
 | data_append | OK | 2.360 | 2.645 | 1.121× | 5.493 | 7.487 | 7 |
 
-### 同名专项
+### Filename reuse
 
-宿主先跑，视图后跑。每种命名方式各 10 批，每批 300 次建写删 4 KiB，轮换三种模式的执行顺序。另有两组各 300 次复查，见 focus.log。
+The host ran first, then the view. Each naming strategy ran for 10 batches of 300 create/write/delete cycles with 4 KiB files. The order of the three strategies rotated. See `focus.log` for two additional checks of 300 cycles each.
 
-| 命名 | 宿主 p50 | 视图 p50 | 视图前 3 批 | 视图后 3 批 |
+| Naming strategy | Host p50 | View p50 | View, first 3 batches | View, last 3 batches |
 |---|---:|---:|---:|---:|
-| 同名 | 35.828 | 108.968 | 108.277 | 109.008 |
-| 32 名轮换 | 36.011 | 109.029 | 109.171 | 108.439 |
-| 每次新名 | 38.961 | 109.863 | 110.474 | 110.230 |
+| Same name | 35.828 | 108.968 | 108.277 | 109.008 |
+| Rotate 32 names | 36.011 | 109.029 | 109.171 | 108.439 |
+| Fresh name | 38.961 | 109.863 | 110.474 | 110.230 |
 
-### 与 [#101](../2026-12-14/run-101-view-summary.csv) 的预热结果对照
+### Warmed-up results compared with [#101](../2026-12-14/run-101-view-summary.csv)
 
-跨批次的宿主和设备状态不同。这里只对比相同操作和轮次规模，不能由此定位某个提交的影响。
+Host and device conditions varied between runs. This comparison covers only matching operations and round sizes. It cannot isolate the effect of a specific commit.
 
-| 操作 | #101 视图 p50 | #176 视图 p50 | #101 配对倍数 | #176 配对倍数 |
+| Operation | #101 view p50 | #176 view p50 | #101 paired ratio | #176 paired ratio |
 |---|---:|---:|---:|---:|
 | system_stat | 1.424 | 3.418 | 1.458 | 3.652 |
 | system_access | 1.505 | 1.709 | 1.321 | 1.555 |
@@ -155,19 +157,19 @@ Pixel 8 Pro，开发内核 6.1.172 #176，现有 mt_default，root 单进程，�
 | data_create1M | 446.940 | 498.474 | 0.991 | 1.166 |
 | data_append | 2.747 | 2.645 | 1.108 | 1.121 |
 
-## 公共存储 · /storage/emulated/0/Download
+## Shared storage · /storage/emulated/0/Download
 
 [summary.csv](fuse/summary.csv) · [raw.csv](fuse/raw.csv) · [focus.csv](fuse/focus.csv) · [focus.log](fuse/focus.log) · [runs.log](fuse/runs.log)
 
-电池上报温度 9.9–12.0 °C，热状态记录值 0。
+The battery reported 9.9–12.0 °C. Thermal status was 0.
 
-仅工作目录改到 Download。原套件的 data_statfs 仍测 /data，storage_stat 仍测 /storage，系统项只在 CSV 中保留。此路径走公共 FUSE，不能据此评价 Android/data 和 obb 包目录的 Backing 性能。
+Only the working directory changed to `Download`. The original suite still tests `/data` for `data_statfs` and `/storage` for `storage_stat`. System results appear only in the CSV files. This path uses shared FUSE storage. The results do not measure the Backing path for package directories under `Android/data` or `obb`.
 
-### s 阶段 · 10 组
+### Phase s · 10 pairs
 
-18 个等返回范围成功项中，6 项每组都慢于宿主。
+Of 18 successful tests with matching return sizes, 6 were slower in the view in every pair.
 
-| 项目 | 状态 | 宿主 p50 | 视图 p50 | 倍数 | 宿主 p99 | 视图 p99 | 较慢组数 |
+| Test | Status | Host p50 | View p50 | Ratio | Host p99 | View p99 | Pairs with slower view |
 |---|---|---:|---:|---:|---:|---:|---:|
 | data_stat | OK | 1.567 | 421.021 | 268.171× | 1.628 | 489.889 | 10 |
 | data_read4K | OK | 979.472 | 474.772 | 0.524× | 2573.160 | 574.422 | 0 |
@@ -193,11 +195,11 @@ Pixel 8 Pro，开发内核 6.1.172 #176，现有 mt_default，root 单进程，�
 | data_create1M | OK | 5254.863 | 2443.787 | 0.491× | 8557.597 | 6409.038 | 0 |
 | data_append | OK | 10.559 | 41.199 | 4.251× | 30.334 | 96.721 | 10 |
 
-### r 阶段 · 8 组
+### Phase r · 8 pairs
 
-14 个等返回范围成功项中，7 项每组都慢于宿主。
+Of 14 successful tests with matching return sizes, 7 were slower in the view in every pair.
 
-| 项目 | 状态 | 宿主 p50 | 视图 p50 | 倍数 | 宿主 p99 | 视图 p99 | 较慢组数 |
+| Test | Status | Host p50 | View p50 | Ratio | Host p99 | View p99 | Pairs with slower view |
 |---|---|---:|---:|---:|---:|---:|---:|
 | data_stat | OK | 1.831 | 421.692 | 221.314× | 1.974 | 473.714 | 8 |
 | data_read4K | OK | 948.019 | 457.296 | 0.488× | 3170.532 | 566.936 | 0 |
@@ -219,19 +221,19 @@ Pixel 8 Pro，开发内核 6.1.172 #176，现有 mt_default，root 单进程，�
 | data_create1M | OK | 4050.110 | 2508.280 | 0.600× | 7060.689 | 6288.940 | 0 |
 | data_append | OK | 10.681 | 41.422 | 3.932× | 30.436 | 86.446 | 8 |
 
-### 同名专项
+### Filename reuse
 
-宿主先跑，视图后跑。每种命名方式各 10 批，每批 300 次建写删 4 KiB，轮换三种模式的执行顺序。另有两组各 300 次复查，见 focus.log。
+The host ran first, then the view. Each naming strategy ran for 10 batches of 300 create/write/delete cycles with 4 KiB files. The order of the three strategies rotated. See `focus.log` for two additional checks of 300 cycles each.
 
-| 命名 | 宿主 p50 | 视图 p50 | 视图前 3 批 | 视图后 3 批 |
+| Naming strategy | Host p50 | View p50 | View, first 3 batches | View, last 3 batches |
 |---|---:|---:|---:|---:|
-| 同名 | 2703.043 | 1154.846 | 1157.918 | 1158.365 |
-| 32 名轮换 | 2628.907 | 1155.659 | 1154.663 | 1165.812 |
-| 每次新名 | 2797.567 | 1151.896 | 1150.106 | 1162.964 |
+| Same name | 2703.043 | 1154.846 | 1157.918 | 1158.365 |
+| Rotate 32 names | 2628.907 | 1155.659 | 1154.663 | 1165.812 |
+| Fresh name | 2797.567 | 1151.896 | 1150.106 | 1162.964 |
 
-## 复测方法
+## Reproducing the measurements
 
-在编译目录和两条路径各自的采集目录中，分别使用以下命令。src 是已替换路径和命名空间参数的副本，bin 为对应输出文件。b 为设备端宿主临时目录，d 取 data 或 fuse，x 取 probe、steady 或 focus，v 取 0 或 1。methods 为历史套件的绝对路径。
+Run the following commands in the build directory and the separate collection directories for each path, as appropriate. `src` is a copy with the path and namespace parameters replaced. `bin` is its output file. Set `b` to the temporary directory on the device host, `d` to `data` or `fuse`, `x` to `probe`, `steady` or `focus`, and `v` to 0 or 1. Set `methods` to the absolute path of the historical suite.
 
 ```sh
 aarch64-linux-android35-clang -O2 -static -Wall -o "$bin" "$src"
@@ -245,8 +247,8 @@ adb shell "$b/$d-probe $v verify"
 adb shell "$b/$d-probe $v clean"
 ```
 
-以上是单步命令，按下文分阶段运行。分析前将 analyze.py 放入采集目录或以绝对路径调用。
+Run these individual commands in the stages described below. Before analysis, put `analyze.py` in the collection directory or invoke it by absolute path.
 
-按[历史流程](../2026-12-13/commands.md)在独立目录运行。用 NDK 27.0.12077973 的 aarch64-linux-android35-clang -O2 -static -Wall 编译 probe.c、steady.c、focus.c 副本。只替换 BASE、命名空间 PID 和 inode，后两者须从本次设备重新读取。工作目录的宿主侧预置 probe 标记。外部存储禁止直接执行程序，两个版本的探针都从宿主 /data/local/tmp 启动。
+Follow the [original procedure](../2026-12-13/commands.md) in separate directories. Compile copies of `probe.c`, `steady.c` and `focus.c` with NDK 27.0.12077973 using `aarch64-linux-android35-clang -O2 -static -Wall`. Replace only `BASE`, the namespace PID and the inode. Read the last two values from the device for each run. Place the probe marker in the host working directory before testing. External storage disallows direct execution, so launch both probe variants from the host's `/data/local/tmp`.
 
-每条路径分别对两侧执行 init 和 verify，依次运行 probe、steady、focus 的 run。r 奇数组宿主先行，s 奇数组视图先行。每轮同时采集 stdout 和 stderr，确认 CPU、隔离标记、退出码与回读校验。用原 analyze.py 汇总两侧的 r 和 s 结果。最后再次 verify，依次 clean 视图和宿主，只移除本次测试文件。
+For each path, run `init` and `verify` on both sides, then issue `run` for `probe`, `steady` and `focus` in order. For odd-numbered pairs, start with the host in phase `r` and the view in phase `s`. Capture stdout and stderr for each round. Check CPU affinity, isolation markers, exit status and readback. Use the original `analyze.py` to summarize both sides in phases `r` and `s`. Run `verify` again, then `clean` the view followed by the host. Remove only files from this run.

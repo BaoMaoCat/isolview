@@ -1,59 +1,59 @@
-# 透传、别名与身份回放机制
+# Passthrough, aliases, and identity replay
 
-[返回项目首页](../README.md)
+English | [简体中文](passthrough.zh-CN.md)
 
-> 整体设计见 [架构与核心实现](architecture.md)，装配与策略维护见 [实验装配参考](integration.md)。
+[Project home](../README.md)
+
+> See [Architecture and implementation](architecture.md) for the overall design and [Integration](integration.md) for assembly and policy maintenance.
 
 ---
 
-## 1. 正交委托状态（`fwd_state`）
+## 1. Independent forwarding state (`fwd_state`)
 
-与本地生命周期（`NODE_BASE` / `NODE_DELTA` 等）正交，每个 `iso_object` 还维护一个宿主对象委托状态 `fwd_state`（[isolview.h](../fs/isolview/isolview.h)）：
+Each `iso_object` tracks forwarding to a host object in `fwd_state`, independently of its local lifecycle state (`NODE_BASE`, `NODE_DELTA`, etc.). See [isolview.h](../fs/isolview/isolview.h).
 
-| 状态 | 绑定宿主对象 | 行为语义 |
+| State | Host object bound | Behavior |
 | --- | --- | --- |
-| `FWD_NONE` | 否 | 纯视图节点：元数据取自采集表或 delta，内容走 EROFS 或 delta。 |
-| `FWD_LIVE` | 是 | **完全活体透传**：`getattr`、`lookup`、`readdir`、`open/read/write`、`readlink`、SELinux 标签均直接委托宿主真实对象（例如 `/proc/<pid>`、选定 `/sys` 节点）。 |
-| `FWD_PERM` | 是 | **仅权限委托**：访问权限检查借助宿主对象完成，但对外呈现的元数据与内容仍保持 T0 冻结值。 |
-| `FWD_ALIAS` | 是 | **视图内归一别名**：在开启 `casefold=1`（如 FUSE 存储面）时，允许大小写或零宽字符变体路径先经宿主完成权限判定，但后续 `stat`、打开、目录枚举与子查找全部归位到视图树中的规范节点（`iso_alias_canon`），防止通过变体路径逃逸读取宿主目录。 |
-| `FWD_DEAD` | 否 | 负缓存：已确认宿主不存在对应活体对象，避免重复穿透查找。 |
+| `FWD_NONE` | No | A view-only node gets metadata from the captured table or delta layer and contents from EROFS or the delta layer. |
+| `FWD_LIVE` | Yes | **Full live passthrough.** The host object handles `getattr`, `lookup`, `readdir`, `open/read/write`, `readlink`, and SELinux labels directly. Examples include `/proc/<pid>` and selected `/sys` nodes. |
+| `FWD_PERM` | Yes | **Permission checks only.** The host object supplies access checks. Readers see the metadata and contents frozen at T0. |
+| `FWD_ALIAS` | Yes | **Canonical aliases within the view.** With `casefold=1` enabled, for example on FUSE storage, the host can check permissions for path variants involving case or zero-width characters. Subsequent `stat` calls, opens, directory listings, and child lookups use the canonical view node (`iso_alias_canon`). This keeps variant paths from exposing host directories. |
+| `FWD_DEAD` | No | A negative cache entry records that the host has no corresponding live object, avoiding repeated host lookups. |
 
-> 任何配置为 `FWD_LIVE` 的路径以及直接 bind-mount 进视图命名空间的设备/接口，均由宿主内核对象直接承接，**不属于**增量层写入隔离范围。
-
----
-
-## 2. `servelist` 的三类条目（`L` / `F` / `I`）
-
-装配时通过 `servelist=` 传入的清单与 [tools/serve_policy.tsv](../tools/serve_policy.tsv) 对应，内核装载期解析两类活跃规则（[tree.c](../fs/isolview/tree.c)）：
-
-- **`L` 行（活体前缀）**：命中前缀的节点在装载期或查找期绑定为 `FWD_LIVE`，实时透传宿主内容。
-- **`F` 行（冻结清单）**：由工具链生成并保存在 [tools/serve_frozen_F.txt](../tools/serve_frozen_F.txt)，用于将无需活体透传的 `/proc`、`/sys` 路径锚定为快照冻结项。
-- **`I` 行（身份面按名拦截）**：登记在 `info->faces` 中，用于在活体委托区（尤其是 `/proc/<pid>` 进程树）按 basename 拦截 `mountinfo`、`mounts`、`mountstats` 等命名空间身份文件，强制回放采集到的规范节点，防止活体挂载表泄露视图内部结构。变体 inode 按 `(name, tgid, start_time)` 区分，避免 PID 复用串号。
+> **Delta write isolation does not cover `FWD_LIVE` paths or devices and interfaces bind-mounted directly into the view namespace.** Host kernel objects serve them directly.
 
 ---
 
-## 3. 读者门控与身份面回放
+## 2. The three `servelist` entry types (`L` / `F` / `I`)
 
-内核通过无锁、原子上下文安全的谓词 [isolation_view_reader()](../kernel/isolation.c) 判断当前进程是否位于任意已注册或已挂载的 `isolview` 挂载命名空间内：
+The list supplied via `servelist=` at assembly time corresponds to [tools/serve_policy.tsv](../tools/serve_policy.tsv). The kernel parses two active rule types at load time (see [tree.c](../fs/isolview/tree.c)).
 
-- **视图内读者**（目标应用，或通过 `nsenter` 进入视图命名空间的观测进程）：看到回放后的身份面。
-- **宿主侧读者**：继续看到宿主的真实状态，便于对照与运维。
+- **`L` (live prefix).** Nodes matching the prefix bind as `FWD_LIVE` at load time or during lookup and serve current host contents.
+- **`F` (frozen list).** The tools generate [tools/serve_frozen_F.txt](../tools/serve_frozen_F.txt) to keep `/proc` and `/sys` paths that need no live passthrough frozen in the snapshot.
+- **`I` (identity files by name).** Entries in `info->faces` intercept namespace identity files such as `mountinfo`, `mounts`, and `mountstats` by basename in live regions, especially the `/proc/<pid>` process tree. Replaying the captured canonical node prevents the live mount table from exposing the view's internal layout. Variant inodes use `(name, tgid, start_time)` to distinguish processes when the kernel reuses a PID.
 
-各身份面的具体来源如下：
+---
 
-| 身份面 | 实现位置 | 视图内读者看到的值 |
+## 3. Reader selection and identity replay
+
+The kernel uses [isolation_view_reader()](../kernel/isolation.c) to check whether the current process belongs to a mount namespace registered with `isolview` or containing an `isolview` mount. This lock-free predicate is safe in atomic context.
+
+- **Readers inside the view** see replayed identity information. These include the target app and observers that enter the view namespace with `nsenter`.
+- **Host readers** continue to see the actual host state for comparison and maintenance.
+
+| Identity information | Implementation | Result inside the view |
 | --- | --- | --- |
-| `stat` / `st_dev` | `fs/stat.c`、`isolview_inode_dev()` | 由 `mntinfo=` 构建的 `devmap` 返回对应真实挂载点的采集设备号，而不是 `isolview` 匿名超级块设备号。 |
-| `statfs` | [super.c](../fs/isolview/super.c)、[space.c](../fs/isolview/space.c) | 启用容量池时使用视图容量配置，透传路径可委托后端。传统路径使用采集表与实时统计。 |
-| `mnt_id` | `fs/proc/fd.c`、`fs/stat.c`、`isolation_golden_mnt_id()` | 视图内读者看到 `devmap` 登记的采集 `mnt_id`，宿主读者看到真实 `mnt_id`。 |
-| `mounts` / `mountinfo` / `mountstats` | 视图基线与运行时挂载信息 | 结果取决于节点内容源与挂载映射，部分字段在装配或读取时生成。 |
-| `uname(2)` | `kernel/sys.c`、`isolation_uts_fill()` | 若已通过 `/proc/isolation/uts` 写入基准版本串，视图内读者获取冻结后的内核版本信息。 |
-| SELinux 标签 | `fs/isolview/xattr.c` | 按优先级来源管理（`ISO_LABEL_T0` 采集冻结 / `ISO_LABEL_BIRTH` 继承 / `ISO_LABEL_LIVE` 活体刷新 / `ISO_LABEL_SET` 显式 `setxattr`），不从 delta 底层文件自身的域标签反填。 |
+| `stat` / `st_dev` | `fs/stat.c`, `isolview_inode_dev()` | The `devmap` built from `mntinfo=` supplies the device number captured for the corresponding real mount point in place of the anonymous `isolview` superblock's device number. |
+| `statfs` | [super.c](../fs/isolview/super.c), [space.c](../fs/isolview/space.c) | With capacity pools enabled, the view's capacity settings apply. Passthrough paths may delegate to the backend. The legacy path uses the captured table and live statistics. |
+| `mnt_id` | `fs/proc/fd.c`, `fs/stat.c`, `isolation_golden_mnt_id()` | View readers see the captured `mnt_id` in `devmap`. Host readers see the actual `mnt_id`. |
+| `mounts` / `mountinfo` / `mountstats` | View baseline and runtime mount information | Results depend on the node's content source and mount mapping. Some fields are generated during assembly or at read time. |
+| `uname(2)` | `kernel/sys.c`, `isolation_uts_fill()` | If a baseline version string has been written to `/proc/isolation/uts`, readers in the view receive the frozen kernel version. |
+| SELinux labels | `fs/isolview/xattr.c` | Label sources follow a priority scheme covering captured values (`ISO_LABEL_T0`), inheritance (`ISO_LABEL_BIRTH`), live refresh (`ISO_LABEL_LIVE`), and explicit `setxattr` (`ISO_LABEL_SET`). The underlying delta file's own security label never supplies a fallback. |
 
 ---
 
-## 4. 已知行为约束
+## 4. Known limitations
 
-- 未配置为 `FWD_LIVE` 的目录不会自动感知宿主侧后续新建的文件名。
-- 部分虚拟文件（如部分 `/proc` 文件）的采集 `stat` 大小可能为 0，与实际可读字节数不同。
-- 修改 [tools/serve_policy.tsv](../tools/serve_policy.tsv) 后需重新生成清单并重新装配挂载命名空间才能生效。
+- Directories without `FWD_LIVE` do not automatically pick up names subsequently created on the host.
+- Some virtual files, including some under `/proc`, may have a captured `stat` size of 0 even when they contain readable bytes.
+- After editing [tools/serve_policy.tsv](../tools/serve_policy.tsv), regenerate the list and reassemble the mount namespace for the changes to take effect.

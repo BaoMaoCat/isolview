@@ -1,39 +1,41 @@
-# IsolView Android 管理端
+# IsolView Manager for Android
 
-[返回项目首页](../README.md) · [实验装配与维护](../docs/integration.md) · [第三方声明](NOTICE)
+English | [简体中文](README.zh-CN.md)
 
-管理端使用 Kotlin 和 Jetpack Compose，应用 ID 为 `com.isolview.manager`。首页读取设备与内核状态，视图页管理本地方案、目标应用和挂载规则，诊断页显示内核返回的配置和绑定信息。
+[Project home](../README.md) · [Setup and maintenance](../docs/integration.md) · [Third-party notices](NOTICE)
 
-## 运行前须知
+IsolView Manager is a Kotlin and Jetpack Compose app with the application ID `com.isolview.manager`. The home screen shows device and kernel status. The views screen lets you manage local plans, target apps, and mount rules. The diagnostics screen displays the configuration and bindings reported by the kernel.
 
-当前命名视图装配要求提前部署 [isolview-storage](storage/README.md)。管理端检查可执行文件和 `/dev/fuse`，由 Root Shell 在新挂载树就绪后调用守护进程。Gradle 只构建管理端。旧版发行包与这里的命名视图装配流程不同。
+## Before you start
 
-最低安装版本为 Android 8.0（API 26）。读取隔离状态和执行装配需要 Root 授权及匹配的内核接口。安装 APK 不会自动安装内核、加载 [SELinux 规则](../docs/integration.md#selinux)或准备 EROFS 镜像。
+Deploy [isolview-storage](storage/README.md) before assembling named views. The manager checks the executable and `/dev/fuse`, then invokes the daemon through a root shell once the new mount tree is ready. Gradle builds only the manager. Older releases use a different assembly process.
 
-请在专用测试设备上操作。执行装配或卸载视图会改变设备运行状态，并可能停止目标应用。仅验证界面时可查看首页、方案详情和诊断页，无需执行装配。
+Installation requires Android 8.0 (API 26) or later. Reading isolation status and assembling views require root access and a matching kernel interface. Installing the APK leaves kernel installation, [SELinux policy](../docs/integration.md#selinux) loading, and EROFS image preparation to the device administrator.
 
-## 构建与测试
+Use a dedicated test device. Assembling or tearing down a view changes the state of the device and may stop target apps. To inspect the UI without assembling a view, open the home screen, plan details, or diagnostics.
 
-在本目录打开 Android Studio，或使用 JDK 17、Android SDK Platform 37 和仓库中的 Gradle Wrapper。将 `ANDROID_HOME` 指向已安装的 SDK。首次构建需要下载 Gradle 及依赖。Windows 用户建议使用纯英文的短路径。
+## Build and test
 
-| 任务 | Linux / macOS | Windows PowerShell |
+Open this directory in Android Studio, or use JDK 17, Android SDK Platform 37, and the included Gradle Wrapper. Set `ANDROID_HOME` to your SDK installation. The first build downloads Gradle and its dependencies. On Windows, use a short ASCII-only path.
+
+| Task | Linux / macOS | Windows PowerShell |
 | --- | --- | --- |
-| 单元测试 | `sh gradlew :app:testDebugUnitTest` | `.\gradlew.bat :app:testDebugUnitTest` |
-| 调试包 | `sh gradlew :app:assembleDebug` | `.\gradlew.bat :app:assembleDebug` |
-| R8 发布包 | `sh gradlew -I release.init.gradle :app:assembleRelease` | `.\gradlew.bat -I release.init.gradle :app:assembleRelease` |
+| Unit tests | `sh gradlew :app:testDebugUnitTest` | `.\gradlew.bat :app:testDebugUnitTest` |
+| Debug APK | `sh gradlew :app:assembleDebug` | `.\gradlew.bat :app:assembleDebug` |
+| Release APK with R8 | `sh gradlew -I release.init.gradle :app:assembleRelease` | `.\gradlew.bat -I release.init.gradle :app:assembleRelease` |
 
-[release.init.gradle](release.init.gradle) 为本次构建启用 R8 优化和混淆。未签名的发布包位于 `app/build/outputs/apk/release/app-release-unsigned.apk`。安装前需自行签名。仓库不含官方签名私钥。
+[release.init.gradle](release.init.gradle) enables R8 optimization and obfuscation for this build. Sign the unsigned release APK at `app/build/outputs/apk/release/app-release-unsigned.apk` before installing it. The official signing key is private and excluded from this repository.
 
-同一应用 ID 的不同签名版本不能直接覆盖安装。切换签名前请先导出并备份方案，卸载应用会清除本地数据。
+Android prevents an in-place update when two builds share the same application ID but use different signing keys. Export and back up your plans before switching keys. Uninstalling the app clears local data.
 
-## 许可证
+## License
 
-`storage/` 下的项目自有 Rust 源码沿用本目录许可。随附的 fuser 及第三方依赖按各自许可分发，见 [NOTICE](NOTICE)。
+The project's own Rust code under `storage/` uses the same license as the manager. The bundled fuser code and third-party dependencies retain their respective licenses. See [NOTICE](NOTICE).
 
 Copyright (C) 2026 BaoMaoCat
 
-IsolView Android 管理端自有代码和测试采用 [GNU AGPL 第 3 版](LICENSE)（`AGPL-3.0-only`），不附带任何担保。分发 APK 时请按许可证第 6 条提供对应源码和构建所需文件。若修改版支持用户通过网络远程交互，请按第 13 条向这些用户提供获取对应源码的显著入口。
+IsolView Manager's own code and tests are licensed under the [GNU AGPL version 3](LICENSE) (`AGPL-3.0-only`), without warranty. When distributing an APK, provide the Corresponding Source and files required to build it under section 6. If a modified version supports remote interaction over a network, prominently offer those users access to its Corresponding Source under section 13.
 
-底栏使用 [AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass) 的 Backdrop 和 [Shapes](https://github.com/Kyant0/Shapes)。[glass 目录](app/src/main/java/com/isolview/manager/glass/)中的 5 个改编文件保留 Kyant 的版权、修改声明与 [Apache-2.0 许可](app/src/main/assets/third-party/Apache-2.0.txt)。完整清单见 [NOTICE](NOTICE)。
+The bottom navigation bar uses Backdrop from [AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass) and [Shapes](https://github.com/Kyant0/Shapes). The five adapted files in the [glass directory](app/src/main/java/com/isolview/manager/glass/) retain Kyant's copyright, modification notices, and the [Apache-2.0 license](app/src/main/assets/third-party/Apache-2.0.txt). See [NOTICE](NOTICE) for the full list.
 
-内核及配套工具中的项目自有代码继续适用[仓库根目录的 GPL-2.0-only 许可](../LICENSE)。
+The project's own kernel and companion tool code remains under the [GPL-2.0-only license at the repository root](../LICENSE).
