@@ -51,6 +51,11 @@ static int isolview_xattr_get_delta(const struct xattr_handler *handler,
 
 	if (!node)
 		return -ENODATA;
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(iso_backend(node)->info, node);
+		if (!node)
+			return -ENODATA;
+	}
 	full = xattr_full_name(handler, name);
 	if (node->obj->fwd_state == FWD_LIVE) {
 		struct path fp;
@@ -67,11 +72,15 @@ static int isolview_xattr_get_delta(const struct xattr_handler *handler,
 	if (!delta_bound(node))
 		return -ENODATA;
 	{
+		struct isolview_info *info = inode->i_sb->s_fs_info;
 		struct dentry *bd = delta_dget_face(node, dentry);
+		const struct cred *old;
 
 		if (!bd)
 			return -ENODATA;
+		old = override_creds(info->cred);
 		ret = vfs_getxattr(&init_user_ns, bd, full, buffer, size);
+		revert_creds(old);
 		dput(bd);
 		return ret;
 	}
@@ -93,6 +102,11 @@ static int isolview_xattr_set_delta(const struct xattr_handler *handler,
 
 	if (!node)
 		return -ENODATA;
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(info, node);
+		if (!node)
+			return -ENODATA;
+	}
 	if (iso_readonly(node))
 		return -EROFS;
 	full = xattr_full_name(handler, name);
@@ -103,11 +117,17 @@ static int isolview_xattr_set_delta(const struct xattr_handler *handler,
 
 		if (!fwd_get(node->obj, &fp))
 			return -ENODATA;
+		ret = mnt_want_write(fp.mnt);
+		if (ret) {
+			path_put(&fp);
+			return ret;
+		}
 		if (!buffer)
 			ret = vfs_removexattr(&init_user_ns, fp.dentry, full);
 		else
 			ret = vfs_setxattr(&init_user_ns, fp.dentry, full,
 					   buffer, size, flags);
+		mnt_drop_write(fp.mnt);
 		path_put(&fp);
 		return ret;
 	}
@@ -120,22 +140,27 @@ static int isolview_xattr_set_delta(const struct xattr_handler *handler,
 		if (ret)
 			return ret;
 	}
-	old = override_creds(info->cred);
 	{
+		struct vfsmount *dmnt = iso_backend(node)->delta_root.mnt;
 		struct dentry *bd = delta_dget_face(node, dentry);
 
-		if (!bd) {
-			revert_creds(old);
+		if (!bd)
 			return -ENODATA;
+		ret = mnt_want_write(dmnt);
+		if (ret) {
+			dput(bd);
+			return ret;
 		}
+		old = override_creds(info->cred);
 		if (!buffer)
 			ret = vfs_removexattr(&init_user_ns, bd, full);
 		else
 			ret = vfs_setxattr(&init_user_ns, bd, full,
 					   buffer, size, flags);
+		revert_creds(old);
+		mnt_drop_write(dmnt);
 		dput(bd);
 	}
-	revert_creds(old);
 	return ret;
 }
 
@@ -155,6 +180,60 @@ static int isolview_initxattrs(struct inode *inode, const struct xattr *xattrs,
 	return 0;
 }
 
+static enum iso_label_src iso_label_src_get(struct iso_object *obj)
+{
+	enum iso_label_src src;
+
+	iso_bind_lock(obj);
+	src = obj->label_src;
+	iso_bind_unlock(obj);
+	return src;
+}
+
+bool iso_label_has(struct iso_object *obj)
+{
+	bool has;
+
+	iso_bind_lock(obj);
+	has = obj->label != NULL;
+	iso_bind_unlock(obj);
+	return has;
+}
+
+char *iso_label_dup(struct iso_object *obj)
+{
+	size_t len;
+	char *buf;
+
+	for (;;) {
+		iso_bind_lock(obj);
+		if (!obj->label) {
+			iso_bind_unlock(obj);
+			return NULL;
+		}
+		len = strlen(obj->label) + 1;
+		iso_bind_unlock(obj);
+
+		buf = kmalloc(len, GFP_KERNEL);
+		if (!buf)
+			return NULL;
+
+		iso_bind_lock(obj);
+		if (!obj->label) {
+			iso_bind_unlock(obj);
+			kfree(buf);
+			return NULL;
+		}
+		if (strlen(obj->label) + 1 <= len) {
+			memcpy(buf, obj->label, strlen(obj->label) + 1);
+			iso_bind_unlock(obj);
+			return buf;
+		}
+		iso_bind_unlock(obj);
+		kfree(buf);
+	}
+}
+
 /* Consume a kmalloc string for the view label. Only SET may replace
  * an existing T0 or SET label. Other labels may be recomputed.
  * On rejection free owned and return false. NULL also returns false.
@@ -162,25 +241,38 @@ static int isolview_initxattrs(struct inode *inode, const struct xattr *xattrs,
 bool iso_label_take(struct iso_node *node, char *owned,
 		    enum iso_label_src src)
 {
+	struct iso_object *obj = node->obj;
+	char *old;
+
 	if (!owned)
 		return false;
+	iso_bind_lock(obj);
 	if (src != ISO_LABEL_SET &&
-	    (node->obj->label_src == ISO_LABEL_T0 ||
-	     node->obj->label_src == ISO_LABEL_SET)) {
+	    (obj->label_src == ISO_LABEL_T0 ||
+	     obj->label_src == ISO_LABEL_SET)) {
+		iso_bind_unlock(obj);
 		kfree(owned);
 		return false;
 	}
-	kfree(node->obj->label);
-	node->obj->label = owned;
-	node->obj->label_src = src;
+	old = obj->label;
+	obj->label = owned;
+	obj->label_src = src;
+	iso_bind_unlock(obj);
+	kfree(old);
 	return true;
 }
 
 void iso_label_clear(struct iso_node *node)
 {
-	kfree(node->obj->label);
-	node->obj->label = NULL;
-	node->obj->label_src = ISO_LABEL_NONE;
+	struct iso_object *obj = node->obj;
+	char *old;
+
+	iso_bind_lock(obj);
+	old = obj->label;
+	obj->label = NULL;
+	obj->label_src = ISO_LABEL_NONE;
+	iso_bind_unlock(obj);
+	kfree(old);
 }
 
 /* Inherit the entire parent label, including categories. Children of
@@ -191,20 +283,24 @@ void iso_label_clear(struct iso_node *node)
 void iso_label_birth(struct iso_node *node, struct iso_node *parent,
 		     struct inode *inode)
 {
-	char *tctx = NULL, *nctx;
+	char *tctx = NULL, *nctx, *copy;
 	u32 sid = 0, tlen = 0;
 	const char *mls;
 	int ncolon;
 
-	if (parent && parent->obj->label) {
-		nctx = kstrdup(parent->obj->label, GFP_KERNEL);
-		if (!nctx)
-			return;
+	nctx = parent ? iso_label_dup(parent->obj) : NULL;
+	if (nctx) {
 		if (!iso_label_take(node, nctx, ISO_LABEL_BIRTH))
 			return;
-		if (inode)
-			security_inode_setsecurity(inode, "selinux", nctx,
-						  strlen(nctx) + 1, 0);
+		if (inode) {
+			copy = iso_label_dup(node->obj);
+			if (copy) {
+				security_inode_setsecurity(inode, "selinux",
+							   copy,
+							   strlen(copy) + 1, 0);
+				kfree(copy);
+			}
+		}
 		return;
 	}
 	security_cred_getsecid(current_cred(), &sid);
@@ -218,35 +314,46 @@ void iso_label_birth(struct iso_node *node, struct iso_node *parent,
 			ncolon++;
 	}
 	if (ncolon < 3) {
-		kfree(tctx);
+		security_release_secctx(tctx, tlen);
 		return;
 	}
 	nctx = kasprintf(GFP_KERNEL, "u:object_r:app_data_file:%s", mls);
-	kfree(tctx);
+	security_release_secctx(tctx, tlen);
 	if (!nctx)
 		return;
 	if (!iso_label_take(node, nctx, ISO_LABEL_BIRTH))
 		return;
-	if (inode)
-		security_inode_setsecurity(inode, "selinux", nctx,
-					  strlen(nctx) + 1, 0);
+	if (inode) {
+		copy = iso_label_dup(node->obj);
+		if (copy) {
+			security_inode_setsecurity(inode, "selinux", copy,
+						   strlen(copy) + 1, 0);
+			kfree(copy);
+		}
+	}
 }
 
 void node_paint_label(struct inode *inode, struct inode *dir,
 		      struct iso_node *node, const struct qstr *name)
 {
-	if (node->obj->label_src != ISO_LABEL_NONE)
+	int ret;
+
+	if (iso_label_src_get(node->obj) != ISO_LABEL_NONE)
 		return;
 	if (delta_backed(node)) {
 		/* iso_label_birth supplies the view label. init_security
 		 * only handles the may_create and associate checks. */
-		security_inode_init_security(inode, dir, name,
-					     isolview_initxattrs, node);
+		ret = security_inode_init_security(inode, dir, name,
+						   isolview_initxattrs, node);
+		if (ret && ret != -EOPNOTSUPP)
+			pr_debug("isolview: init_security failed: %d\n", ret);
 		iso_label_birth(node, iso_inode_node(dir), inode);
 		return;
 	}
-	security_inode_init_security(inode, dir, name,
-				     isolview_initxattrs, node);
+	ret = security_inode_init_security(inode, dir, name,
+					   isolview_initxattrs, node);
+	if (ret && ret != -EOPNOTSUPP)
+		pr_debug("isolview: init_security failed: %d\n", ret);
 }
 
 /* Live files on procfs or sysfs may use genfscon without an on-disk
@@ -259,7 +366,7 @@ void node_paint_label_live(struct iso_node *node, struct inode *src)
 	void *ctx = NULL;
 	int n;
 
-	if (node->obj->label_src != ISO_LABEL_NONE)
+	if (iso_label_src_get(node->obj) != ISO_LABEL_NONE)
 		return;
 	n = security_inode_getsecurity(&init_user_ns, src, "selinux",
 				      &ctx, true);
@@ -285,29 +392,26 @@ void isolview_face_born(struct iso_node *node)
 
 	if (!node || !node->obj || !node->obj->inode || !node->obj->face_tgid)
 		return;
-	t = find_task_by_vpid(node->obj->face_tgid);
-	if (!t)
-		return;
-	get_task_struct(t);
 	rcu_read_lock();
-	cred = __task_cred(t);
-	security_cred_getsecid(cred, &sid);
+	t = find_task_by_vpid(node->obj->face_tgid);
+	if (t && t->start_time == READ_ONCE(node->obj->face_start) &&
+	    isolview_pid_visible(iso_backend(node)->info, t)) {
+		cred = __task_cred(t);
+		security_cred_getsecid(cred, &sid);
+	}
 	rcu_read_unlock();
-	put_task_struct(t);
 	if (!sid)
 		return;
 	err = security_secid_to_secctx(sid, &ctx, &len);
-	if (err < 0) {
-		kfree(ctx);
+	if (err < 0)
 		return;
-	}
 	if (!iso_label_take(node, kmemdup_nul(ctx, len, GFP_KERNEL),
 			    ISO_LABEL_LIVE)) {
-		kfree(ctx);
+		security_release_secctx(ctx, len);
 		return;
 	}
 	security_inode_setsecurity(node->obj->inode, "selinux", ctx, len, 0);
-	kfree(ctx);
+	security_release_secctx(ctx, len);
 }
 
 static int isolview_xattr_get(const struct xattr_handler *handler,
@@ -329,10 +433,11 @@ static int isolview_xattr_get(const struct xattr_handler *handler,
 	if (node && node->obj->fwd_state == FWD_LIVE && node->obj->fwd_pid) {
 		struct task_struct *t;
 		const struct cred *cred;
-		u32 sid;
+		u32 sid = 0;
 		char *ctx = NULL;
 		u32 len;
 		pid_t pid;
+		bool found = false;
 		int err;
 
 		if (strcmp(name, "selinux"))
@@ -340,56 +445,67 @@ static int isolview_xattr_get(const struct xattr_handler *handler,
 							inode, name,
 							buffer, size);
 
-		if (!node->obj->fwd_pid)
+		pid = READ_ONCE(node->obj->fwd_pid);
+		if (!pid)
 			return -ENODATA;
-		pid = node->obj->fwd_pid;
-		t = find_task_by_vpid(pid);
-		if (!t)
-			return -ENODATA;
-		get_task_struct(t);
 		rcu_read_lock();
-		cred = __task_cred(t);
-		security_cred_getsecid(cred, &sid);
-		rcu_read_unlock();
-		err = security_secid_to_secctx(sid, &ctx, &len);
-		put_task_struct(t);
-		if (err < 0) {
-			kfree(ctx);
-			return -ENODATA;
+		t = find_task_by_vpid(pid);
+		if (t && t->start_time == READ_ONCE(node->obj->face_start) &&
+		    isolview_pid_visible(iso_backend(node)->info, t)) {
+			cred = __task_cred(t);
+			security_cred_getsecid(cred, &sid);
+			found = true;
 		}
+		rcu_read_unlock();
+		if (!found || !sid)
+			return -ENODATA;
+		err = security_secid_to_secctx(sid, &ctx, &len);
+		if (err < 0)
+			return -ENODATA;
 		if (buffer) {
 			if (size < len) {
-				kfree(ctx);
+				security_release_secctx(ctx, len);
 				return -ERANGE;
 			}
 			memcpy(buffer, ctx, len);
 		}
-		kfree(ctx);
+		security_release_secctx(ctx, len);
 		return len;
 	}
 
 
 	if (!node)
 		return -ENODATA;
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(iso_backend(node)->info, node);
+		if (!node)
+			return -ENODATA;
+	}
 	/* Forward other security.* attributes, including capability. */
 	if (strcmp(name, "selinux"))
 		return isolview_xattr_get_delta(handler, dentry, inode, name,
 						buffer, size);
-	if (!node->obj->label)
+	iso_bind_lock(node->obj);
+	if (!node->obj->label) {
+		iso_bind_unlock(node->obj);
 		return -ENODATA;
+	}
 	len = strlen(node->obj->label) + 1;
 	if (buffer) {
-		if (size < len)
+		if (size < len) {
+			iso_bind_unlock(node->obj);
 			return -ERANGE;
+		}
 		memcpy(buffer, node->obj->label, len);
 	}
+	iso_bind_unlock(node->obj);
 	return (int)len;
 }
 
-/* Write security.* to delta first. For security.selinux also update
- * node->obj->label. After handler->set succeeds, VFS calls
- * security_inode_post_setxattr to update the in-kernel SID.
- * Calling security_inode_setsecurity here would recurse. */
+/* Never overwrite the backing file's security.selinux (which identifies
+ * mt_delta_file). For security.selinux update only the in-memory view label.
+ * For other security.* attributes forward to delta. After handler->set
+ * succeeds, VFS calls security_inode_post_setxattr to update the SID. */
 static int isolview_xattr_set_security(const struct xattr_handler *handler,
 				       struct user_namespace *mnt_userns,
 				       struct dentry *dentry, struct inode *inode,
@@ -397,20 +513,26 @@ static int isolview_xattr_set_security(const struct xattr_handler *handler,
 				       size_t size, int flags)
 {
 	struct iso_node *node = iso_inode_node(inode);
-	int ret;
 
-	ret = isolview_xattr_set_delta(handler, mnt_userns, dentry, inode,
-				       name, buffer, size, flags);
-	if (ret)
-		return ret;
-	if (!node || strcmp(name, "selinux"))
+	if (!node)
+		return -ENODATA;
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(iso_backend(node)->info, node);
+		if (!node)
+			return -ENODATA;
+	}
+	if (!strcmp(name, "selinux")) {
+		if (iso_readonly(node))
+			return -EROFS;
+		if (!buffer)
+			iso_label_clear(node);
+		else if (!iso_label_take(node, kstrndup(buffer, size, GFP_KERNEL),
+					ISO_LABEL_SET))
+			return -ENOMEM;
 		return 0;
-	if (!buffer)
-		iso_label_clear(node);
-	else if (!iso_label_take(node, kstrndup(buffer, size, GFP_KERNEL),
-				ISO_LABEL_SET))
-		return -ENOMEM;
-	return 0;
+	}
+	return isolview_xattr_set_delta(handler, mnt_userns, dentry, inode,
+					name, buffer, size, flags);
 }
 
 static const struct xattr_handler isolview_xattr_handler = {
@@ -451,6 +573,11 @@ ssize_t isolview_listxattr(struct dentry *dentry, char *buf, size_t size)
 
 	if (!node)
 		return 0;
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(iso_backend(node)->info, node);
+		if (!node)
+			return 0;
+	}
 
 	/* For live files, fall back to SELinux alone if listing is unsupported. */
 	if (node->obj->fwd_state == FWD_LIVE) {
@@ -471,33 +598,41 @@ ssize_t isolview_listxattr(struct dentry *dentry, char *buf, size_t size)
 	}
 
 	if (delta_backed(node)) {
+		struct isolview_info *info = dentry->d_sb->s_fs_info;
 		struct dentry *dd = delta_dget_face(node, dentry);
+		const struct cred *old;
 
 		if (!dd)
 			return 0;
+		old = override_creds(info->cred);
 		dlen = vfs_listxattr(dd, NULL, 0);
 		if (dlen < 0) {
+			revert_creds(old);
 			dput(dd);
 			return dlen;
 		}
 		if (dlen) {
 			dbuf = kmalloc(dlen, GFP_KERNEL);
 			if (!dbuf) {
+				revert_creds(old);
 				dput(dd);
 				return -ENOMEM;
 			}
 			dlen = vfs_listxattr(dd, dbuf, dlen);
+			revert_creds(old);
 			dput(dd);
 			if (dlen < 0) {
 				kfree(dbuf);
 				return dlen;
 			}
 		} else {
+			revert_creds(old);
 			dput(dd);
 		}
 	}
 
-	if (node->obj->label && !xattr_list_has(dbuf, dlen, selinux_name))
+	if (iso_label_has(node->obj) &&
+	    !xattr_list_has(dbuf, dlen, selinux_name))
 		has_selinux = true;
 
 	total = (has_selinux ? slen : 0) + dlen;

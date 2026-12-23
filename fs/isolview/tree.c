@@ -15,6 +15,8 @@
 #include <linux/statfs.h>
 #include <linux/file.h>
 #include <linux/magic.h>
+#include <linux/moduleparam.h>
+#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/string.h>
@@ -32,6 +34,125 @@
 #endif
 
 #include "isolview.h"
+
+/* ---------- per-CPU lock-order guards & dedicated slab caches ---------- */
+
+DEFINE_PER_CPU(int, iso_tree_depth);
+DEFINE_PER_CPU(int, iso_bind_depth);
+
+static struct kmem_cache *iso_obj_cache;
+static struct kmem_cache *iso_node_cache;
+static atomic64_t iso_live_objects = ATOMIC64_INIT(0);
+static atomic64_t iso_live_nodes = ATOMIC64_INIT(0);
+
+static int iso_live_objects_get(char *buffer, const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%lld\n",
+			  (long long)atomic64_read(&iso_live_objects));
+}
+
+static const struct kernel_param_ops iso_live_objects_ops = {
+	.get = iso_live_objects_get,
+};
+module_param_cb(live_objects, &iso_live_objects_ops, NULL, 0444);
+
+static int iso_live_nodes_get(char *buffer, const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%lld\n",
+			  (long long)atomic64_read(&iso_live_nodes));
+}
+
+static const struct kernel_param_ops iso_live_nodes_ops = {
+	.get = iso_live_nodes_get,
+};
+module_param_cb(live_nodes, &iso_live_nodes_ops, NULL, 0444);
+
+int isolview_cache_init(void)
+{
+	iso_obj_cache = kmem_cache_create("isolview_obj",
+					  sizeof(struct iso_object), 0,
+					  SLAB_RECLAIM_ACCOUNT, NULL);
+	if (!iso_obj_cache)
+		return -ENOMEM;
+	iso_node_cache = kmem_cache_create("isolview_node",
+					   sizeof(struct iso_node), 0,
+					   SLAB_RECLAIM_ACCOUNT, NULL);
+	if (!iso_node_cache) {
+		kmem_cache_destroy(iso_obj_cache);
+		iso_obj_cache = NULL;
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+void isolview_cache_destroy(void)
+{
+	rcu_barrier();
+	kmem_cache_destroy(iso_node_cache);
+	kmem_cache_destroy(iso_obj_cache);
+	iso_node_cache = NULL;
+	iso_obj_cache = NULL;
+}
+
+static struct iso_object *iso_obj_alloc(void)
+{
+	struct iso_object *obj = kmem_cache_zalloc(iso_obj_cache, GFP_KERNEL);
+
+	if (obj)
+		atomic64_inc(&iso_live_objects);
+	return obj;
+}
+
+static struct iso_node *iso_node_alloc_raw(void)
+{
+	struct iso_node *node = kmem_cache_zalloc(iso_node_cache, GFP_KERNEL);
+
+	if (node)
+		atomic64_inc(&iso_live_nodes);
+	return node;
+}
+
+static void iso_obj_free_raw(struct iso_object *obj)
+{
+	if (!obj)
+		return;
+	atomic64_dec(&iso_live_objects);
+	kmem_cache_free(iso_obj_cache, obj);
+}
+
+static void iso_node_free_raw(struct iso_node *node)
+{
+	if (!node)
+		return;
+	atomic64_dec(&iso_live_nodes);
+	kmem_cache_free(iso_node_cache, node);
+}
+
+static void iso_obj_rcu_cb(struct rcu_head *head)
+{
+	struct iso_object *obj = container_of(head, struct iso_object, rcu);
+
+	atomic64_dec(&iso_live_objects);
+	kmem_cache_free(iso_obj_cache, obj);
+}
+
+static void iso_node_rcu_cb(struct rcu_head *head)
+{
+	struct iso_node *node = container_of(head, struct iso_node, rcu);
+
+	atomic64_dec(&iso_live_nodes);
+	kmem_cache_free(iso_node_cache, node);
+}
+
+static void iso_obj_free_rcu(struct iso_object *obj)
+{
+	call_rcu(&obj->rcu, iso_obj_rcu_cb);
+}
+
+static void iso_node_free_rcu(struct iso_node *node)
+{
+	call_rcu(&node->rcu, iso_node_rcu_cb);
+}
 
 /* ---------- escaping (seq_escape convention, see isolation_table.h) ---------- */
 
@@ -140,8 +261,12 @@ static DEFINE_MUTEX(isolview_utf8_lock);
 static struct unicode_map *isolview_get_utf8(void)
 {
 	mutex_lock(&isolview_utf8_lock);
-	if (!isolview_utf8)
-		isolview_utf8 = utf8_load(0x000C0100);	/* Unicode 12.1.0 */
+	if (!isolview_utf8) {
+		struct unicode_map *um = utf8_load(0x000C0100);	/* Unicode 12.1.0 */
+
+		if (!IS_ERR(um))
+			isolview_utf8 = um;
+	}
 	mutex_unlock(&isolview_utf8_lock);
 	return isolview_utf8;
 }
@@ -176,7 +301,7 @@ struct iso_node *iso_name_collides(struct isolview_info *info,
 		um = isolview_get_utf8();
 	if (!um)
 		return NULL;
-	spin_lock(&info->tree_lock);
+	iso_tree_lock(info);
 	for (n = rb_first(&dir->obj->children); n; n = rb_next(n)) {
 		struct iso_node *s = rb_entry(n, struct iso_node, rb);
 
@@ -186,11 +311,11 @@ struct iso_node *iso_name_collides(struct isolview_info *info,
 		    iso_name_cmp_map(um, name, s->name) == 0) {
 			/* Alias callers can retain a raw pointer across sleeping I/O. */
 			s->obj->alias_exposed = true;
-			spin_unlock(&info->tree_lock);
+			iso_tree_unlock(info);
 			return s;
 		}
 	}
-	spin_unlock(&info->tree_lock);
+	iso_tree_unlock(info);
 	return NULL;
 }
 #else
@@ -233,9 +358,9 @@ struct iso_node *iso_node_find(struct iso_node *dir, const char *name)
 	/* Directory aliases share their object's children. Parallel lookups
 	 * under a shared directory lock can also modify the tree, so use
 	 * the same lock for traversal, insertion and removal. */
-	spin_lock(&info->tree_lock);
+	iso_tree_lock(info);
 	node = iso_node_find_raw(dir, name);
-	spin_unlock(&info->tree_lock);
+	iso_tree_unlock(info);
 	return node;
 }
 
@@ -255,7 +380,7 @@ char *iso_rel_into(struct iso_node *node, const char *leaf, char *buf, size_t si
 		return NULL;
 	p = buf + size - 1;
 	*p = '\0';
-	spin_lock(&info->tree_lock);
+	iso_tree_lock(info);
 	while (part || (it != root && it->parent)) {
 		size_t len;
 
@@ -272,7 +397,7 @@ char *iso_rel_into(struct iso_node *node, const char *leaf, char *buf, size_t si
 			*--p = '/';
 		part = NULL;
 	}
-	spin_unlock(&info->tree_lock);
+	iso_tree_unlock(info);
 	return part ? NULL : p;
 }
 
@@ -318,6 +443,7 @@ static void iso_obj_unchain(struct iso_object *obj)
  * Drop frees an object only at its last link, never while aliases remain. */
 static void iso_obj_release(struct iso_object *obj)
 {
+	iso_might_sleep();
 	/* A non-NULL dentry holds a reference. */
 	if (obj->fwd.dentry)
 		path_put(&obj->fwd);
@@ -330,7 +456,7 @@ static void iso_obj_release(struct iso_object *obj)
 static void iso_obj_free(struct iso_object *obj)
 {
 	iso_obj_release(obj);
-	kfree(obj);
+	iso_obj_free_raw(obj);
 }
 
 /* Only the unlink/overwrite path removes the rb entry, with the VFS
@@ -344,7 +470,8 @@ static bool iso_transient_reclaimable(struct iso_object *obj)
 	return node && node->parent && obj->nlinks == 1 &&
 	       !obj->detached_children && RB_EMPTY_ROOT(&obj->children) &&
 	       READ_ONCE(obj->state) == NODE_ABSENT &&
-	       READ_ONCE(obj->fwd_state) == FWD_LIVE &&
+	       (READ_ONCE(obj->fwd_state) == FWD_LIVE ||
+		READ_ONCE(obj->fwd_pid) != 0) &&
 	       !obj->baseline && !obj->face_inst &&
 	       (!obj->pt_rule || obj->pt_depth > 0);
 }
@@ -352,46 +479,73 @@ static bool iso_transient_reclaimable(struct iso_object *obj)
 static void iso_finish_detach(struct iso_object *obj, bool last_name)
 {
 	struct isolview_info *info = obj->backend->info;
-	struct iso_node *node;
-	bool was_detached;
+	struct iso_object *cur = obj, *tmp;
+	LIST_HEAD(dead_objs);
+	bool first = true;
 
-	spin_lock(&info->tree_lock);
-	if (last_name)
-		obj->detached = true;
-	else
-		obj->inode_count--;
-	if (obj->inode_count) {
-		spin_unlock(&info->tree_lock);
-		return;
-	}
-	was_detached = obj->detached;
-	if (was_detached &&
-	    (obj->detached_children || !RB_EMPTY_ROOT(&obj->children))) {
-		spin_unlock(&info->tree_lock);
-		return;
-	}
-	if (!was_detached && !iso_transient_reclaimable(obj)) {
-		spin_unlock(&info->tree_lock);
-		return;
-	}
-	node = obj->home;
-	if (was_detached) {
-		node->parent->obj->detached_children--;
-	} else if (!RB_EMPTY_NODE(&node->rb)) {
-		rb_erase(&node->rb, &node->parent->obj->children);
-		RB_CLEAR_NODE(&node->rb);
-	}
-	list_del(&node->link);
-	iso_obj_unchain(obj);
-	spin_unlock(&info->tree_lock);
+	iso_tree_lock(info);
+	for (;;) {
+		struct iso_object *parent_obj = NULL;
+		struct iso_node *node;
+		bool was_detached;
 
-	/* Sleeping puts outside both locks. RCU path walk can still read
-	 * inode->i_private, obj->home and node->obj without an inode ref.
-	 */
-	iso_obj_release(obj);
-	kfree(node->name);
-	kfree_rcu(node, rcu);
-	kfree_rcu(obj, rcu);
+		if (first) {
+			first = false;
+			if (last_name)
+				cur->detached = true;
+			else
+				cur->inode_count--;
+			if (cur->inode_count)
+				break;
+			was_detached = cur->detached;
+			if (was_detached &&
+			    (cur->detached_children ||
+			     !RB_EMPTY_ROOT(&cur->children)))
+				break;
+			if (!was_detached && !iso_transient_reclaimable(cur))
+				break;
+		} else {
+			if (cur->inode_count)
+				break;
+			was_detached = cur->detached;
+			if (was_detached) {
+				if (cur->detached_children ||
+				    !RB_EMPTY_ROOT(&cur->children) ||
+				    cur->nlinks != 1)
+					break;
+			} else if (!iso_transient_reclaimable(cur)) {
+				break;
+			}
+		}
+
+		node = cur->home;
+		if (was_detached) {
+			if (node->parent) {
+				parent_obj = node->parent->obj;
+				parent_obj->detached_children--;
+			}
+		} else if (node->parent && !RB_EMPTY_NODE(&node->rb)) {
+			parent_obj = node->parent->obj;
+			rb_erase(&node->rb, &parent_obj->children);
+			RB_CLEAR_NODE(&node->rb);
+		}
+		list_del(&node->link);
+		list_move_tail(&cur->link, &dead_objs);
+		if (!parent_obj)
+			break;
+		cur = parent_obj;
+	}
+	iso_tree_unlock(info);
+
+	list_for_each_entry_safe(cur, tmp, &dead_objs, link) {
+		struct iso_node *node = cur->home;
+
+		list_del(&cur->link);
+		iso_obj_release(cur);
+		kfree(node->name);
+		iso_node_free_rcu(node);
+		iso_obj_free_rcu(cur);
+	}
 }
 
 /* Race-free acquire for transient FWD_LIVE nodes.  Returns a node with a
@@ -401,26 +555,35 @@ static void iso_finish_detach(struct iso_object *obj, bool last_name)
  */
 struct iso_node *iso_transient_acquire(struct iso_node *parent,
 				       const char *name,
-				       const struct path *real)
+				       struct path *real,
+				       struct kstat *st,
+				       const struct iso_pt_rule *rule,
+				       u8 depth, bool readonly,
+				       pid_t fwd_pid, u64 face_start)
 {
 	struct isolview_backend *be = iso_backend(parent);
 	struct isolview_info *info = be->info;
-	struct iso_object *stale = NULL;
+	struct iso_node *reclaim = NULL;
 	struct iso_node *fresh, *cur;
 	struct rb_node **p, *q = NULL;
 
-	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
-	if (!fresh)
+	iso_might_sleep();
+	fresh = iso_node_alloc_raw();
+	if (!fresh) {
+		path_put(real);
 		return NULL;
-	fresh->obj = kzalloc(sizeof(*fresh->obj), GFP_KERNEL);
+	}
+	fresh->obj = iso_obj_alloc();
 	if (!fresh->obj) {
-		kfree(fresh);
+		iso_node_free_raw(fresh);
+		path_put(real);
 		return NULL;
 	}
 	fresh->name = kstrdup(name, GFP_KERNEL);
 	if (!fresh->name) {
-		kfree(fresh->obj);
-		kfree(fresh);
+		iso_obj_free_raw(fresh->obj);
+		iso_node_free_raw(fresh);
+		path_put(real);
 		return NULL;
 	}
 	fresh->parent = parent;
@@ -433,7 +596,24 @@ struct iso_node *iso_transient_acquire(struct iso_node *parent,
 	fresh->obj->backend = be;
 	spin_lock_init(&fresh->obj->bind_lock);
 
-	spin_lock(&info->tree_lock);
+	/* Fully initialize fresh before publishing it in the rb-tree so
+	 * concurrent lookup/readdir never observe mode==0 or missing label. */
+	node_paint_attach(fresh, real->dentry->d_inode, st);
+	if (rule) {
+		dev_t vdev = isolview_dev_for_node(info, fresh);
+
+		if (vdev)
+			fresh->obj->dev = vdev;
+	}
+	fresh->obj->fwd = *real;
+	fresh->obj->fwd_state = FWD_LIVE;
+	fresh->obj->live_readonly = readonly;
+	fresh->obj->pt_rule = rule;
+	fresh->obj->pt_depth = depth;
+	fresh->obj->fwd_pid = fwd_pid;
+	fresh->obj->face_start = face_start;
+
+	iso_tree_lock(info);
 	p = &parent->obj->children.rb_node;
 	while (*p) {
 		int cmp;
@@ -448,28 +628,58 @@ struct iso_node *iso_transient_acquire(struct iso_node *parent,
 		} else {
 			bool match = false;
 
-			spin_lock(&cur->obj->bind_lock);
+			iso_bind_lock(cur->obj);
 			if (cur->obj->state == NODE_ABSENT &&
 			    cur->obj->fwd_state == FWD_LIVE &&
 			    cur->obj->fwd.dentry == real->dentry &&
 			    cur->obj->fwd.mnt == real->mnt)
 				match = true;
-			spin_unlock(&cur->obj->bind_lock);
+			iso_bind_unlock(cur->obj);
 			if (match) {
 				cur->obj->inode_count++;
-				spin_unlock(&info->tree_lock);
+				iso_tree_unlock(info);
+				iso_obj_release(fresh->obj);
 				kfree(fresh->name);
-				kfree(fresh->obj);
-				kfree(fresh);
+				iso_obj_free_raw(fresh->obj);
+				iso_node_free_raw(fresh);
+				return cur;
+			}
+			/* Keep overrides, delta/tombstone entries, dyn nodes,
+			 * pt roots / O-override ancestors, and multi-link nodes;
+			 * allow live passthrough to shadow plain table NODE_BASE
+			 * rows (e.g. /dev/null, /dev/binder, /apex/...) and replace
+			 * stale transient NODE_ABSENT entries. */
+			if (cur->obj->baseline ||
+			    cur->obj->dyn_kind != ISO_DYN_NONE ||
+			    cur->obj->face_inst ||
+			    cur->obj->nlinks != 1 ||
+			    READ_ONCE(cur->obj->state) == NODE_DELTA ||
+			    READ_ONCE(cur->obj->state) == NODE_BASE_DELTA ||
+			    READ_ONCE(cur->obj->state) == NODE_GONE ||
+			    (cur->obj->pt_rule &&
+			     (cur->obj->pt_depth == 0 ||
+			      READ_ONCE(cur->obj->state) == NODE_BASE))) {
+				cur->obj->inode_count++;
+				iso_tree_unlock(info);
+				iso_obj_release(fresh->obj);
+				kfree(fresh->name);
+				iso_obj_free_raw(fresh->obj);
+				iso_node_free_raw(fresh);
 				return cur;
 			}
 			rb_erase(&cur->rb, &parent->obj->children);
 			RB_CLEAR_NODE(&cur->rb);
-			if (cur->obj->state == NODE_ABSENT &&
-			    !cur->obj->detached_children &&
-			    RB_EMPTY_ROOT(&cur->obj->children)) {
-				parent->obj->detached_children++;
-				stale = cur->obj;
+			if (READ_ONCE(cur->obj->state) == NODE_ABSENT) {
+				cur->obj->detached = true;
+				if (!cur->obj->inode_count &&
+				    !cur->obj->detached_children &&
+				    RB_EMPTY_ROOT(&cur->obj->children)) {
+					list_del(&cur->link);
+					iso_obj_unchain(cur->obj);
+					reclaim = cur;
+				} else {
+					parent->obj->detached_children++;
+				}
 			}
 			break;
 		}
@@ -489,10 +699,124 @@ struct iso_node *iso_transient_acquire(struct iso_node *parent,
 	list_add_tail(&fresh->obj->link, &info->objects);
 	rb_link_node(&fresh->rb, q, p);
 	rb_insert_color(&fresh->rb, &parent->obj->children);
-	spin_unlock(&info->tree_lock);
+	iso_tree_unlock(info);
 
-	if (stale)
-		iso_finish_detach(stale, true);
+	if (reclaim) {
+		struct iso_object *robj = reclaim->obj;
+
+		iso_obj_release(robj);
+		kfree(reclaim->name);
+		iso_node_free_rcu(reclaim);
+		iso_obj_free_rcu(robj);
+	}
+	return fresh;
+}
+
+/* Race-free acquire for /proc/<pid> nodes. Returns a node with a temporary
+ * lookup pin (inode_count++) so concurrent evict_inode cannot reclaim it
+ * before isolview_iget() finishes. Caller must drop the pin via
+ * iso_obj_put_inode(). On PID reuse, detach the old node cleanly. */
+struct iso_node *iso_pid_acquire(struct iso_node *parent, const char *name,
+				 u64 start_time)
+{
+	struct isolview_backend *be = iso_backend(parent);
+	struct isolview_info *info = be->info;
+	struct iso_node *reclaim = NULL;
+	struct iso_node *fresh, *cur;
+	struct rb_node **p, *q = NULL;
+
+	iso_might_sleep();
+	parent = parent->obj->home;
+	fresh = iso_node_alloc_raw();
+	if (!fresh)
+		return NULL;
+	fresh->obj = iso_obj_alloc();
+	if (!fresh->obj) {
+		iso_node_free_raw(fresh);
+		return NULL;
+	}
+	fresh->name = kstrdup(name, GFP_KERNEL);
+	if (!fresh->name) {
+		iso_obj_free_raw(fresh->obj);
+		iso_node_free_raw(fresh);
+		return NULL;
+	}
+	fresh->parent = parent;
+	fresh->obj->dev = parent->obj->dev;
+	fresh->obj->casefold = parent->obj->casefold;
+	fresh->obj->children = RB_ROOT;
+	fresh->obj->home = fresh;
+	fresh->obj->nlinks = 1;
+	fresh->obj->inode_count = 1;
+	fresh->obj->backend = be;
+	spin_lock_init(&fresh->obj->bind_lock);
+
+	iso_tree_lock(info);
+	p = &parent->obj->children.rb_node;
+	while (*p) {
+		int cmp;
+
+		q = *p;
+		cur = rb_entry(q, struct iso_node, rb);
+		cmp = strcmp(name, cur->name);
+		if (cmp < 0) {
+			p = &q->rb_left;
+		} else if (cmp > 0) {
+			p = &q->rb_right;
+		} else {
+			bool reused;
+
+			iso_bind_lock(cur->obj);
+			reused = cur->obj->fwd_pid &&
+				 cur->obj->face_start != start_time;
+			iso_bind_unlock(cur->obj);
+			if (!reused) {
+				cur->obj->inode_count++;
+				iso_tree_unlock(info);
+				kfree(fresh->name);
+				iso_obj_free_raw(fresh->obj);
+				iso_node_free_raw(fresh);
+				return cur;
+			}
+			rb_erase(&cur->rb, &parent->obj->children);
+			RB_CLEAR_NODE(&cur->rb);
+			cur->obj->detached = true;
+			if (!cur->obj->inode_count && cur->obj->nlinks == 1 &&
+			    !cur->obj->detached_children &&
+			    RB_EMPTY_ROOT(&cur->obj->children)) {
+				list_del(&cur->link);
+				iso_obj_unchain(cur->obj);
+				reclaim = cur;
+			} else {
+				parent->obj->detached_children++;
+			}
+			break;
+		}
+	}
+	p = &parent->obj->children.rb_node;
+	q = NULL;
+	while (*p) {
+		int cmp;
+
+		q = *p;
+		cur = rb_entry(q, struct iso_node, rb);
+		cmp = strcmp(name, cur->name);
+		p = cmp < 0 ? &q->rb_left : &q->rb_right;
+	}
+	list_add_tail(&fresh->link, &info->nodes);
+	list_add_tail(&fresh->obj->link, &info->objects);
+	rb_link_node(&fresh->rb, q, p);
+	rb_insert_color(&fresh->rb, &parent->obj->children);
+	iso_tree_unlock(info);
+
+	if (reclaim) {
+		struct iso_object *robj = reclaim->obj;
+
+		iso_obj_release(robj);
+		kfree(reclaim->name);
+		iso_node_free_rcu(reclaim);
+		iso_obj_free_rcu(robj);
+	}
 	return fresh;
 }
 
@@ -504,7 +828,11 @@ void iso_obj_put_inode(struct iso_object *obj)
 static bool iso_private_leaf(struct iso_node *node)
 {
 	struct iso_object *obj = node->obj;
-	struct iso_object *parent = node->parent->obj;
+	struct iso_object *parent;
+
+	if (!node->parent)
+		return false;
+	parent = node->parent->obj;
 
 	return obj->private_leaf && !obj->alias_exposed &&
 	       !parent->alias_exposed && parent->inode_count == 1 &&
@@ -522,7 +850,7 @@ static void iso_node_free(struct iso_node *node)
 {
 	list_del(&node->link);
 	kfree(node->name);
-	kfree(node);
+	iso_node_free_raw(node);
 }
 
 static struct iso_node *iso_node_insert(struct isolview_backend *be,
@@ -533,18 +861,18 @@ static struct iso_node *iso_node_insert(struct isolview_backend *be,
 	struct iso_node *s, *node;
 
 	/* Allocate before taking the spinlock to link the node. */
-	node = kzalloc(sizeof(*node), GFP_KERNEL);
+	node = iso_node_alloc_raw();
 	if (!node)
 		return NULL;
-	node->obj = kzalloc(sizeof(*node->obj), GFP_KERNEL);
+	node->obj = iso_obj_alloc();
 	if (!node->obj) {
-		kfree(node);
+		iso_node_free_raw(node);
 		return NULL;
 	}
 	node->name = kstrdup(name, GFP_KERNEL);
 	if (!node->name) {
-		kfree(node->obj);
-		kfree(node);
+		iso_obj_free_raw(node->obj);
+		iso_node_free_raw(node);
 		return NULL;
 	}
 	node->parent = parent;
@@ -560,7 +888,7 @@ static struct iso_node *iso_node_insert(struct isolview_backend *be,
 	node->obj->backend = be;
 	spin_lock_init(&node->obj->bind_lock);
 
-	spin_lock(&info->tree_lock);
+	iso_tree_lock(info);
 	if (parent) {
 		p = &parent->obj->children.rb_node;
 		while (*p) {
@@ -574,11 +902,11 @@ static struct iso_node *iso_node_insert(struct isolview_backend *be,
 			else if (cmp > 0)
 				p = &q->rb_right;
 			else {
-				spin_unlock(&info->tree_lock);
+				iso_tree_unlock(info);
 				/* Duplicate. Free the unlinked node. */
 				kfree(node->name);
-				kfree(node->obj);
-				kfree(node);
+				iso_obj_free_raw(node->obj);
+				iso_node_free_raw(node);
 				return s;	/* already present */
 			}
 		}
@@ -588,8 +916,10 @@ static struct iso_node *iso_node_insert(struct isolview_backend *be,
 	if (parent) {
 		rb_link_node(&node->rb, q, p);
 		rb_insert_color(&node->rb, &parent->obj->children);
+	} else {
+		RB_CLEAR_NODE(&node->rb);
 	}
-	spin_unlock(&info->tree_lock);
+	iso_tree_unlock(info);
 	return node;
 }
 
@@ -597,6 +927,20 @@ struct iso_node *iso_node_attach(struct iso_node *parent, const char *name)
 {
 	parent = parent->obj->home;
 	return iso_node_insert(iso_backend(parent), parent, name);
+}
+
+struct iso_node *iso_node_alloc_detached(struct iso_node *parent)
+{
+	struct iso_node *node;
+
+	parent = parent->obj->home;
+	node = iso_node_insert(iso_backend(parent), NULL, "");
+	if (!node)
+		return NULL;
+	node->obj->dev = parent->obj->dev;
+	node->obj->casefold = parent->obj->casefold;
+	node->obj->detached = true;
+	return node;
 }
 
 /* Move this node to (np, new_name), keeping its inode as d_move does.
@@ -615,9 +959,9 @@ int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 	nname = kstrdup(new_name, GFP_KERNEL);	/* Allocate outside tree_lock. */
 	if (!nname)
 		return -ENOMEM;
-	spin_lock(&info->tree_lock);
+	iso_tree_lock(info);
 	if (iso_node_find_raw(np, new_name)) {
-		spin_unlock(&info->tree_lock);
+		iso_tree_unlock(info);
 		kfree(nname);
 		return -EEXIST;
 	}
@@ -639,7 +983,7 @@ int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 	}
 	rb_link_node(&node->rb, q, p);
 	rb_insert_color(&node->rb, &np->obj->children);
-	spin_unlock(&info->tree_lock);
+	iso_tree_unlock(info);
 	return 0;
 }
 
@@ -660,7 +1004,7 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 	struct isolview_info *info = obj->backend->info;
 	bool free_obj = false;
 
-	spin_lock(&info->tree_lock);
+	iso_tree_lock(info);
 	if (node != obj->home || obj->nlinks > 1) {
 		/* Another link still references this object. Remove only this name. */
 		if (node == obj->home) {
@@ -673,21 +1017,29 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 				}
 			}
 			if (other)
-				obj->home = other;
+				WRITE_ONCE(obj->home, other);
 		}
 		obj->nlinks--;
-		rb_erase(&node->rb, &node->parent->obj->children);
-		iso_node_free(node);
-		spin_unlock(&info->tree_lock);
+		if (node->parent && !RB_EMPTY_NODE(&node->rb)) {
+			rb_erase(&node->rb, &node->parent->obj->children);
+			RB_CLEAR_NODE(&node->rb);
+		}
+		list_del(&node->link);
+		iso_tree_unlock(info);
+		kfree(node->name);
+		iso_node_free_rcu(node);
 		return;
 	}
 	/* Private regular files have no base entry to mask. A new file
 	 * with this name gets a distinct object even while old fds live.
 	 */
 	if (iso_private_leaf(node)) {
-		rb_erase(&node->rb, &node->parent->obj->children);
+		if (node->parent && !RB_EMPTY_NODE(&node->rb)) {
+			rb_erase(&node->rb, &node->parent->obj->children);
+			RB_CLEAR_NODE(&node->rb);
+		}
 		node->parent->obj->detached_children++;
-		spin_unlock(&info->tree_lock);
+		iso_tree_unlock(info);
 		node_kill(node);
 		iso_finish_detach(obj, true);
 		return;
@@ -695,24 +1047,32 @@ void iso_name_dead(struct iso_node *node, bool keep_in_tree)
 	obj->private_leaf = false;
 	if (!obj->inode_count && !obj->detached_children &&
 	    RB_EMPTY_ROOT(&obj->children)) {
-		rb_erase(&node->rb, &node->parent->obj->children);
-		iso_node_free(node);
+		if (node->parent && !RB_EMPTY_NODE(&node->rb)) {
+			rb_erase(&node->rb, &node->parent->obj->children);
+			RB_CLEAR_NODE(&node->rb);
+		}
+		list_del(&node->link);
 		iso_obj_unchain(obj);
 		free_obj = true;
 	} else if (READ_ONCE(obj->delta_d) || READ_ONCE(obj->state) == NODE_GONE) {
 		/* Keep delta_d for open files after unlink. Mark the object
 		 * GONE through node_kill so bind_lock protects the change. */
-		if (!keep_in_tree) {
+		if (!keep_in_tree && node->parent && !RB_EMPTY_NODE(&node->rb)) {
 			rb_erase(&node->rb, &node->parent->obj->children);
+			RB_CLEAR_NODE(&node->rb);
 			/* Keep on info->nodes for unmount. */
 		}
-		spin_unlock(&info->tree_lock);
+		iso_tree_unlock(info);
 		node_kill(node);
 		return;
 	}
-	spin_unlock(&info->tree_lock);
-	if (free_obj)
-		iso_obj_free(obj);	/* Release outside the lock. This can sleep. */
+	iso_tree_unlock(info);
+	if (free_obj) {
+		iso_obj_release(obj);	/* Release outside the lock. This can sleep. */
+		kfree(node->name);
+		iso_node_free_rcu(node);
+		iso_obj_free_rcu(obj);
+	}
 }
 
 void iso_node_drop(struct iso_node *node)
@@ -728,24 +1088,50 @@ struct iso_node *iso_node_alias(struct isolview_info *info,
 				struct iso_node *parent, const char *name,
 				struct iso_node *target)
 {
-	struct iso_node *node;
-	struct iso_object *fresh;
+	struct iso_node *node, *s;
+	struct rb_node **p, *q = NULL;
 
 	parent = parent->obj->home;
 	target = target->obj->home;
-	node = iso_node_insert(iso_backend(parent), parent, name);
+	node = iso_node_alloc_raw();
 	if (!node)
 		return NULL;
-	if (node->obj == target->obj)
-		return node;
-	fresh = node->obj;
-	spin_lock(&info->tree_lock);
-	iso_obj_unchain(fresh);
+	node->name = kstrdup(name, GFP_KERNEL);
+	if (!node->name) {
+		iso_node_free_raw(node);
+		return NULL;
+	}
+	node->parent = parent;
+
+	iso_tree_lock(info);
+	p = &parent->obj->children.rb_node;
+	while (*p) {
+		int cmp;
+
+		q = *p;
+		s = rb_entry(q, struct iso_node, rb);
+		cmp = strcmp(name, s->name);
+		if (cmp < 0)
+			p = &q->rb_left;
+		else if (cmp > 0)
+			p = &q->rb_right;
+		else {
+			struct iso_node *ret_node =
+				(s->obj == target->obj) ? s : NULL;
+
+			iso_tree_unlock(info);
+			kfree(node->name);
+			iso_node_free_raw(node);
+			return ret_node;
+		}
+	}
 	node->obj = target->obj;
 	node->obj->private_leaf = false;
 	node->obj->nlinks++;
-	spin_unlock(&info->tree_lock);
-	iso_obj_free(fresh);
+	list_add_tail(&node->link, &info->nodes);
+	rb_link_node(&node->rb, q, p);
+	rb_insert_color(&node->rb, &parent->obj->children);
+	iso_tree_unlock(info);
 	return node;
 }
 
@@ -1362,10 +1748,12 @@ dev_t isolview_dev_for_node(struct isolview_info *info, struct iso_node *node)
 		return 0;
 	p = buf + PATH_MAX - 1;
 	*p = '\0';
+	iso_tree_lock(info);
 	for (cur = node; cur && cur->parent; cur = cur->parent) {
 		size_t nlen = strlen(cur->name);
 
 		if ((size_t)(p - buf) < nlen + 1) {
+			iso_tree_unlock(info);
 			__putname(buf);
 			return 0;
 		}
@@ -1373,6 +1761,7 @@ dev_t isolview_dev_for_node(struct isolview_info *info, struct iso_node *node)
 		memcpy(p, cur->name, nlen);
 		*--p = '/';
 	}
+	iso_tree_unlock(info);
 	if (!*p)
 		*--p = '/';
 	dev = isolview_dev_for_abs(info, p);
@@ -1405,14 +1794,13 @@ int isolview_path_mnt_id(const struct path *path, bool *is_root)
 		if (root.mnt && root.mnt->mnt_sb &&
 		    root.mnt->mnt_sb->s_magic == ISOLVIEW_MAGIC)
 			info = root.mnt->mnt_sb->s_fs_info;
-		path_put(&root);
 	}
 	if (!info || !info->snapshot || !info->snapshot->ndevmap)
-		return -1;
+		goto out_put_root;
 
 	buf = __getname();
 	if (!buf)
-		return -1;
+		goto out_put_root;
 	p = d_path(path, buf, PATH_MAX);
 	if (IS_ERR(p) || p[0] != '/')
 		goto out;
@@ -1429,6 +1817,9 @@ int isolview_path_mnt_id(const struct path *path, bool *is_root)
 	}
 out:
 	__putname(buf);
+out_put_root:
+	if (root.mnt)
+		path_put(&root);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(isolview_path_mnt_id);
@@ -1453,15 +1844,19 @@ bool isolview_node_mnt_ro(struct isolview_info *info, struct iso_node *node)
 		return true;
 	p = buf + PATH_MAX - 1;
 	*p = '\0';
+	iso_tree_lock(info);
 	for (cur = node; cur && cur->parent; cur = cur->parent) {
 		size_t nlen = strlen(cur->name);
 
-		if ((size_t)(p - buf) < nlen + 1)
+		if ((size_t)(p - buf) < nlen + 1) {
+			iso_tree_unlock(info);
 			goto out;
+		}
 		p -= nlen;
 		memcpy(p, cur->name, nlen);
 		*--p = '/';
 	}
+	iso_tree_unlock(info);
 	if (!*p)
 		*--p = '/';
 	entry = isolview_devmap_find(info->snapshot, p, NULL);
@@ -1625,6 +2020,7 @@ static int iso_parse_e(struct isolview_info *info, char *p, int ver,
 
 		if (!canon) {
 			kfree(r->path);
+			r->path = NULL;
 			return -ENOMEM;
 		}
 		kfree(r->path);
@@ -1829,6 +2225,10 @@ static int iso_load_region(struct isolview_backend *be)
 			struct iso_row r;
 			struct iso_node *node;
 
+			if (!p[1]) {
+				ret = -EINVAL;
+				goto out;
+			}
 			ret = iso_parse_e(info, p + 2, ver, &r, esc);
 			/* A dedicated table owns the entire subtree, including
 			 * its root. Never fall back to stale entries in the root table.
@@ -2206,12 +2606,14 @@ int isolview_serve_pass(struct isolview_info *info)
 							node_paint_attach(nd, d_inode(real.dentry), &st);
 						path_put(&real);
 					} else {
+						char *lbl;
+
 						nd->obj->mode = S_IFREG | 0444;
 						nd->obj->nlink = 1;
 						nd->obj->dev = cur->obj->dev;
-						if (cur->obj->label)
-							iso_label_take(nd,
-								kstrdup(cur->obj->label, GFP_KERNEL),
+						lbl = iso_label_dup(cur->obj);
+						if (lbl)
+							iso_label_take(nd, lbl,
 								ISO_LABEL_LIVE);
 					}
 					nd->obj->state = NODE_BASE;
@@ -2359,11 +2761,14 @@ void iso_face_node_free(struct iso_node *node)
 	struct isolview_info *info = iso_backend(node)->info;
 	struct iso_object *obj = node->obj;
 
-	spin_lock(&info->tree_lock);
-	iso_node_free(node);
+	iso_tree_lock(info);
+	list_del(&node->link);
 	list_del(&obj->link);
-	spin_unlock(&info->tree_lock);
-	iso_obj_free(obj);
+	iso_tree_unlock(info);
+	iso_obj_release(obj);
+	kfree(node->name);
+	iso_node_free_rcu(node);
+	iso_obj_free_rcu(obj);
 }
 
 struct inode *isolview_face_inode_get(struct isolview_info *info,

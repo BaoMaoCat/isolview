@@ -15,6 +15,7 @@
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/falloc.h>
+#include <linux/magic.h>
 #include <linux/slab.h>
 #include <linux/pagemap.h>
 #include <linux/highmem.h>
@@ -39,6 +40,7 @@ static int iso_delta_open_real(struct isolview_info *info, struct iso_node *node
 	if (IS_ERR(real))
 		return PTR_ERR(real);
 	file->private_data = real;
+	file->f_mapping = real->f_mapping;
 	delta_face_stamp(file->f_path.dentry, real->f_path.dentry);
 	return 0;
 }
@@ -97,6 +99,7 @@ static int iso_passthrough_open(struct isolview_info *info, struct iso_node *nod
 	if (IS_ERR(real))
 		return PTR_ERR(real);
 	file->private_data = real;
+	file->f_mapping = real->f_mapping;
 	return 0;
 }
 
@@ -142,6 +145,7 @@ int isolview_file_release(struct inode *inode, struct file *file)
 	if (ops && ops->release)
 		return ops->release(node, file);
 	if (file->private_data) {
+		file->f_mapping = inode->i_mapping;
 		fput(file->private_data);
 		file->private_data = NULL;
 	}
@@ -190,6 +194,11 @@ long isolview_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 	struct file *real = file->private_data;
 	int ret;
 
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(info, node);
+		if (!node)
+			return -ENOENT;
+	}
 	if (iso_readonly(node) || node->obj->dyn_kind || !real)
 		return -EROFS;
 	if (!(mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_COLLAPSE_RANGE)) &&
@@ -228,10 +237,8 @@ int isolview_quota_target(const struct path *path, struct path *target)
 	 * Transfer the fwd_get or delta_dget reference to *target. The caller must
 	 * call path_put on success.
 	 */
-	if (node->obj->fwd_state == FWD_LIVE && node->obj->fwd.dentry) {
-		if (fwd_get(node->obj, target))
-			return 0;
-	}
+	if (fwd_get(node->obj, target))
+		return 0;
 	{
 		struct dentry *bd = delta_dget(node->obj);
 
@@ -286,8 +293,39 @@ static ssize_t fwd_io(struct file *real, struct iov_iter *iter, loff_t *pos,
 			return ret;
 		}
 		if (real->f_op->write && iter_is_ubuf(iter)) {
-			ret = real->f_op->write(real, iter->ubuf, iter->count, pos);
+			ret = real->f_op->write(real,
+						iter->ubuf + iter->iov_offset,
+						iter->count, pos);
+			if (ret > 0)
+				iov_iter_advance(iter, ret);
 			return ret;
+		}
+		if (real->f_op->write && iter_is_iovec(iter)) {
+			ssize_t total = 0;
+
+			while (iov_iter_count(iter) > 0 && iter->nr_segs > 0) {
+				const struct iovec *iov = iter->iov;
+				size_t off = iter->iov_offset;
+				size_t len = min(iov->iov_len - off,
+						 iter->count);
+
+				if (!len) {
+					iter->iov++;
+					iter->nr_segs--;
+					iter->iov_offset = 0;
+					continue;
+				}
+				ret = real->f_op->write(real,
+							iov->iov_base + off,
+							len, pos);
+				if (ret <= 0)
+					return total ? total : ret;
+				iov_iter_advance(iter, ret);
+				total += ret;
+				if ((size_t)ret < len)
+					break;
+			}
+			return total;
 		}
 		return -EINVAL;
 	}
@@ -298,8 +336,38 @@ static ssize_t fwd_io(struct file *real, struct iov_iter *iter, loff_t *pos,
 		*pos = kio.ki_pos;
 		return ret;
 	}
-	if (real->f_op->read && iter_is_ubuf(iter))
-		return real->f_op->read(real, iter->ubuf, iter->count, pos);
+	if (real->f_op->read && iter_is_ubuf(iter)) {
+		ret = real->f_op->read(real, iter->ubuf + iter->iov_offset,
+				       iter->count, pos);
+		if (ret > 0)
+			iov_iter_advance(iter, ret);
+		return ret;
+	}
+	if (real->f_op->read && iter_is_iovec(iter)) {
+		ssize_t total = 0;
+
+		while (iov_iter_count(iter) > 0 && iter->nr_segs > 0) {
+			const struct iovec *iov = iter->iov;
+			size_t off = iter->iov_offset;
+			size_t len = min(iov->iov_len - off, iter->count);
+
+			if (!len) {
+				iter->iov++;
+				iter->nr_segs--;
+				iter->iov_offset = 0;
+				continue;
+			}
+			ret = real->f_op->read(real, iov->iov_base + off,
+					       len, pos);
+			if (ret <= 0)
+				return total ? total : ret;
+			iov_iter_advance(iter, ret);
+			total += ret;
+			if ((size_t)ret < len)
+				break;
+		}
+		return total;
+	}
 	return -EINVAL;
 }
 
@@ -458,6 +526,11 @@ ssize_t isolview_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	loff_t pos = iocb->ki_pos;
 	ssize_t done;
 
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(info, node);
+		if (!node)
+			return -ENOENT;
+	}
 	if (iso_readonly(node))
 		return -EROFS;
 	if (!real)
@@ -485,25 +558,41 @@ ssize_t isolview_write_iter(struct kiocb *iocb, struct iov_iter *from)
 static int iso_folio_finish(struct inode *inode, struct folio *folio,
 			    struct folio *efolio)
 {
-	void *src, *dst;
-	size_t n, want;
+	loff_t isize, pos;
+	size_t fsize, want, eoff, eavail, n, off;
 
 	if (IS_ERR(efolio))
 		return PTR_ERR(efolio);
-	want = folio_size(folio);
-	if (want > inode->i_size - folio_pos(folio))
-		want = inode->i_size - folio_pos(folio);
-	n = folio_size(efolio);
-	if (n > want)
-		n = want;
-	src = kmap_local_folio(efolio, 0);
-	dst = kmap_local_folio(folio, 0);
-	memcpy(dst, src, n);
-	if (n < want)
-		memset(dst + n, 0, want - n);
-	kunmap_local(dst);
-	kunmap_local(src);
+	isize = i_size_read(inode);
+	pos = folio_pos(folio);
+	fsize = folio_size(folio);
+	if (pos >= isize) {
+		folio_zero_range(folio, 0, fsize);
+		folio_put(efolio);
+		flush_dcache_folio(folio);
+		folio_mark_uptodate(folio);
+		return 0;
+	}
+	want = min_t(size_t, fsize, (size_t)(isize - pos));
+	eoff = (folio->index - efolio->index) << PAGE_SHIFT;
+	eavail = (eoff < folio_size(efolio)) ? (folio_size(efolio) - eoff) : 0;
+	n = min(want, eavail);
+	for (off = 0; off < fsize; off += PAGE_SIZE) {
+		size_t chunk = (off < n) ? min_t(size_t, PAGE_SIZE, n - off) : 0;
+		void *dst = kmap_local_folio(folio, off);
+
+		if (chunk) {
+			void *src = kmap_local_folio(efolio, eoff + off);
+
+			memcpy(dst, src, chunk);
+			kunmap_local(src);
+		}
+		if (chunk < PAGE_SIZE)
+			memset(dst + chunk, 0, PAGE_SIZE - chunk);
+		kunmap_local(dst);
+	}
 	folio_put(efolio);
+	flush_dcache_folio(folio);
 	folio_mark_uptodate(folio);
 	return 0;
 }
@@ -589,13 +678,12 @@ static int iso_delta_read_folio(struct isolview_info *info, struct iso_node *nod
 static int iso_delta_mmap(struct iso_node *node, struct file *file,
 			  struct vm_area_struct *vma)
 {
-	struct dentry *bd = delta_dget(node->obj);
+	struct file *real = file->private_data;
 
-	if (bd) {
-		struct address_space *mapping = bd->d_inode->i_mapping;
-
-		dput(bd);
-		return iso_mmap_delegated(file, vma, mapping);
+	if (real) {
+		if (file_inode(real)->i_sb->s_magic == FUSE_SUPER_MAGIC)
+			return isolview_pt_mmap(file, vma);
+		return iso_mmap_delegated(file, vma, real->f_mapping);
 	}
 	if (!t0_content_ro(node))
 		return -EIO;
@@ -615,15 +703,14 @@ static int iso_override_mmap(struct iso_node *node, struct file *file,
 static int iso_passthrough_mmap(struct iso_node *node, struct file *file,
 				struct vm_area_struct *vma)
 {
-	struct path fp;
+	struct file *real = file->private_data;
 
 	if (node->obj->pt_rule && (node->obj->pt_rule->flags & ISO_PT_REAL_MMAP))
 		return isolview_pt_mmap(file, vma);
-	if (fwd_get(node->obj, &fp)) {
-		struct address_space *mapping = fp.dentry->d_inode->i_mapping;
-
-		path_put(&fp);
-		return iso_mmap_delegated(file, vma, mapping);
+	if (real) {
+		if (file_inode(real)->i_sb->s_magic == FUSE_SUPER_MAGIC)
+			return isolview_pt_mmap(file, vma);
+		return iso_mmap_delegated(file, vma, real->f_mapping);
 	}
 	if (!t0_content_ro(node))
 		return -EIO;
@@ -662,14 +749,23 @@ static int iso_passthrough_setattr(struct isolview_info *info, struct iso_node *
 				   struct user_namespace *mnt_userns,
 				   struct dentry *dentry, struct iattr *attr)
 {
+	struct iattr newattr = *attr;
 	struct path fp;
 	int ret;
 
+	newattr.ia_valid &= ~ATTR_FILE;
+	newattr.ia_file = NULL;
 	if (!fwd_get(node->obj, &fp))
 		return -ENOENT;
+	ret = mnt_want_write(fp.mnt);
+	if (ret) {
+		path_put(&fp);
+		return ret;
+	}
 	inode_lock(fp.dentry->d_inode);
-	ret = notify_change(mnt_userns, fp.dentry, attr, NULL);
+	ret = notify_change(mnt_user_ns(fp.mnt), fp.dentry, &newattr, NULL);
 	inode_unlock(fp.dentry->d_inode);
+	mnt_drop_write(fp.mnt);
 	path_put(&fp);
 	return ret;
 }
@@ -678,28 +774,50 @@ static int iso_delta_setattr(struct isolview_info *info, struct iso_node *node,
 			     struct user_namespace *mnt_userns,
 			     struct dentry *dentry, struct iattr *attr)
 {
+	struct iattr newattr = *attr;
+	struct vfsmount *dmnt;
+	const struct cred *old;
 	struct dentry *dd;
 	int ret;
 
+	newattr.ia_valid &= ~ATTR_FILE;
+	newattr.ia_file = NULL;
 	if (iso_node_state(node) == NODE_ABSENT)
 		return -ENOENT;
 	/* Reject chown to preserve the captured identity. */
-	if ((attr->ia_valid & (ATTR_UID | ATTR_GID)) &&
+	if ((newattr.ia_valid & (ATTR_UID | ATTR_GID)) &&
 	    node->obj->ino && node->obj->ino < ISO_INO_SYNTH_BASE)
 		return -EPERM;
 	if (!iso_backend(node)->delta_abs)
 		return -ENODEV;
+	if ((newattr.ia_valid & ATTR_SIZE) &&
+	    newattr.ia_size > node->obj->size) {
+		ret = isolview_space_check_write(info, iso_backend(node),
+						 (u64)(newattr.ia_size -
+						       node->obj->size));
+		if (ret)
+			return ret;
+	}
 	if (!delta_bound(node)) {
 		ret = delta_materialize(info, node);
 		if (ret)
 			return ret;
 	}
+	dmnt = iso_backend(node)->delta_root.mnt;
 	dd = delta_dget_face(node, dentry);
 	if (!dd)
 		return -ENOENT;
+	ret = mnt_want_write(dmnt);
+	if (ret) {
+		dput(dd);
+		return ret;
+	}
+	old = override_creds(info->cred);
 	inode_lock(dd->d_inode);
-	ret = notify_change(mnt_userns, dd, attr, NULL);
+	ret = notify_change(&init_user_ns, dd, &newattr, NULL);
 	inode_unlock(dd->d_inode);
+	revert_creds(old);
+	mnt_drop_write(dmnt);
 	dput(dd);
 	if (!ret)
 		delta_refresh(info, node);

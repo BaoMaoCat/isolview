@@ -2,7 +2,8 @@
 # IsolView: Android kernel-level filesystem view isolation
 # Copyright (C) 2026 BaoMaoCat
 config ISOLVIEW
-	tristate "isolview identity superblock"
+	bool "isolview identity superblock"
+	depends on 64BIT && EROFS_FS
 	help
 	  isolview serves the container filesystem view from a captured
 	  node table (base) plus a per-container delta tree: the tree is

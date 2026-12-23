@@ -10,6 +10,7 @@
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/isolation.h>
+#include <linux/math64.h>
 #include <linux/mount.h>
 #include <linux/statfs.h>
 #include <linux/string.h>
@@ -27,7 +28,7 @@ void isolview_space_init(struct isolview_info *info)
 	struct iso_space *sp = &info->space;
 	struct iso_object *obj;
 	u64 t0_sectors = 0, t0_inodes = 0;
-	u64 d_sectors = 0, d_inodes = 0;
+	u64 d_sectors = 0, d_inodes = 0, r_sectors = 0;
 	u32 rsv_mb;
 
 	if (!sp->enabled || !sp->total_mb)
@@ -50,6 +51,8 @@ void isolview_space_init(struct isolview_info *info)
 			   obj->state == NODE_BASE_DELTA) {
 			d_sectors += obj->blocks;
 			d_inodes++;
+			if (obj->state == NODE_BASE_DELTA && sp->base_mb)
+				r_sectors += obj->blocks;
 		}
 	}
 
@@ -57,7 +60,7 @@ void isolview_space_init(struct isolview_info *info)
 					((t0_sectors + 7) >> 3);
 	sp->base_inodes = t0_inodes;
 	atomic64_set(&sp->delta_sectors, (s64)d_sectors);
-	atomic64_set(&sp->reclaimed_sectors, 0);
+	atomic64_set(&sp->reclaimed_sectors, (s64)r_sectors);
 	atomic64_set(&sp->delta_inodes, (s64)d_inodes);
 
 	pr_info("isolview: space_init pool=%uMiB base=%llu blk delta=%llu sec rsv=%llu blk enforce=%u clamp=%u\n",
@@ -119,11 +122,13 @@ void isolview_space_on_delta_create(struct isolview_info *info,
 		/*
 		 * Transfer baseline sectors into delta+reclaimed together so
 		 * net change is 0 until delta_refresh updates real delta size.
+		 * Increment delta_inodes to match space_init and on_kill.
 		 */
 		atomic64_add((s64)prev_base_sectors,
 			     &info->space.reclaimed_sectors);
 		atomic64_add((s64)prev_base_sectors,
 			     &info->space.delta_sectors);
+		atomic64_inc(&info->space.delta_inodes);
 	} else if (prev_state == NODE_ABSENT || prev_state == NODE_GONE) {
 		atomic64_inc(&info->space.delta_inodes);
 	}
@@ -144,27 +149,6 @@ void isolview_space_on_kill(struct isolview_info *info,
 	}
 }
 
-int isolview_space_check_write(struct isolview_info *info,
-			       const struct isolview_backend *be,
-			       u64 add_bytes)
-{
-	struct iso_space *sp = &info->space;
-	struct super_block *sb;
-	u64 used_blocks, used_inodes, add_blocks;
-
-	if (!sp->enabled || !sp->enforce || !isolview_space_owns(be))
-		return 0;
-	add_blocks = (add_bytes + 4095ULL) >> 12;
-	if (!add_blocks)
-		return 0;
-	sb = be->statfs_root.dentry ? be->statfs_root.dentry->d_sb : NULL;
-	isolview_space_used(info, sb, &used_blocks, &used_inodes);
-	if (used_blocks >= sp->total_blocks ||
-	    add_blocks > sp->total_blocks - used_blocks)
-		return -ENOSPC;
-	return 0;
-}
-
 static struct isolview_backend *iso_data_backend(struct isolview_info *info,
 						 struct isolview_backend *fallback)
 {
@@ -176,6 +160,29 @@ static struct isolview_backend *iso_data_backend(struct isolview_info *info,
 			return &info->backends[i];
 	}
 	return fallback;
+}
+
+int isolview_space_check_write(struct isolview_info *info,
+			       const struct isolview_backend *be,
+			       u64 add_bytes)
+{
+	struct iso_space *sp = &info->space;
+	struct isolview_backend *pbe;
+	struct super_block *sb;
+	u64 used_blocks, used_inodes, add_blocks;
+
+	if (!sp->enabled || !sp->enforce || !isolview_space_owns(be))
+		return 0;
+	add_blocks = (add_bytes + 4095ULL) >> 12;
+	if (!add_blocks)
+		return 0;
+	pbe = iso_data_backend(info, (struct isolview_backend *)be);
+	sb = pbe->statfs_root.dentry ? pbe->statfs_root.dentry->d_sb : NULL;
+	isolview_space_used(info, sb, &used_blocks, &used_inodes);
+	if (used_blocks >= sp->total_blocks ||
+	    add_blocks > sp->total_blocks - used_blocks)
+		return -ENOSPC;
+	return 0;
 }
 
 void isolview_space_statfs(struct isolview_info *info,
@@ -194,12 +201,24 @@ void isolview_space_statfs(struct isolview_info *info,
 		(sp->total_blocks - used_blocks);
 	bavail = (bfree > sp->rsv_blocks) ? (bfree - sp->rsv_blocks) : 0;
 
-	if (sp->clamp_phys && pbe->statfs_root.dentry &&
-	    !vfs_statfs(&pbe->statfs_root, &live)) {
-		bfree = min_t(u64, bfree, live.f_bfree);
-		bavail = min_t(u64, bavail, live.f_bavail);
-		if (bavail > bfree)
-			bavail = bfree;
+	if (sp->clamp_phys && pbe->statfs_root.dentry) {
+		const struct cred *old = override_creds(info->cred);
+		int ret = vfs_statfs(&pbe->statfs_root, &live);
+
+		revert_creds(old);
+		if (!ret) {
+			u64 lfree = live.f_bfree;
+			u64 lavail = live.f_bavail;
+
+			if (live.f_bsize && live.f_bsize != 4096) {
+				lfree = div64_u64(lfree * live.f_bsize, 4096ULL);
+				lavail = div64_u64(lavail * live.f_bsize, 4096ULL);
+			}
+			bfree = min_t(u64, bfree, lfree);
+			bavail = min_t(u64, bavail, lavail);
+			if (bavail > bfree)
+				bavail = bfree;
+		}
 	}
 
 	ffree = (used_inodes >= sp->total_inodes) ? 0 :
@@ -231,13 +250,12 @@ void isolview_vfs_statfs_fixup(const struct path *path, struct kstatfs *buf)
 		if (root.mnt && root.mnt->mnt_sb &&
 		    root.mnt->mnt_sb->s_magic == ISOLVIEW_MAGIC)
 			info = root.mnt->mnt_sb->s_fs_info;
-		path_put(&root);
 	}
 	if (!info)
-		return;
+		goto out;
 	namebuf = __getname();
 	if (!namebuf)
-		return;
+		goto out;
 	p = d_path(path, namebuf, PATH_MAX);
 	if (!IS_ERR(p)) {
 		is_emulated = !strcmp(p, "/storage/emulated") ||
@@ -256,5 +274,8 @@ void isolview_vfs_statfs_fixup(const struct path *path, struct kstatfs *buf)
 		}
 	}
 	__putname(namebuf);
+out:
+	if (root.mnt)
+		path_put(&root);
 }
 EXPORT_SYMBOL_GPL(isolview_vfs_statfs_fixup);

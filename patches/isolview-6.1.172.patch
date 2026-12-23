@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
-index 950d69fcbf242226031128533dc4640ee7c9c4fd..90ad932d2309220780418efef5af27f1234b8eca 100644
+index 950d69fcb..90ad932d2 100644
 --- a/arch/arm64/configs/gki_defconfig
 +++ b/arch/arm64/configs/gki_defconfig
 @@ -776,3 +776,4 @@ CONFIG_KUNIT=y
@@ -8,7 +8,7 @@ index 950d69fcbf242226031128533dc4640ee7c9c4fd..90ad932d2309220780418efef5af27f1
  # CONFIG_RUNTIME_TESTING_MENU is not set
 +CONFIG_ISOLVIEW=y
 diff --git a/fs/Kconfig b/fs/Kconfig
-index 410a8f5538bec245f4adadc55e7642c9c89832db..63a1bcabfa5c1d0a825d185baf071f0a0d5182e6 100644
+index 410a8f553..63a1bcabf 100644
 --- a/fs/Kconfig
 +++ b/fs/Kconfig
 @@ -44,6 +44,8 @@ source "fs/zonefs/Kconfig"
@@ -21,7 +21,7 @@ index 410a8f5538bec245f4adadc55e7642c9c89832db..63a1bcabfa5c1d0a825d185baf071f0a
  	bool "File system based Direct Access (DAX) support"
  	depends on MMU
 diff --git a/fs/Makefile b/fs/Makefile
-index 102e4cd2bf6976c24192ed4eb9de62249f8f2968..92bb2472181c7054c3bb3b83d3fb7b907f8239b7 100644
+index 102e4cd2b..92bb24721 100644
 --- a/fs/Makefile
 +++ b/fs/Makefile
 @@ -74,6 +74,7 @@ obj-$(CONFIG_EXT4_FS)		+= ext4/
@@ -33,7 +33,7 @@ index 102e4cd2bf6976c24192ed4eb9de62249f8f2968..92bb2472181c7054c3bb3b83d3fb7b90
  obj-y				+= ramfs/
  obj-$(CONFIG_HUGETLBFS)		+= hugetlbfs/
 diff --git a/fs/erofs/inode.c b/fs/erofs/inode.c
-index 3ccb7ab58f6a5ce1846f354ac2fec1d6d870fcfd..136cadacc420925108f5acbed184e65250882ca6 100644
+index 3ccb7ab58..136cadacc 100644
 --- a/fs/erofs/inode.c
 +++ b/fs/erofs/inode.c
 @@ -348,6 +348,7 @@ struct inode *erofs_iget(struct super_block *sb, erofs_nid_t nid)
@@ -45,7 +45,7 @@ index 3ccb7ab58f6a5ce1846f354ac2fec1d6d870fcfd..136cadacc420925108f5acbed184e652
  int erofs_getattr(struct user_namespace *mnt_userns, const struct path *path,
  		  struct kstat *stat, u32 request_mask,
 diff --git a/fs/f2fs/dir.c b/fs/f2fs/dir.c
-index bde28918ec5229b122ae86f55750f5299530a13b..43fb859aba84f7c742ea9451a56e24cef2847eb0 100644
+index bde28918e..43fb859ab 100644
 --- a/fs/f2fs/dir.c
 +++ b/fs/f2fs/dir.c
 @@ -613,6 +613,40 @@ struct page *f2fs_init_inode_metadata(struct inode *inode, struct inode *dir,
@@ -91,15 +91,16 @@ index bde28918ec5229b122ae86f55750f5299530a13b..43fb859aba84f7c742ea9451a56e24ce
  	init_dent_inode(dir, inode, fname, page);
 diff --git a/fs/isolview/Kconfig b/fs/isolview/Kconfig
 new file mode 100644
-index 0000000000000000000000000000000000000000..856850116a138f646731708e790d639f7854ecfa
+index 000000000..a2e8ee253
 --- /dev/null
 +++ b/fs/isolview/Kconfig
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,13 @@
 +# SPDX-License-Identifier: GPL-2.0
 +# IsolView: Android kernel-level filesystem view isolation
 +# Copyright (C) 2026 BaoMaoCat
 +config ISOLVIEW
-+	tristate "isolview identity superblock"
++	bool "isolview identity superblock"
++	depends on 64BIT && EROFS_FS
 +	help
 +	  isolview serves the container filesystem view from a captured
 +	  node table (base) plus a per-container delta tree: the tree is
@@ -109,7 +110,7 @@ index 0000000000000000000000000000000000000000..856850116a138f646731708e790d639f
 +	  kernel. If unsure, say N.
 diff --git a/fs/isolview/Makefile b/fs/isolview/Makefile
 new file mode 100644
-index 0000000000000000000000000000000000000000..390b65bb2dd71c452c3a9275e27452492b9e46b5
+index 000000000..390b65bb2
 --- /dev/null
 +++ b/fs/isolview/Makefile
 @@ -0,0 +1,5 @@
@@ -120,10 +121,10 @@ index 0000000000000000000000000000000000000000..390b65bb2dd71c452c3a9275e2745249
 +isolview-y		:= super.o tree.o inode.o namei.o file.o delta.o xattr.o passthrough.o dyn.o space.o
 diff --git a/fs/isolview/delta.c b/fs/isolview/delta.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660e481ac95
+index 000000000..21d5f5dd3
 --- /dev/null
 +++ b/fs/isolview/delta.c
-@@ -0,0 +1,1539 @@
+@@ -0,0 +1,1647 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -309,8 +310,11 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	char *path;
 +	struct file *f;
 +
++	iso_might_sleep();
 +	/* Reuse a live binding instead of walking the path. Drop the
-+	 * delta_dget reference once dentry_open holds its own. */
++	 * delta_dget reference once dentry_open holds its own. Switch to
++	 * info->cred only when opening an already-bound delta file; new file
++	 * creation preserves the writer's ownership and fscreate label. */
 +	if (delta_backed(node)) {
 +		struct dentry *bd = delta_dget(node->obj);
 +
@@ -319,11 +323,16 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +				.mnt = be->delta_root.mnt,
 +				.dentry = bd,
 +			};
-+			struct file *f = dentry_open(&p, flags | O_NOATIME,
-+						    current_cred());
++			const struct cred *old = override_creds(info->cred);
++			/* Strip creation/O_TMPFILE flags so post-tmpfile
++			 * finish_open_simple() opens the regular file cleanly. */
++			int dflags = (flags & ~(O_TMPFILE | O_DIRECTORY |
++						O_CREAT | O_EXCL)) | O_NOATIME;
++			struct file *df = dentry_open(&p, dflags, info->cred);
 +
++			revert_creds(old);
 +			dput(bd);
-+			return f;
++			return df;
 +		}
 +	}
 +	path = iso_node_rel_dup(node);
@@ -385,23 +394,24 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +
 +static int delta_mkdir_at(struct path *root, const char *root_abs,
 +			  const char *abspath, bool plumbing,
++			  umode_t mode,
 +			  const struct cred *mounter_cred)
 +{
 +	const struct cred *old = NULL;
 +	char *parent;
 +	struct path pp;
 +	struct dentry *nd;
++	const char *leaf;
 +	char *slash;
 +	int ret;
 +
++	leaf = strrchr(abspath, '/');
++	if (!leaf)
++		return -EINVAL;
 +	parent = kstrdup(abspath, GFP_KERNEL);
 +	if (!parent)
 +		return -ENOMEM;
-+	slash = strrchr(parent, '/');
-+	if (!slash) {
-+		kfree(parent);
-+		return -EINVAL;
-+	}
++	slash = parent + (leaf - abspath);
 +	/* For a single-component absolute path such as "/x", the parent
 +	 * is "/". Passing an empty string instead leaves lookup undefined
 +	 * and produces an empty path in containment diagnostics. */
@@ -414,6 +424,12 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +		kfree(parent);
 +		return ret;
 +	}
++	ret = mnt_want_write(pp.mnt);
++	if (ret) {
++		kfree(parent);
++		path_put(&pp);
++		return ret;
++	}
 +	inode_lock(pp.dentry->d_inode);
 +	/* Create shared ancestors under mounter credentials (info->cred),
 +	 * like overlayfs creator_cred. UID 0 in the mount domain avoids
@@ -424,13 +440,13 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	 * Leave existing paths and caller-owned 0755 leaves alone. */
 +	if (plumbing && mounter_cred)
 +		old = override_creds(mounter_cred);
-+	nd = lookup_one_len(slash + 1, pp.dentry, strlen(slash + 1));
++	nd = lookup_one_len(leaf + 1, pp.dentry, strlen(leaf + 1));
 +	kfree(parent);	/* d_alloc has copied the name by now. */
 +	if (IS_ERR(nd)) {
 +		ret = PTR_ERR(nd);
 +	} else {
 +		ret = vfs_mkdir(&init_user_ns, pp.dentry->d_inode, nd,
-+				plumbing ? 01777 : 0755);
++				plumbing ? 01777 : (mode & 0777));
 +		if (ret == -EEXIST) {
 +			ret = 0;
 +		} else if (!ret && plumbing) {
@@ -451,6 +467,7 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	if (old)
 +		revert_creds(old);
 +	inode_unlock(pp.dentry->d_inode);
++	mnt_drop_write(pp.mnt);
 +	path_put(&pp);
 +	return ret;
 +}
@@ -478,7 +495,8 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 + * @self=false: prepare ancestors only for file copy-up
 + * @self=true:  include @node itself for mkdir
 + */
-+static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node, bool self)
++static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node,
++			      bool self, umode_t mode)
 +{
 +	struct isolview_backend *be = iso_backend(node);
 +	char local[128];
@@ -487,6 +505,8 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +
 +	if (!be->delta_abs)
 +		return -ENODEV;
++	if (!node->parent && !self)
++		return 0;
 +	work = iso_rel_into(node, NULL, local, sizeof(local));
 +	if (!work) {
 +		heap = iso_node_rel_dup(node);
@@ -550,7 +570,7 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +		} else if (ret == -ENOENT) {
 +			ret = delta_mkdir_at(&be->delta_root,
 +				     be->delta_root_str, acc,
-+					     !self || cut, info->cred);
++					     !self || cut, mode, info->cred);
 +			if (ret)
 +				break;
 +		} else {
@@ -612,9 +632,19 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	ret = delta_child_node(node, &pp, &d);
 +	if (ret)
 +		return ret;
++	ret = mnt_want_write(pp.mnt);
++	if (ret) {
++		dput(d);
++		path_put(&pp);
++		return ret;
++	}
 +	inode_lock(pp.dentry->d_inode);
-+	ret = vfs_unlink(&init_user_ns, pp.dentry->d_inode, d, NULL);
++	if (d->d_parent != pp.dentry || d_is_negative(d))
++		ret = -ENOENT;
++	else
++		ret = vfs_unlink(&init_user_ns, pp.dentry->d_inode, d, NULL);
 +	inode_unlock(pp.dentry->d_inode);
++	mnt_drop_write(pp.mnt);
 +	dput(d);
 +	path_put(&pp);
 +	if (!ret)
@@ -634,9 +664,19 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	ret = delta_child_node(node, &pp, &d);
 +	if (ret)
 +		return ret;
++	ret = mnt_want_write(pp.mnt);
++	if (ret) {
++		dput(d);
++		path_put(&pp);
++		return ret;
++	}
 +	inode_lock(pp.dentry->d_inode);
-+	ret = vfs_rmdir(&init_user_ns, pp.dentry->d_inode, d);
++	if (d->d_parent != pp.dentry || d_is_negative(d))
++		ret = -ENOENT;
++	else
++		ret = vfs_rmdir(&init_user_ns, pp.dentry->d_inode, d);
 +	inode_unlock(pp.dentry->d_inode);
++	mnt_drop_write(pp.mnt);
 +	dput(d);
 +	path_put(&pp);
 +	if (!ret)
@@ -658,12 +698,21 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	ret = delta_child_node(node, &pp, &d);
 +	if (ret)
 +		return ret;
++	ret = mnt_want_write(pp.mnt);
++	if (ret) {
++		dput(d);
++		path_put(&pp);
++		return ret;
++	}
 +	inode_lock(pp.dentry->d_inode);
-+	if (d_is_negative(d))
++	if (d->d_parent != pp.dentry)
++		ret = -ENOENT;
++	else if (d_is_negative(d))
 +		ret = vfs_symlink(&init_user_ns, pp.dentry->d_inode, d, symname);
 +	else
 +		ret = -EEXIST;
 +	inode_unlock(pp.dentry->d_inode);
++	mnt_drop_write(pp.mnt);
 +	if (!ret) {
 +		delta_bind_revive(info, node, d); /* Bind takes a reference. */
 +		delta_refresh(info, node);
@@ -868,16 +917,49 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 + * Move the file to (dst_parent, new_name) and rebind it to bind.
 + * The caller rekeys the same node, preserving its inode number.
 + * src_rel names the current source, or the moved target on rollback. */
++static int delta_parent_dir(struct isolview_backend *be, const char *rel,
++			    struct path *ppath, const char **leaf_out)
++{
++	char *path, *slash;
++	int n, ret;
++
++	path = kmalloc(DELTA_PATH_MAX, GFP_KERNEL);
++	if (!path)
++		return -ENOMEM;
++	n = snprintf(path, DELTA_PATH_MAX, "%s/%s", be->delta_root_str, rel);
++	if (n < 0 || n >= DELTA_PATH_MAX) {
++		kfree(path);
++		return -ENAMETOOLONG;
++	}
++	slash = strrchr(path, '/');
++	if (!slash || !slash[1]) {
++		kfree(path);
++		return -EINVAL;
++	}
++	*slash = '\0';
++	ret = delta_kern_path_dir(&be->delta_root, be->delta_root_str,
++				  path, ppath);
++	kfree(path);
++	if (!ret) {
++		const char *leaf = strrchr(rel, '/');
++
++		*leaf_out = leaf ? leaf + 1 : rel;
++	}
++	return ret;
++}
++
 +static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 +			     char *src_rel, struct iso_node *dst_parent,
 +			     const char *dst_rel, unsigned int flags)
 +{
 +	struct isolview_backend *be = iso_backend(bind);
 +	struct path op, np;
-+	struct dentry *od, *nd;
++	struct dentry *od = NULL, *nd = NULL, *trap;
++	const char *from, *to;
 +	struct renamedata rd = {};
 +	int ret;
 +
++	iso_might_sleep();
 +	if (!be->delta_abs)
 +		return -ENODEV;
 +
@@ -893,54 +975,58 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +			return ret;
 +	}
 +	if (!flags && delta_rename_parent(be, src_rel, dst_rel, &op)) {
-+		const char *from = strrchr(src_rel, '/') + 1;
-+		const char *to = strrchr(dst_rel, '/') + 1;
-+
-+		lock_rename(op.dentry, op.dentry);
-+		od = lookup_one_len(from, op.dentry, strlen(from));
-+		if (IS_ERR(od)) {
-+			ret = PTR_ERR(od);
-+			od = NULL;
-+			goto unlock_parent;
-+		}
-+		if (d_is_negative(od)) {
-+			ret = -ENOENT;
-+			goto unlock_parent;
-+		}
-+		nd = lookup_one_len(to, op.dentry, strlen(to));
-+		if (IS_ERR(nd)) {
-+			ret = PTR_ERR(nd);
-+			goto unlock_parent;
-+		}
++		from = strrchr(src_rel, '/') + 1;
++		to = strrchr(dst_rel, '/') + 1;
 +		np = op;
 +		path_get(&np);
-+		goto rename_locked;
++	} else {
++		ret = delta_mkdir_p(info, dst_parent, true);
++		if (ret)
++			return ret;
++		ret = delta_parent_dir(be, src_rel, &op, &from);
++		if (ret)
++			return ret;
++		ret = delta_parent_dir(be, dst_rel, &np, &to);
++		if (ret) {
++			path_put(&op);
++			return ret;
++		}
 +	}
 +
-+	ret = delta_mkdir_p(info, dst_parent, true);
-+	if (ret)
++	ret = mnt_want_write(op.mnt);
++	if (ret) {
++		path_put(&np);
++		path_put(&op);
 +		return ret;
-+
-+	ret = delta_child(be, src_rel, &op, &od);
-+	if (ret)
-+		return ret;
++	}
++	trap = lock_rename(np.dentry, op.dentry);
++	od = lookup_one_len(from, op.dentry, strlen(from));
++	if (IS_ERR(od)) {
++		ret = PTR_ERR(od);
++		od = NULL;
++		goto unlock_out;
++	}
 +	/* Require a source like do_renameat2. lookup_one_len may return a
 +	 * negative dentry. With two negative dentries, vfs_rename can see
 +	 * NULL == NULL and succeed, leaving bind without a source inode. */
 +	if (d_is_negative(od)) {
-+		dput(od);
-+		path_put(&op);
-+		return -ENOENT;
++		ret = -ENOENT;
++		goto unlock_out;
 +	}
-+	ret = delta_child(be, dst_rel, &np, &nd);
-+	if (ret) {
-+		dput(od);
-+		path_put(&op);
-+		return ret;
++	nd = lookup_one_len(to, np.dentry, strlen(to));
++	if (IS_ERR(nd)) {
++		ret = PTR_ERR(nd);
++		nd = NULL;
++		goto unlock_out;
 +	}
-+
-+	lock_rename(np.dentry, op.dentry);
-+rename_locked:
++	if ((flags & RENAME_EXCHANGE) && d_is_negative(nd)) {
++		ret = -ENOENT;
++		goto unlock_out;
++	}
++	if (trap == od || trap == nd) {
++		ret = -EINVAL;
++		goto unlock_out;
++	}
 +	rd.old_mnt_userns = &init_user_ns;
 +	rd.old_dir = op.dentry->d_inode;
 +	rd.old_dentry = od;
@@ -950,7 +1036,9 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	rd.delegated_inode = NULL;
 +	rd.flags = flags;
 +	ret = vfs_rename(&rd);
++unlock_out:
 +	unlock_rename(np.dentry, op.dentry);
++	mnt_drop_write(op.mnt);
 +
 +	if (!ret) {
 +		delta_bind(info, bind, od);	/* d_move moved od to the target.
@@ -960,12 +1048,6 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	dput(nd);
 +	dput(od);
 +	path_put(&np);
-+	path_put(&op);
-+	return ret;
-+
-+unlock_parent:
-+	unlock_rename(op.dentry, op.dentry);
-+	dput(od);
 +	path_put(&op);
 +	return ret;
 +}
@@ -998,12 +1080,12 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +
 +	if (!node)
 +		return;
-+	spin_lock(&node->obj->bind_lock);
++	iso_bind_lock(node->obj);
 +	if (!view_dentry->d_fsdata && real) {
 +		dget(real);
 +		view_dentry->d_fsdata = real;
 +	}
-+	spin_unlock(&node->obj->bind_lock);
++	iso_bind_unlock(node->obj);
 +}
 +
 +/* Prefer the binding captured by the open dentry, even after unlink.
@@ -1016,11 +1098,11 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	if (!node)
 +		return NULL;
 +	if (view_dentry && view_dentry->d_inode) {
-+		spin_lock(&node->obj->bind_lock);
++		iso_bind_lock(node->obj);
 +		face = view_dentry->d_fsdata;
 +		if (face)
 +			dget(face);
-+		spin_unlock(&node->obj->bind_lock);
++		iso_bind_unlock(node->obj);
 +		if (face)
 +			return face;
 +	}
@@ -1033,11 +1115,11 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +{
 +	struct dentry *d;
 +
-+	spin_lock(&obj->bind_lock);
++	iso_bind_lock(obj);
 +	d = obj->delta_d;
 +	if (d)
 +		dget(d);
-+	spin_unlock(&obj->bind_lock);
++	iso_bind_unlock(obj);
 +	return d;
 +}
 +
@@ -1058,11 +1140,11 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +		return;
 +	if (WARN_ON_ONCE(!delta_contained(iso_backend(node)->delta_root.dentry, d)))
 +		return;
-+	spin_lock(&obj->bind_lock);
++	iso_bind_lock(obj);
 +	/* Only name creation may revive a GONE node. Materializing,
 +	 * refreshing or replacing a binding cannot revive it. */
 +	if (!revive && obj->state == NODE_GONE) {
-+		spin_unlock(&obj->bind_lock);
++		iso_bind_unlock(obj);
 +		return;
 +	}
 +	/* Unlink leaves the GONE node in the tree for later name reuse.
@@ -1099,24 +1181,21 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +		obj->state = NODE_DELTA;
 +	}
 +	inode = obj->inode ? igrab(obj->inode) : NULL;
-+	spin_unlock(&obj->bind_lock);
++	iso_bind_unlock(obj);
 +	if (did_create)
 +		isolview_space_on_delta_create(info, iso_backend(node),
 +					       prev_state, prev_blocks);
 +	if (old)
 +		dput(old);
-+	/* On copy-up, flush old pages before switching the inode mapping.
-+	 * Do this outside the spinlock because filemap_invalidate_lock
-+	 * may sleep. Keep the source dentry alive through the switch. */
++	/* On copy-up, flush stale EROFS folios from inode->i_data.
++	 * Do not repoint inode->i_mapping to the backing inode: open files
++	 * delegate file->f_mapping to their pinned real file instead. */
 +	if (inode) {
 +		struct address_space *mapping = inode->i_mapping;
 +
-+		if (mapping != d->d_inode->i_mapping) {
-+			filemap_invalidate_lock(mapping);
-+			invalidate_inode_pages2(mapping);
-+			inode->i_mapping = d->d_inode->i_mapping;
-+			filemap_invalidate_unlock(mapping);
-+		}
++		filemap_invalidate_lock(mapping);
++		invalidate_inode_pages2(mapping);
++		filemap_invalidate_unlock(mapping);
 +		iput(inode);
 +	}
 +}
@@ -1131,7 +1210,7 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	u64 sectors = 0;
 +	bool killed = false;
 +
-+	spin_lock(&obj->bind_lock);
++	iso_bind_lock(obj);
 +	if (obj->nlinks <= 1) {
 +		if (obj->state != NODE_GONE) {
 +			prev_state = obj->state;
@@ -1142,7 +1221,7 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +		if (obj->inode)
 +			inode = igrab(obj->inode);
 +	}
-+	spin_unlock(&obj->bind_lock);
++	iso_bind_unlock(obj);
 +	if (killed)
 +		isolview_space_on_kill(iso_backend(node)->info,
 +				       iso_backend(node), prev_state, sectors);
@@ -1188,14 +1267,19 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +		goto out;
 +	}
 +	{
-+		u64 old_blocks = node->obj->blocks;
-+		enum node_state cur_state = iso_node_state(node);
++		u64 old_blocks, new_blocks;
++		enum node_state cur_state;
 +
++		iso_bind_lock(node->obj);
++		old_blocks = node->obj->blocks;
++		cur_state = node->obj->state;
 +		node_paint_stat(info, node, &st);
++		new_blocks = node->obj->blocks;
++		iso_bind_unlock(node->obj);
 +		if (cur_state == NODE_DELTA || cur_state == NODE_BASE_DELTA)
 +			isolview_space_account_delta_blocks(info, be,
 +							   old_blocks,
-+							   node->obj->blocks);
++							   new_blocks);
 +	}
 +	isolview_inode_sync(node);
 +	dput(d);
@@ -1308,9 +1392,9 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +		struct kstat st;
 +		struct path p;
 +
-+		inode_lock_shared(real_dir->d_inode);
++		inode_lock(real_dir->d_inode);
 +		d = lookup_one_len(sc.names[i], real_dir, strlen(sc.names[i]));
-+		inode_unlock_shared(real_dir->d_inode);
++		inode_unlock(real_dir->d_inode);
 +		if (IS_ERR(d)) {
 +			ret = PTR_ERR(d);
 +			goto out;
@@ -1378,7 +1462,7 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +			iso_label_birth(child, dirn, child->obj->inode);
 +		/* Restore the shared target for readlink and get_link. */
 +		if (S_ISLNK(in->i_mode) && !child->obj->target) {
-+			struct delayed_call done;
++			DEFINE_DELAYED_CALL(done);
 +			const char *lnk = vfs_get_link(d, &done);
 +
 +			if (!IS_ERR(lnk) && lnk) {
@@ -1460,7 +1544,7 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +
 +		if (cut)
 +			*cut = '\0';
-+		ret = delta_mkdir_at(anchor, anchor_abs, acc, true,
++		ret = delta_mkdir_at(anchor, anchor_abs, acc, true, 01777,
 +				     mounter_cred);
 +		if (ret || !cut)
 +			break;
@@ -1476,6 +1560,7 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	struct isolview_info *info = be->info;
 +	int ret;
 +
++	iso_might_sleep();
 +	if (!be->delta_abs)
 +		return 0;
 +	/* Create the scope root at delta_abs plus scope if missing. */
@@ -1511,28 +1596,22 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +struct file *delta_open(struct isolview_info *info, struct iso_node *node,
 +			int flags, umode_t mode)
 +{
-+	struct file *f;
++	/* Cred switching happens inside delta_open_impl() once the final
++	 * branch (existing binding vs new file creation) is chosen, avoiding
++	 * a double-check TOCTOU on delta_backed(node). */
++	return delta_open_impl(info, node, flags, mode);
++}
 +
-+	if (delta_backed(node)) {
-+		/* Open existing files as the mounter regardless of backing owner. */
-+		const struct cred *old = override_creds(info->cred);
-+
-+		f = delta_open_impl(info, node, flags, mode);
-+		revert_creds(old);
-+	} else {
-+		/* Create as the writer, as in delta_materialize. Preserve
-+		 * the writer's ownership and fscreate label so a remount
-+		 * can initialize view metadata from the backing kstat via
-+		 * node_paint_stat. Mounter ownership would deny later opens,
-+		 * for example on the second SharedPreferences save. */
-+		f = delta_open_impl(info, node, flags, mode);
-+	}
-+	return f;
++int delta_mkdir_p_mode(struct isolview_info *info, struct iso_node *node,
++		       bool self, umode_t mode)
++{
++	iso_might_sleep();
++	return delta_mkdir_p_impl(info, node, self, mode);
 +}
 +
 +int delta_mkdir_p(struct isolview_info *info, struct iso_node *node, bool self)
 +{
-+	return delta_mkdir_p_impl(info, node, self);
++	return delta_mkdir_p_impl(info, node, self, 0755);
 +}
 +
 +int delta_unlink(struct isolview_info *info, struct iso_node *node)
@@ -1556,32 +1635,52 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +static int delta_link_impl(struct isolview_info *info, struct iso_node *src,
 +			   struct iso_node *dst)
 +{
-+	struct path sp, dp;
++	struct path sp = {}, dp;
 +	struct dentry *sd, *dd;
 +	int ret;
 +
 +	if (!iso_backend(src)->delta_abs)
 +		return -ENODEV;
-+	ret = delta_child_node(src, &sp, &sd);
-+	if (ret)
-+		return ret;
++	if (!src->parent) {
++		sd = delta_dget(src->obj);
++		if (!sd)
++			return -ENOENT;
++	} else {
++		ret = delta_child_node(src, &sp, &sd);
++		if (ret)
++			return ret;
++	}
 +	if (d_is_negative(sd)) {
 +		dput(sd);
-+		path_put(&sp);
++		if (sp.dentry)
++			path_put(&sp);
 +		return -ENOENT;
 +	}
 +	ret = delta_child_node(dst, &dp, &dd);
 +	if (ret) {
 +		dput(sd);
-+		path_put(&sp);
++		if (sp.dentry)
++			path_put(&sp);
++		return ret;
++	}
++	ret = mnt_want_write(dp.mnt);
++	if (ret) {
++		dput(dd);
++		path_put(&dp);
++		dput(sd);
++		if (sp.dentry)
++			path_put(&sp);
 +		return ret;
 +	}
 +	inode_lock(dp.dentry->d_inode);
-+	if (d_is_negative(dd))
++	if (dd->d_parent != dp.dentry)
++		ret = -ENOENT;
++	else if (d_is_negative(dd))
 +		ret = vfs_link(sd, &init_user_ns, dp.dentry->d_inode, dd, NULL);
 +	else
 +		ret = -EEXIST;
 +	inode_unlock(dp.dentry->d_inode);
++	mnt_drop_write(dp.mnt);
 +	if (!ret) {
 +		delta_bind_revive(info, dst, dd);
 +		delta_refresh(info, dst);
@@ -1589,17 +1688,17 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +	dput(dd);
 +	path_put(&dp);
 +	dput(sd);
-+	path_put(&sp);
++	if (sp.dentry)
++		path_put(&sp);
 +	return ret;
 +}
 +
-+/* O_TMPFILE has a .tmpfile placeholder in the tree but no backing name.
++/* O_TMPFILE uses an anonymous detached node with no tree name.
 + * Call vfs_tmpfile_open directly under info->cred without a path walk. */
-+int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
-+		  umode_t mode)
++int delta_tmpfile(struct isolview_info *info, struct iso_node *parent,
++		  struct iso_node *node, umode_t mode)
 +{
 +	struct isolview_backend *be = iso_backend(node);
-+	struct iso_node *parent = node->parent ? node->parent->obj->home : NULL;
 +	struct dentry *pd;
 +	struct path pp;
 +	struct file *f;
@@ -1608,14 +1707,24 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +		return -ENODEV;
 +	if (!parent)
 +		return -ENOENT;
++	parent = parent->obj->home;
 +	/* The scan must have bound the parent before tmpfile creation. */
 +	pd = delta_dget(parent->obj);
 +	if (!pd)
 +		return -ENOENT;
 +	pp.mnt = be->delta_root.mnt;
 +	pp.dentry = pd;
-+	f = vfs_tmpfile_open(&init_user_ns, &pp, mode & 0777, O_RDWR,
-+			     info->cred);
++	{
++		int wret = mnt_want_write(pp.mnt);
++
++		if (wret) {
++			dput(pd);
++			return wret;
++		}
++	}
++	f = vfs_tmpfile_open(&init_user_ns, &pp, S_IFREG | (mode & 0777),
++			     O_RDWR, info->cred);
++	mnt_drop_write(pp.mnt);
 +	dput(pd);
 +	if (IS_ERR(f))
 +		return PTR_ERR(f);
@@ -1665,10 +1774,10 @@ index 0000000000000000000000000000000000000000..1f70e0c2501e935f230f30f033a61660
 +}
 diff --git a/fs/isolview/dyn.c b/fs/isolview/dyn.c
 new file mode 100755
-index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d525bffb3af
+index 000000000..49f102e8e
 --- /dev/null
 +++ b/fs/isolview/dyn.c
-@@ -0,0 +1,1348 @@
+@@ -0,0 +1,1392 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: dynamic telemetry content generation / view-driven synthesis (F2)
@@ -1749,6 +1858,8 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +	u64				total_ctxt;
 +	u64				total_softirq;
 +	bool				stat_inited;
++	s64				boot_btime;
++	u64				dt_rem_ns;
 +	struct iso_dyn_opp		cpu_pol[ISO_DYN_MAX_CLUSTERS];
 +	u8				cpu_to_pol[ISO_DYN_MAX_CLUSTERS];
 +	struct iso_dyn_opp		gpu;
@@ -1825,14 +1936,27 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +{
 +	struct file *f;
 +	const struct cred *old;
++	const struct path *anchor;
++	const char *rel;
 +	loff_t pos = 0;
 +	size_t got = 0;
 +	ssize_t n;
 +
 +	if (!out_buf || max_len < 2)
 +		return -EINVAL;
++	if (!strncmp(path, "/sys/", 5) && info->sys_root.dentry) {
++		anchor = &info->sys_root;
++		rel = path + 5;
++	} else if (info->real_root.dentry) {
++		anchor = &info->real_root;
++		rel = path;
++	} else {
++		return -ENOENT;
++	}
++	while (*rel == '/')
++		rel++;
 +	old = override_creds(info->cred);
-+	f = filp_open(path, O_RDONLY, 0);
++	f = file_open_root(anchor, rel, O_RDONLY, 0);
 +	if (IS_ERR(f)) {
 +		revert_creds(old);
 +		return PTR_ERR(f);
@@ -1906,7 +2030,9 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +	u32 gpu_active = 0;
 +	u32 i, j, pol, c;
 +	bool first_sample;
-+	char buf[96];
++	u64 dt_cs, total_ns;
++	pid_t *tgids = NULL;
++	char buf[160];
 +
 +	if (!st)
 +		return;
@@ -2017,6 +2143,9 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +	memcpy(st->prev, st->cur, cur_nr * sizeof(st->cur[0]));
 +	st->prev_nr = cur_nr;
 +
++	total_ns = dt_ns + st->dt_rem_ns;
++	dt_cs = div64_u64_rem(total_ns, 10ULL * NSEC_PER_MSEC, &st->dt_rem_ns);
++
 +	/* Convert per-cluster deltas into smoothed OPP frequencies. */
 +	for (pol = 0; pol < ISO_DYN_MAX_CLUSTERS; pol++) {
 +		struct iso_dyn_opp *opp = &st->cpu_pol[pol];
@@ -2041,8 +2170,7 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +				      (opp->ema_util * (opp->count - 1) + 50U) / 100U,
 +				      opp->count - 1);
 +
-+			opp->time_in_state_cs[opp->last_idx] +=
-+				div64_u64(dt_ns, 10ULL * NSEC_PER_MSEC);
++			opp->time_in_state_cs[opp->last_idx] += dt_cs;
 +			if (!first_sample && new_idx != opp->last_idx)
 +				opp->total_trans++;
 +			opp->last_idx = new_idx;
@@ -2063,7 +2191,6 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +
 +	{
 +		u32 ncpus = st->ncpus ? st->ncpus : 1U;
-+		u64 dt_cs = div64_u64(dt_ns, 10ULL * NSEC_PER_MSEC);
 +
 +		if (!st->stat_inited) {
 +			s64 up_cs = (s64)div64_u64(now, 10ULL * NSEC_PER_MSEC) +
@@ -2127,23 +2254,38 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +	st->view_swap_kb = swap_pg << (PAGE_SHIFT - 10);
 +	st->view_procs = procs;
 +
-+	/* Sleepable GPU synthesis strictly from view-local kprcs + view CPU. */
-+	for (i = 0; i < cur_nr; i++) {
-+		ssize_t rlen;
-+		u64 mem = 0;
-+
-+		snprintf(buf, sizeof(buf),
-+			 "/sys/devices/platform/%s/kprcs/%d/total_gpu_mem",
-+			 info->gpu_node, st->cur[i].tgid);
-+		rlen = iso_dyn_read_host_path(info, buf, buf, sizeof(buf));
-+		if (rlen > 0) {
-+			strim(buf);
-+			if (!kstrtou64(buf, 10, &mem)) {
-+				gpu_active++;
-+				gpu_mem_bytes += mem;
-+			}
++	/* Snapshot tgids and read host kprcs outside st->lock. */
++	if (cur_nr) {
++		tgids = kmalloc_array(cur_nr, sizeof(*tgids), GFP_KERNEL);
++		if (tgids) {
++			for (i = 0; i < cur_nr; i++)
++				tgids[i] = st->cur[i].tgid;
 +		}
 +	}
++	st->last_sample_ns = now;
++	mutex_unlock(&st->lock);
++
++	if (tgids) {
++		for (i = 0; i < cur_nr; i++) {
++			ssize_t rlen;
++			u64 mem = 0;
++
++			snprintf(buf, sizeof(buf),
++				 "/sys/devices/platform/%s/kprcs/%d/total_gpu_mem",
++				 info->gpu_node, tgids[i]);
++			rlen = iso_dyn_read_host_path(info, buf, buf, sizeof(buf));
++			if (rlen > 0) {
++				strim(buf);
++				if (!kstrtou64(buf, 10, &mem)) {
++					gpu_active++;
++					gpu_mem_bytes += mem;
++				}
++			}
++		}
++		kfree(tgids);
++	}
++
++	mutex_lock(&st->lock);
 +	{
 +		s64 mem_score = 0, mem_burst = 0, cpu_couple = 0, raw_gpu;
 +
@@ -2154,7 +2296,7 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +					  ((gpu_mem_bytes - st->prev_gpu_mem_bytes) >> 20) * 4LL,
 +					  30);
 +		if (gpu_active)
-+			cpu_couple = min_t(s64, max_cpu_util / 2U, 45);
++			cpu_couple = min_t(s64, st->max_cpu_util / 2U, 45);
 +		raw_gpu = clamp_t(s64,
 +				  mem_score + mem_burst + cpu_couple +
 +				  (s64)info->dyn.gpu_bias,
@@ -2167,8 +2309,6 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +		st->gpu.cur_freq = iso_dyn_util_to_freq(&st->gpu, st->gpu.ema_util);
 +		st->prev_gpu_mem_bytes = gpu_mem_bytes;
 +	}
-+
-+	st->last_sample_ns = now;
 +	mutex_unlock(&st->lock);
 +}
 +
@@ -2379,18 +2519,22 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +	u64 cu[ISO_DYN_MAX_CLUSTERS] = {};
 +	u64 cs[ISO_DYN_MAX_CLUSTERS] = {};
 +	u64 ci[ISO_DYN_MAX_CLUSTERS] = {};
-+	s64 btime;
++	s64 btime = 0;
 +	char *res;
 +	size_t pos = 0;
 +
 +	iso_dyn_sample_view(info);
 +	up_cs = iso_dyn_uptime_cs(info);
-+	btime = ktime_get_real_seconds() - (s64)div64_u64(up_cs, 100ULL);
-+	if (btime < 0)
-+		btime = 0;
-+
 +	if (st) {
 +		mutex_lock(&st->lock);
++		btime = st->boot_btime;
++		if (!btime) {
++			btime = ktime_get_real_seconds() -
++				(s64)div64_u64(up_cs, 100ULL);
++			if (btime < 0)
++				btime = 0;
++			st->boot_btime = btime;
++		}
 +		ncpus = st->ncpus ? st->ncpus : 1U;
 +		for (c = 0; c < ncpus; c++) {
 +			cu[c] = st->cpu_user_cs[c];
@@ -2816,11 +2960,15 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +	if (!st)
 +		return -ENOMEM;
 +	mutex_init(&st->lock);
-+	st->ncpus = clamp_t(u32, num_online_cpus(), 1U, ISO_DYN_MAX_CLUSTERS);
++	st->ncpus = clamp_t(u32, num_possible_cpus(), 1U, ISO_DYN_MAX_CLUSTERS);
 +	st->load1_x100 = 35;
 +	st->load5_x100 = 30;
 +	st->load15_x100 = 25;
 +	info->dyn.mount_ktime_ns = ktime_get_boottime_ns();
++	st->boot_btime = ktime_get_real_seconds() -
++			 (s64)div64_u64(iso_dyn_uptime_cs(info), 100ULL);
++	if (st->boot_btime < 0)
++		st->boot_btime = 0;
 +
 +	/* Cache CPU OPP tables and affected_cpus -> policy mapping once. */
 +	for (cpu = 0; cpu < ISO_DYN_MAX_CLUSTERS; cpu++) {
@@ -2999,7 +3147,7 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +		si->uptime = (long)v_up;
 +	}
 +
-+	if (cfg->mem_total_mb > 0) {
++	{
 +		struct iso_dyn_mem_stats m;
 +
 +		if (iso_dyn_compute_mem(info, &m)) {
@@ -3013,16 +3161,21 @@ index 0000000000000000000000000000000000000000..b5db94b7b705eb0298d0cfd3adec5d52
 +			si->freeswap = div64_u64(m.swap_free_kb * 1024ULL, unit);
 +		}
 +	}
++	if (cfg->state) {
++		mutex_lock(&cfg->state->lock);
++		si->procs = max_t(u32, cfg->state->view_procs, 1U);
++		mutex_unlock(&cfg->state->lock);
++	}
 +out:
 +	path_put(&root);
 +}
 +EXPORT_SYMBOL_GPL(isolview_sysinfo_adjust);
 diff --git a/fs/isolview/file.c b/fs/isolview/file.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda28dd7e830
+index 000000000..02f83124c
 --- /dev/null
 +++ b/fs/isolview/file.c
-@@ -0,0 +1,778 @@
+@@ -0,0 +1,896 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -3040,6 +3193,7 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +#include <linux/fs.h>
 +#include <linux/file.h>
 +#include <linux/falloc.h>
++#include <linux/magic.h>
 +#include <linux/slab.h>
 +#include <linux/pagemap.h>
 +#include <linux/highmem.h>
@@ -3064,6 +3218,7 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +	if (IS_ERR(real))
 +		return PTR_ERR(real);
 +	file->private_data = real;
++	file->f_mapping = real->f_mapping;
 +	delta_face_stamp(file->f_path.dentry, real->f_path.dentry);
 +	return 0;
 +}
@@ -3122,6 +3277,7 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +	if (IS_ERR(real))
 +		return PTR_ERR(real);
 +	file->private_data = real;
++	file->f_mapping = real->f_mapping;
 +	return 0;
 +}
 +
@@ -3167,6 +3323,7 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +	if (ops && ops->release)
 +		return ops->release(node, file);
 +	if (file->private_data) {
++		file->f_mapping = inode->i_mapping;
 +		fput(file->private_data);
 +		file->private_data = NULL;
 +	}
@@ -3215,6 +3372,11 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +	struct file *real = file->private_data;
 +	int ret;
 +
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(info, node);
++		if (!node)
++			return -ENOENT;
++	}
 +	if (iso_readonly(node) || node->obj->dyn_kind || !real)
 +		return -EROFS;
 +	if (!(mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_COLLAPSE_RANGE)) &&
@@ -3253,10 +3415,8 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +	 * Transfer the fwd_get or delta_dget reference to *target. The caller must
 +	 * call path_put on success.
 +	 */
-+	if (node->obj->fwd_state == FWD_LIVE && node->obj->fwd.dentry) {
-+		if (fwd_get(node->obj, target))
-+			return 0;
-+	}
++	if (fwd_get(node->obj, target))
++		return 0;
 +	{
 +		struct dentry *bd = delta_dget(node->obj);
 +
@@ -3311,8 +3471,39 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +			return ret;
 +		}
 +		if (real->f_op->write && iter_is_ubuf(iter)) {
-+			ret = real->f_op->write(real, iter->ubuf, iter->count, pos);
++			ret = real->f_op->write(real,
++						iter->ubuf + iter->iov_offset,
++						iter->count, pos);
++			if (ret > 0)
++				iov_iter_advance(iter, ret);
 +			return ret;
++		}
++		if (real->f_op->write && iter_is_iovec(iter)) {
++			ssize_t total = 0;
++
++			while (iov_iter_count(iter) > 0 && iter->nr_segs > 0) {
++				const struct iovec *iov = iter->iov;
++				size_t off = iter->iov_offset;
++				size_t len = min(iov->iov_len - off,
++						 iter->count);
++
++				if (!len) {
++					iter->iov++;
++					iter->nr_segs--;
++					iter->iov_offset = 0;
++					continue;
++				}
++				ret = real->f_op->write(real,
++							iov->iov_base + off,
++							len, pos);
++				if (ret <= 0)
++					return total ? total : ret;
++				iov_iter_advance(iter, ret);
++				total += ret;
++				if ((size_t)ret < len)
++					break;
++			}
++			return total;
 +		}
 +		return -EINVAL;
 +	}
@@ -3323,8 +3514,38 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +		*pos = kio.ki_pos;
 +		return ret;
 +	}
-+	if (real->f_op->read && iter_is_ubuf(iter))
-+		return real->f_op->read(real, iter->ubuf, iter->count, pos);
++	if (real->f_op->read && iter_is_ubuf(iter)) {
++		ret = real->f_op->read(real, iter->ubuf + iter->iov_offset,
++				       iter->count, pos);
++		if (ret > 0)
++			iov_iter_advance(iter, ret);
++		return ret;
++	}
++	if (real->f_op->read && iter_is_iovec(iter)) {
++		ssize_t total = 0;
++
++		while (iov_iter_count(iter) > 0 && iter->nr_segs > 0) {
++			const struct iovec *iov = iter->iov;
++			size_t off = iter->iov_offset;
++			size_t len = min(iov->iov_len - off, iter->count);
++
++			if (!len) {
++				iter->iov++;
++				iter->nr_segs--;
++				iter->iov_offset = 0;
++				continue;
++			}
++			ret = real->f_op->read(real, iov->iov_base + off,
++					       len, pos);
++			if (ret <= 0)
++				return total ? total : ret;
++			iov_iter_advance(iter, ret);
++			total += ret;
++			if ((size_t)ret < len)
++				break;
++		}
++		return total;
++	}
 +	return -EINVAL;
 +}
 +
@@ -3483,6 +3704,11 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +	loff_t pos = iocb->ki_pos;
 +	ssize_t done;
 +
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(info, node);
++		if (!node)
++			return -ENOENT;
++	}
 +	if (iso_readonly(node))
 +		return -EROFS;
 +	if (!real)
@@ -3510,25 +3736,41 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +static int iso_folio_finish(struct inode *inode, struct folio *folio,
 +			    struct folio *efolio)
 +{
-+	void *src, *dst;
-+	size_t n, want;
++	loff_t isize, pos;
++	size_t fsize, want, eoff, eavail, n, off;
 +
 +	if (IS_ERR(efolio))
 +		return PTR_ERR(efolio);
-+	want = folio_size(folio);
-+	if (want > inode->i_size - folio_pos(folio))
-+		want = inode->i_size - folio_pos(folio);
-+	n = folio_size(efolio);
-+	if (n > want)
-+		n = want;
-+	src = kmap_local_folio(efolio, 0);
-+	dst = kmap_local_folio(folio, 0);
-+	memcpy(dst, src, n);
-+	if (n < want)
-+		memset(dst + n, 0, want - n);
-+	kunmap_local(dst);
-+	kunmap_local(src);
++	isize = i_size_read(inode);
++	pos = folio_pos(folio);
++	fsize = folio_size(folio);
++	if (pos >= isize) {
++		folio_zero_range(folio, 0, fsize);
++		folio_put(efolio);
++		flush_dcache_folio(folio);
++		folio_mark_uptodate(folio);
++		return 0;
++	}
++	want = min_t(size_t, fsize, (size_t)(isize - pos));
++	eoff = (folio->index - efolio->index) << PAGE_SHIFT;
++	eavail = (eoff < folio_size(efolio)) ? (folio_size(efolio) - eoff) : 0;
++	n = min(want, eavail);
++	for (off = 0; off < fsize; off += PAGE_SIZE) {
++		size_t chunk = (off < n) ? min_t(size_t, PAGE_SIZE, n - off) : 0;
++		void *dst = kmap_local_folio(folio, off);
++
++		if (chunk) {
++			void *src = kmap_local_folio(efolio, eoff + off);
++
++			memcpy(dst, src, chunk);
++			kunmap_local(src);
++		}
++		if (chunk < PAGE_SIZE)
++			memset(dst + chunk, 0, PAGE_SIZE - chunk);
++		kunmap_local(dst);
++	}
 +	folio_put(efolio);
++	flush_dcache_folio(folio);
 +	folio_mark_uptodate(folio);
 +	return 0;
 +}
@@ -3614,13 +3856,12 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +static int iso_delta_mmap(struct iso_node *node, struct file *file,
 +			  struct vm_area_struct *vma)
 +{
-+	struct dentry *bd = delta_dget(node->obj);
++	struct file *real = file->private_data;
 +
-+	if (bd) {
-+		struct address_space *mapping = bd->d_inode->i_mapping;
-+
-+		dput(bd);
-+		return iso_mmap_delegated(file, vma, mapping);
++	if (real) {
++		if (file_inode(real)->i_sb->s_magic == FUSE_SUPER_MAGIC)
++			return isolview_pt_mmap(file, vma);
++		return iso_mmap_delegated(file, vma, real->f_mapping);
 +	}
 +	if (!t0_content_ro(node))
 +		return -EIO;
@@ -3640,15 +3881,14 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +static int iso_passthrough_mmap(struct iso_node *node, struct file *file,
 +				struct vm_area_struct *vma)
 +{
-+	struct path fp;
++	struct file *real = file->private_data;
 +
 +	if (node->obj->pt_rule && (node->obj->pt_rule->flags & ISO_PT_REAL_MMAP))
 +		return isolview_pt_mmap(file, vma);
-+	if (fwd_get(node->obj, &fp)) {
-+		struct address_space *mapping = fp.dentry->d_inode->i_mapping;
-+
-+		path_put(&fp);
-+		return iso_mmap_delegated(file, vma, mapping);
++	if (real) {
++		if (file_inode(real)->i_sb->s_magic == FUSE_SUPER_MAGIC)
++			return isolview_pt_mmap(file, vma);
++		return iso_mmap_delegated(file, vma, real->f_mapping);
 +	}
 +	if (!t0_content_ro(node))
 +		return -EIO;
@@ -3687,14 +3927,23 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +				   struct user_namespace *mnt_userns,
 +				   struct dentry *dentry, struct iattr *attr)
 +{
++	struct iattr newattr = *attr;
 +	struct path fp;
 +	int ret;
 +
++	newattr.ia_valid &= ~ATTR_FILE;
++	newattr.ia_file = NULL;
 +	if (!fwd_get(node->obj, &fp))
 +		return -ENOENT;
++	ret = mnt_want_write(fp.mnt);
++	if (ret) {
++		path_put(&fp);
++		return ret;
++	}
 +	inode_lock(fp.dentry->d_inode);
-+	ret = notify_change(mnt_userns, fp.dentry, attr, NULL);
++	ret = notify_change(mnt_user_ns(fp.mnt), fp.dentry, &newattr, NULL);
 +	inode_unlock(fp.dentry->d_inode);
++	mnt_drop_write(fp.mnt);
 +	path_put(&fp);
 +	return ret;
 +}
@@ -3703,28 +3952,50 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +			     struct user_namespace *mnt_userns,
 +			     struct dentry *dentry, struct iattr *attr)
 +{
++	struct iattr newattr = *attr;
++	struct vfsmount *dmnt;
++	const struct cred *old;
 +	struct dentry *dd;
 +	int ret;
 +
++	newattr.ia_valid &= ~ATTR_FILE;
++	newattr.ia_file = NULL;
 +	if (iso_node_state(node) == NODE_ABSENT)
 +		return -ENOENT;
 +	/* Reject chown to preserve the captured identity. */
-+	if ((attr->ia_valid & (ATTR_UID | ATTR_GID)) &&
++	if ((newattr.ia_valid & (ATTR_UID | ATTR_GID)) &&
 +	    node->obj->ino && node->obj->ino < ISO_INO_SYNTH_BASE)
 +		return -EPERM;
 +	if (!iso_backend(node)->delta_abs)
 +		return -ENODEV;
++	if ((newattr.ia_valid & ATTR_SIZE) &&
++	    newattr.ia_size > node->obj->size) {
++		ret = isolview_space_check_write(info, iso_backend(node),
++						 (u64)(newattr.ia_size -
++						       node->obj->size));
++		if (ret)
++			return ret;
++	}
 +	if (!delta_bound(node)) {
 +		ret = delta_materialize(info, node);
 +		if (ret)
 +			return ret;
 +	}
++	dmnt = iso_backend(node)->delta_root.mnt;
 +	dd = delta_dget_face(node, dentry);
 +	if (!dd)
 +		return -ENOENT;
++	ret = mnt_want_write(dmnt);
++	if (ret) {
++		dput(dd);
++		return ret;
++	}
++	old = override_creds(info->cred);
 +	inode_lock(dd->d_inode);
-+	ret = notify_change(mnt_userns, dd, attr, NULL);
++	ret = notify_change(&init_user_ns, dd, &newattr, NULL);
 +	inode_unlock(dd->d_inode);
++	revert_creds(old);
++	mnt_drop_write(dmnt);
 +	dput(dd);
 +	if (!ret)
 +		delta_refresh(info, node);
@@ -3803,10 +4074,10 @@ index 0000000000000000000000000000000000000000..539c3934360595910db14154eb63dda2
 +};
 diff --git a/fs/isolview/inode.c b/fs/isolview/inode.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c2242c93527
+index 000000000..ce7c118a1
 --- /dev/null
 +++ b/fs/isolview/inode.c
-@@ -0,0 +1,772 @@
+@@ -0,0 +1,863 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -3842,9 +4113,9 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	struct inode *inode = d_inode(path->dentry);
 +
 +	/* A canonical inode reached through an alias may be evicted. */
-+	spin_lock(&node->obj->bind_lock);
++	iso_bind_lock(node->obj);
 +	generic_fillattr(mnt_userns, node->obj->inode ?: inode, stat);
-+	spin_unlock(&node->obj->bind_lock);
++	iso_bind_unlock(node->obj);
 +	/* Keep all four timestamps at their captured values. */
 +	stat->atime = node->obj->atime;
 +	stat->mtime = node->obj->mtime;
@@ -3915,6 +4186,11 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	struct iso_node *node = iso_inode_node(inode);
 +	struct isolview_info *info = inode->i_sb->s_fs_info;
 +
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(info, node);
++		if (!node)
++			return -ENOENT;
++	}
 +	if (iso_readonly(node))
 +		return -EROFS;
 +
@@ -3927,7 +4203,7 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +{
 +	struct inode *inode;
 +
-+	spin_lock(&node->obj->bind_lock);
++	iso_bind_lock(node->obj);
 +	inode = node->obj->inode;
 +	if (!inode)
 +		goto out;
@@ -3942,7 +4218,7 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +		i_gid_write(inode, node->obj->gid);
 +	}
 +out:
-+	spin_unlock(&node->obj->bind_lock);
++	iso_bind_unlock(node->obj);
 +}
 +
 +/* A live filesystem may enforce policies not represented by i_mode. */
@@ -3983,7 +4259,7 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +			return ret;
 +	}
 +
-+	spin_lock(&obj->bind_lock);
++	iso_bind_lock(obj);
 +	fp = obj->fwd;
 +	live = fwd_content_live(obj);
 +	if (fp.dentry) {
@@ -3991,7 +4267,7 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +			obj->fwd_state = FWD_PERM;
 +		path_get(&fp);
 +	}
-+	spin_unlock(&obj->bind_lock);
++	iso_bind_unlock(obj);
 +
 +	if (live && !fp.dentry)
 +		return -ENOENT;
@@ -4038,29 +4314,28 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +};
 +
 +/* File attributes follow Delta or explicit live bindings only. */
-+static struct dentry *fileattr_backing(struct iso_node *node)
-+{
-+	struct dentry *bd = delta_dget(node->obj);
-+
-+	if (bd)
-+		return bd;
-+	if (node->obj->fwd_state == FWD_LIVE && node->obj->fwd.dentry)
-+		return dget(node->obj->fwd.dentry);
-+	return NULL;
-+}
-+
 +static int isolview_fileattr_get(struct dentry *dentry,
-+				struct fileattr *fa)
++				 struct fileattr *fa)
 +{
 +	struct inode *inode = d_inode(dentry);
 +	struct iso_node *node = iso_inode_node(inode);
 +	struct dentry *bd;
++	struct path fp;
 +	int ret;
 +
-+	bd = fileattr_backing(node);
++	bd = delta_dget(node->obj);
 +	if (bd) {
++		struct isolview_info *info = iso_backend(node)->info;
++		const struct cred *old = override_creds(info->cred);
++
 +		ret = vfs_fileattr_get(bd, fa);
++		revert_creds(old);
 +		dput(bd);
++		return ret;
++	}
++	if (fwd_get(node->obj, &fp)) {
++		ret = vfs_fileattr_get(fp.dentry, fa);
++		path_put(&fp);
 +		return ret;
 +	}
 +	fa->flags = 0;
@@ -4074,15 +4349,45 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +{
 +	struct inode *inode = d_inode(dentry);
 +	struct iso_node *node = iso_inode_node(inode);
++	struct isolview_info *info;
 +	struct dentry *bd;
++	struct path fp;
 +	int ret;
 +
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(iso_backend(node)->info, node);
++		if (!node)
++			return -ENOENT;
++	}
 +	if (iso_readonly(node))
 +		return -EROFS;
-+	bd = fileattr_backing(node);
++	info = iso_backend(node)->info;
++	bd = delta_dget(node->obj);
 +	if (bd) {
-+		ret = vfs_fileattr_set(mnt_userns, bd, fa);
++		struct vfsmount *dmnt = iso_backend(node)->delta_root.mnt;
++		const struct cred *old;
++
++		ret = mnt_want_write(dmnt);
++		if (ret) {
++			dput(bd);
++			return ret;
++		}
++		old = override_creds(info->cred);
++		ret = vfs_fileattr_set(&init_user_ns, bd, fa);
++		revert_creds(old);
++		mnt_drop_write(dmnt);
 +		dput(bd);
++		return ret;
++	}
++	if (fwd_get(node->obj, &fp)) {
++		ret = mnt_want_write(fp.mnt);
++		if (ret) {
++			path_put(&fp);
++			return ret;
++		}
++		ret = vfs_fileattr_set(mnt_user_ns(fp.mnt), fp.dentry, fa);
++		mnt_drop_write(fp.mnt);
++		path_put(&fp);
 +		return ret;
 +	}
 +	return -EOPNOTSUPP;
@@ -4115,9 +4420,45 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	.fileattr_set	= isolview_fileattr_set,
 +};
 +
++static char *iso_target_dup(struct iso_object *obj)
++{
++	size_t len;
++	char *buf;
++
++	for (;;) {
++		iso_bind_lock(obj);
++		if (!obj->target) {
++			iso_bind_unlock(obj);
++			return NULL;
++		}
++		len = strlen(obj->target) + 1;
++		iso_bind_unlock(obj);
++
++		buf = kmalloc(len, GFP_KERNEL);
++		if (!buf)
++			return NULL;
++
++		iso_bind_lock(obj);
++		if (!obj->target) {
++			iso_bind_unlock(obj);
++			kfree(buf);
++			return NULL;
++		}
++		if (strlen(obj->target) + 1 <= len) {
++			memcpy(buf, obj->target, strlen(obj->target) + 1);
++			iso_bind_unlock(obj);
++			return buf;
++		}
++		iso_bind_unlock(obj);
++		kfree(buf);
++	}
++}
++
 +static const char *iso_link_target(struct iso_node *node,
 +				   struct delayed_call *done)
 +{
++	char *copy;
++
 +	if (iso_backend(node)->live_root.dentry && !strcmp(iso_backend(node)->scope, "/proc")) {
 +		char *name;
 +		pid_t tgid, tid;
@@ -4147,7 +4488,11 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +		}
 +	}
 +	/* Propagate the error instead of returning an empty link target. */
-+	return node->obj->target ? node->obj->target : ERR_PTR(-ENOENT);
++	copy = iso_target_dup(node->obj);
++	if (!copy)
++		return ERR_PTR(-ENOENT);
++	set_delayed_call(done, kfree_link, copy);
++	return copy;
 +}
 +
 +static const char *isolview_get_link(struct dentry *dentry, struct inode *inode,
@@ -4167,10 +4512,28 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +		if (!fwd_get(node->obj, &fp))
 +			return ERR_PTR(-ENOENT);
 +		real = d_inode(fp.dentry);
-+		if (real && real->i_op->get_link)
-+			target = real->i_op->get_link(fp.dentry, real, done);
-+		else
++		if (real && real->i_op->get_link) {
++			DEFINE_DELAYED_CALL(inner_done);
++
++			target = real->i_op->get_link(fp.dentry, real,
++						      &inner_done);
++			if (!IS_ERR_OR_NULL(target)) {
++				char *copy = kstrdup(target, GFP_KERNEL);
++
++				do_delayed_call(&inner_done);
++				if (!copy) {
++					target = ERR_PTR(-ENOMEM);
++				} else {
++					set_delayed_call(done, kfree_link,
++							 copy);
++					target = copy;
++				}
++			} else {
++				do_delayed_call(&inner_done);
++			}
++		} else {
 +			target = ERR_PTR(-EINVAL);
++		}
 +		path_put(&fp);
 +		return target;
 +	}
@@ -4306,16 +4669,26 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	 * LSM hook as procfs pid_update_inode to apply the current task context. */
 +	{
 +		struct path fp;
++		int valid = 1;
 +
 +		if (fwd_get(node->obj, &fp)) {
 +			if (fp.dentry->d_inode)
 +				security_task_to_inode(task,
 +						       fp.dentry->d_inode);
++			if (!iso_node_is_pid_dir(node)) {
++				if (d_unhashed(fp.dentry))
++					valid = 0;
++				else if (fp.dentry->d_flags & DCACHE_OP_REVALIDATE)
++					valid = fp.dentry->d_op->d_revalidate(
++						fp.dentry, flags);
++			}
 +			path_put(&fp);
++		} else if (!iso_node_is_pid_dir(node)) {
++			valid = 0;
 +		}
++		put_task_struct(task);
++		return valid;
 +	}
-+	put_task_struct(task);
-+	return 1;
 +}
 +
 +static void isolview_d_release(struct dentry *dentry)
@@ -4379,7 +4752,7 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	struct dentry *dead = NULL;
 +
 +	if (obj) {
-+		spin_lock(&obj->bind_lock);
++		iso_bind_lock(obj);
 +		/* An old fd must never detach a newly created generation. */
 +		if (obj->inode == inode) {
 +			obj->inode = NULL;
@@ -4388,7 +4761,7 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +				obj->delta_d = NULL;
 +			}
 +		}
-+		spin_unlock(&obj->bind_lock);
++		iso_bind_unlock(obj);
 +	}
 +	truncate_inode_pages_final(&inode->i_data);
 +	clear_inode(inode);
@@ -4428,7 +4801,9 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	node = iso_inode_node(inode);
 +	if (!node || !fwd_get(node->obj, &fp))
 +		return NULL;
-+	real = igrab(d_backing_inode(fp.dentry));
++	real = d_backing_inode(fp.dentry);
++	if (real)
++		real = igrab(real);
 +	path_put(&fp);
 +	return real;
 +}
@@ -4450,14 +4825,14 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	if (!node->obj->face_inst) {
 +		struct isolview_info *info = iso_backend(node)->info;
 +
-+		spin_lock(&info->tree_lock);
++		iso_tree_lock(info);
 +		node->obj->inode_count++;
-+		spin_unlock(&info->tree_lock);
++		iso_tree_unlock(info);
 +	}
-+	spin_lock(&node->obj->bind_lock);
++	iso_bind_lock(node->obj);
 +	if (node->obj->ino == inode->i_ino)
 +		node->obj->inode = inode;
-+	spin_unlock(&node->obj->bind_lock);
++	iso_bind_unlock(node->obj);
 +
 +	if (S_ISDIR(node->obj->mode)) {
 +		inode->i_op = &isolview_dir_inode_ops;
@@ -4478,25 +4853,11 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	} else {
 +		inode->i_op = &isolview_file_inode_ops;
 +		inode->i_fop = &isolview_file_ops;
-+		/* Delta and forwarded files share the backing page cache.
-+		 * Never expose i_mapping->host to userspace. Pin the source
-+		 * dentry while sampling its mapping. */
-+		{
-+			struct dentry *bd = delta_dget(node->obj);
-+			struct path fp;
-+
-+			if (bd) {
-+				inode->i_mapping =
-+					bd->d_inode->i_mapping;
-+				dput(bd);
-+			} else if (fwd_get(node->obj, &fp)) {
-+				inode->i_mapping =
-+					fp.dentry->d_inode->i_mapping;
-+				path_put(&fp);
-+			} else {
-+				inode->i_mapping->a_ops = &isolview_a_ops;
-+			}
-+		}
++		/* Keep inode->i_mapping pointing to &inode->i_data for the
++		 * entire inode lifetime. Never alias a backing inode's
++		 * i_mapping without pinning it; open files delegate
++		 * file->f_mapping to their own pinned real file instead. */
++		inode->i_mapping->a_ops = &isolview_a_ops;
 +	}
 +}
 +
@@ -4506,7 +4867,8 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	struct inode *inode;
 +	unsigned long hashval;
 +
-+	spin_lock(&key.obj->bind_lock);
++	iso_might_sleep();
++	iso_bind_lock(key.obj);
 +	if (!key.obj->ino) {
 +		struct isolview_info *info = sb->s_fs_info;
 +
@@ -4518,7 +4880,7 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +	 * for the hash, comparison and insertion.
 +	 */
 +	key.ino = key.obj->ino;
-+	spin_unlock(&key.obj->bind_lock);
++	iso_bind_unlock(key.obj);
 +	hashval = (unsigned long)key.obj ^ hash_64(key.ino, 32);
 +	inode = iget5_locked(sb, hashval, isolview_iget_test,
 +			     isolview_iget_set, &key);
@@ -4581,10 +4943,10 @@ index 0000000000000000000000000000000000000000..84b358a06b3eb03605f015ccea587c22
 +}
 diff --git a/fs/isolview/isolview.h b/fs/isolview/isolview.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50b3cc88d3
+index 000000000..24973a497
 --- /dev/null
 +++ b/fs/isolview/isolview.h
-@@ -0,0 +1,764 @@
+@@ -0,0 +1,832 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -4601,6 +4963,9 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +#include <linux/list.h>
 +#include <linux/rbtree.h>
 +#include <linux/spinlock.h>
++#include <linux/percpu.h>
++#include <linux/preempt.h>
++#include <linux/rcupdate.h>
 +#include <linux/string.h>
 +
 +/*
@@ -4807,11 +5172,13 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +	dev_t			dev;	/* Real device from mountinfo field 3.
 +					 * Fall back to the M row without a devmap. */
 +	enum node_state		state;	/* Authoritative state during this mount. */
-+	/* bind_lock guards delta_d, state and fwd. Binding, unbinding and
-+	 * node_kill update pointers and state together. Readers take references
-+	 * via delta_dget or fwd_get. Take the VFS directory lock first and
-+	 * never nest with tree_lock. Only dget is safe under the spinlock.
-+	 * Run dput and path_put after unlocking as both can sleep. */
++	/* bind_lock guards delta_d, state, fwd, label, label_src and target.
++	 * Binding, unbinding, label/target updates and node_kill update
++	 * pointers and state together. Readers take references via delta_dget,
++	 * fwd_get or iso_label_dup. Lock order:
++	 *   VFS dir inode_lock -> info->tree_lock -> obj->bind_lock.
++	 * Never nest bind_lock -> tree_lock. Only dget/memcpy is safe under
++	 * spinlocks. Run dput, path_put and kfree after unlocking. */
 +	spinlock_t		bind_lock;
 +	struct dentry		*delta_d;	/* Referenced backing dentry. */
 +	char			*target;/* symlink target or NULL */
@@ -4875,19 +5242,19 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +
 +static inline bool fwd_is_live(const struct iso_object *obj)
 +{
-+	return obj->fwd_state == FWD_LIVE;
++	return READ_ONCE(obj->fwd_state) == FWD_LIVE;
 +}
 +
 +/* Only FWD_LIVE forwards content. FWD_ALIAS delegates permission checks
 + * only. Use the canonical node for data and listings to keep reads in view. */
 +static inline bool fwd_content_live(const struct iso_object *obj)
 +{
-+	return obj->fwd_state == FWD_LIVE;
++	return READ_ONCE(obj->fwd_state) == FWD_LIVE;
 +}
 +
 +static inline bool fwd_is_bound(const struct iso_object *obj)
 +{
-+	return obj->fwd.dentry != NULL;
++	return READ_ONCE(obj->fwd.dentry) != NULL;
 +}
 +
 +/* Keep T0 name and content protection separate.
@@ -4901,14 +5268,16 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 + * delta layer even though their names remain immutable. */
 +static inline bool t0_name_immutable(struct iso_node *node)
 +{
-+	return node->obj->state == NODE_BASE ||
-+	       node->obj->state == NODE_BASE_DELTA;
++	enum node_state st = READ_ONCE(node->obj->state);
++
++	return st == NODE_BASE || st == NODE_BASE_DELTA;
 +}
 +
 +static inline bool t0_content_ro(struct iso_node *node)
 +{
-+	return node->obj->nid != 0 || node->obj->baseline ||
-+	       node->obj->dyn_kind != ISO_DYN_NONE;
++	return READ_ONCE(node->obj->nid) != 0 ||
++	       READ_ONCE(node->obj->baseline) ||
++	       READ_ONCE(node->obj->dyn_kind) != ISO_DYN_NONE;
 +}
 +
 +/* Store the object (the iget key) in i_private for the inode lifetime.
@@ -4923,7 +5292,7 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +{
 +	struct iso_object *obj = inode->i_private;
 +
-+	return obj ? obj->home : NULL;
++	return obj ? READ_ONCE(obj->home) : NULL;
 +}
 +
 +
@@ -4993,7 +5362,7 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +	 * filesystem must serialize its own changes.
 +	 *   - Only change tree/list pointers and call kfree under the lock.
 +	 *     Allocate and run iso_obj_free (path_put/dput) outside it.
-+	 *   - Always take the VFS directory lock before tree_lock.
++	 *   - Lock order: VFS dir inode_lock -> info->tree_lock -> obj->bind_lock.
 +	 *   - Single-threaded fill_super and put_super after shrink and
 +	 *     eviction need no locking. */
 +	spinlock_t		tree_lock;
@@ -5008,6 +5377,8 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +	const struct cred	*cred;	  /* Mounter credentials for backing I/O. */
 +	struct path		real_root; /* Real root pinned at mount for quota
 +					    * lookup of captured files. */
++	struct path		sys_root;  /* Host /sys pinned at mount (survives
++					    * MNT_DETACH of old root). */
 +	struct isolview_face	*faces;		/* serve_pass basename to node map. */
 +	int			n_faces;
 +	struct isolview_res	*res;
@@ -5042,6 +5413,51 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +	unsigned int		nr_backends;
 +	struct isolview_backend	backends[];
 +};
++
++/* Pure in-module lock-order and atomic-sleep guards (KMI-safe). */
++DECLARE_PER_CPU(int, iso_tree_depth);
++DECLARE_PER_CPU(int, iso_bind_depth);
++
++static inline void iso_tree_lock(struct isolview_info *info)
++{
++	preempt_disable();
++	WARN_ON_ONCE(__this_cpu_read(iso_bind_depth) > 0);
++	WARN_ON_ONCE(__this_cpu_read(iso_tree_depth) > 0);
++	preempt_enable();
++	spin_lock(&info->tree_lock);
++	__this_cpu_inc(iso_tree_depth);
++}
++
++static inline void iso_tree_unlock(struct isolview_info *info)
++{
++	WARN_ON_ONCE(__this_cpu_read(iso_tree_depth) <= 0);
++	__this_cpu_dec(iso_tree_depth);
++	spin_unlock(&info->tree_lock);
++}
++
++static inline void iso_bind_lock(struct iso_object *obj)
++{
++	preempt_disable();
++	WARN_ON_ONCE(__this_cpu_read(iso_bind_depth) > 0);
++	preempt_enable();
++	spin_lock(&obj->bind_lock);
++	__this_cpu_inc(iso_bind_depth);
++}
++
++static inline void iso_bind_unlock(struct iso_object *obj)
++{
++	WARN_ON_ONCE(__this_cpu_read(iso_bind_depth) <= 0);
++	__this_cpu_dec(iso_bind_depth);
++	spin_unlock(&obj->bind_lock);
++}
++
++static inline void iso_might_sleep(void)
++{
++	WARN_ON_ONCE(in_atomic() || irqs_disabled() || rcu_preempt_depth());
++}
++
++int isolview_cache_init(void);
++void isolview_cache_destroy(void);
 +
 +/* Legacy mount options describe exactly one region. */
 +static inline struct isolview_backend *iso_primary(struct isolview_info *info)
@@ -5118,7 +5534,13 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +				    pid_t fwd_pid, u64 face_start);
 +struct iso_node *iso_transient_acquire(struct iso_node *parent,
 +				       const char *name,
-+				       const struct path *real);
++				       struct path *real,
++				       struct kstat *st,
++				       const struct iso_pt_rule *rule,
++				       u8 depth, bool readonly,
++				       pid_t fwd_pid, u64 face_start);
++struct iso_node *iso_pid_acquire(struct iso_node *parent, const char *name,
++				 u64 start_time);
 +int iso_iterate_live(struct iso_node *dir, struct file *real,
 +		     struct dir_context *ctx);
 +int isolview_snapshot_load(struct isolview_info *info, const char *mntinfo,
@@ -5150,6 +5572,7 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +			   unsigned int, struct path *);
 +char *iso_rel_join(struct iso_node *parent, const char *name);
 +struct iso_node *iso_node_attach(struct iso_node *parent, const char *name);
++struct iso_node *iso_node_alloc_detached(struct iso_node *parent);
 +int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 +		   const char *new_name);
 +void iso_name_dead(struct iso_node *node, bool keep_in_tree);
@@ -5280,14 +5703,16 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +struct file *delta_open(struct isolview_info *info, struct iso_node *node,
 +			int flags, umode_t mode);
 +int delta_mkdir_p(struct isolview_info *info, struct iso_node *node, bool self);
++int delta_mkdir_p_mode(struct isolview_info *info, struct iso_node *node,
++		       bool self, umode_t mode);
 +int delta_unlink(struct isolview_info *info, struct iso_node *node);
 +int delta_rmdir(struct isolview_info *info, struct iso_node *node);
 +int delta_link(struct isolview_info *info, struct iso_node *src,
 +	       struct iso_node *dst);
 +int delta_symlink(struct isolview_info *info, struct iso_node *node,
 +		  const char *symname);
-+int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
-+		  umode_t mode);
++int delta_tmpfile(struct isolview_info *info, struct iso_node *parent,
++		  struct iso_node *node, umode_t mode);
 +int delta_rename(struct isolview_info *info, struct iso_node *bind,
 +		 char *src_rel, struct iso_node *dst_parent,
 +		 const char *dst_rel, unsigned int flags);
@@ -5300,21 +5725,24 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +/* Live forwarding or a state other than ABSENT or GONE implies existence. */
 +static inline bool node_exists(struct iso_node *s)
 +{
-+	return s->obj->fwd_state == FWD_LIVE ||
-+	       (s->obj->state != NODE_ABSENT && s->obj->state != NODE_GONE);
++	enum node_state st = READ_ONCE(s->obj->state);
++
++	return READ_ONCE(s->obj->fwd_state) == FWD_LIVE ||
++	       (st != NODE_ABSENT && st != NODE_GONE);
 +}
 +
 +/* GONE may retain a binding but cannot be materialized again. */
 +static inline bool delta_backed(struct iso_node *s)
 +{
-+	return s->obj->state == NODE_DELTA ||
-+	       s->obj->state == NODE_BASE_DELTA;
++	enum node_state st = READ_ONCE(s->obj->state);
++
++	return st == NODE_DELTA || st == NODE_BASE_DELTA;
 +}
 +
 +/* Refresh and forwarding can use delta_d even after unlink. */
 +static inline bool delta_bound(struct iso_node *s)
 +{
-+	return s->obj->delta_d != NULL;
++	return READ_ONCE(s->obj->delta_d) != NULL;
 +}
 +
 +/* Sample state under the same lock as delta_dget before making decisions. */
@@ -5322,9 +5750,9 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +{
 +	enum node_state st;
 +
-+	spin_lock(&s->obj->bind_lock);
++	iso_bind_lock(s->obj);
 +	st = s->obj->state;
-+	spin_unlock(&s->obj->bind_lock);
++	iso_bind_unlock(s->obj);
 +	return st;
 +}
 +/* Materialization, mount reconciliation, mutation refresh and inode sync. */
@@ -5345,16 +5773,18 @@ index 0000000000000000000000000000000000000000..ac8078fbcb4c72bf142f68fb0cc9be50
 +bool iso_label_take(struct iso_node *node, char *owned,
 +		    enum iso_label_src src);
 +void iso_label_clear(struct iso_node *node);
++bool iso_label_has(struct iso_object *obj);
++char *iso_label_dup(struct iso_object *obj);
 +void iso_label_birth(struct iso_node *node, struct iso_node *parent,
 +		     struct inode *inode);
 +
 +#endif /* _FS_ISOLVIEW_H */
 diff --git a/fs/isolview/namei.c b/fs/isolview/namei.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb208d650f
+index 000000000..4fbcc131c
 --- /dev/null
 +++ b/fs/isolview/namei.c
-@@ -0,0 +1,1671 @@
+@@ -0,0 +1,1879 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -5371,7 +5801,6 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 + */
 +#include <linux/fs.h>
 +#include <linux/fs_types.h>
-+#include <linux/fs_struct.h>
 +#include <linux/mount.h>
 +#include <linux/file.h>
 +#include <linux/falloc.h>
@@ -5389,8 +5818,6 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +#include <linux/nsproxy.h>
 +
 +#include "isolview.h"
-+
-+extern struct vfsmount *lookup_mnt(const struct path *path);
 +
 +/*
 + * Refresh live fields from the delta backing file. Snapshot entries retain their
@@ -5415,11 +5842,12 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		node->obj->gid = from_kgid(&init_user_ns, st->gid);
 +	} else if (node->obj->ino >= ISO_INO_SYNTH_BASE) {
 +		/*
-+		 * Refresh ownership after chown only for delta entries. Captured
-+		 * identities stay fixed.
++		 * Refresh ownership and nlink after chown/link/unlink only for
++		 * delta entries. Captured identities stay fixed.
 +		 */
 +		node->obj->uid = from_kuid(&init_user_ns, st->uid);
 +		node->obj->gid = from_kgid(&init_user_ns, st->gid);
++		node->obj->nlink = st->nlink;
 +	}
 +}
 +
@@ -5461,10 +5889,12 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +{
 +	struct iso_object *obj = node->obj;
 +	struct path old;
++	struct inode *inode = NULL;
 +	bool put = false;
 +
++	iso_might_sleep();
 +	/* Clear pointers under lock, then call path_put outside it as it may sleep. */
-+	spin_lock(&obj->bind_lock);
++	iso_bind_lock(obj);
 +	/* A non-NULL fwd.dentry owns a reference even for permission-only bindings. */
 +	if (obj->fwd.dentry) {
 +		old = obj->fwd;
@@ -5472,17 +5902,28 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		obj->fwd.dentry = NULL;
 +		obj->fwd.mnt = NULL;
 +		obj->fwd_state = FWD_NONE;
++		if (obj->inode && !obj->delta_d)
++			inode = igrab(obj->inode);
 +		put = true;
 +	}
-+	spin_unlock(&obj->bind_lock);
-+	if (put)
++	iso_bind_unlock(obj);
++	if (put) {
++		if (inode) {
++			if (old.dentry->d_inode &&
++			    inode->i_mapping == old.dentry->d_inode->i_mapping) {
++				inode->i_data.a_ops = &isolview_a_ops;
++				WRITE_ONCE(inode->i_mapping, &inode->i_data);
++			}
++			iput(inode);
++		}
 +		path_put(&old);
++	}
 +}
 +
 +/* Pin the binding under lock. Return false if unbound. On success the caller must call path_put. */
 +bool fwd_get(struct iso_object *obj, struct path *out)
 +{
-+	spin_lock(&obj->bind_lock);
++	iso_bind_lock(obj);
 +	/*
 +	 * Only LIVE and ALIAS permit content access, including i_mapping delegation
 +	 * at iget or mmap. Permission-only bindings must keep snapshot contents
@@ -5491,10 +5932,10 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	if (fwd_content_live(obj) && obj->fwd.dentry) {
 +		*out = obj->fwd;
 +		path_get(out);
-+		spin_unlock(&obj->bind_lock);
++		iso_bind_unlock(obj);
 +		return true;
 +	}
-+	spin_unlock(&obj->bind_lock);
++	iso_bind_unlock(obj);
 +	return false;
 +}
 +
@@ -5662,9 +6103,12 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	dst->obj->amask = canon->obj->amask;
 +	dst->obj->rdev_major = canon->obj->rdev_major;
 +	dst->obj->rdev_minor = canon->obj->rdev_minor;
-+	if (canon->obj->label)
-+		iso_label_take(dst, kstrdup(canon->obj->label, GFP_KERNEL),
-+			       ISO_LABEL_LIVE);
++	{
++		char *lbl = iso_label_dup(canon->obj);
++
++		if (lbl)
++			iso_label_take(dst, lbl, ISO_LABEL_LIVE);
++	}
 +}
 +
 +struct dentry *isolview_lookup(struct inode *dir, struct dentry *dentry,
@@ -5718,28 +6162,13 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		if (kstrtoint(dentry->d_name.name, 10, &tgid))
 +			tgid = 0;
 +		/*
-+		 * Derive identity from the task used by readdir. Host hidepid and
-+		 * SELinux checks may deny a live lookup for a listed PID.
++		 * Acquire with a temporary lookup pin (inode_count++) so
++		 * concurrent evict_inode cannot reclaim the node before
++		 * isolview_iget() finishes. PID reuse detaches the old node
++		 * cleanly via iso_pid_acquire().
 +		 */
-+		/* A reused PID must not inherit the old task's pinned subtree.
-+		 * Only detach its name; open files retain the old objects until
-+		 * teardown. Parallel same-name lookups are serialized by VFS.
-+		 */
-+		node = iso_node_find(parent, dentry->d_name.name);
-+		if (node) {
-+			spin_lock(&info->tree_lock);
-+			if (RB_EMPTY_NODE(&node->rb)) {
-+				node = NULL;
-+			} else if (node->obj->fwd_pid &&
-+				   node->obj->face_start != t->start_time) {
-+				rb_erase(&node->rb, &parent->obj->children);
-+				RB_CLEAR_NODE(&node->rb);
-+				node = NULL;
-+			}
-+			spin_unlock(&info->tree_lock);
-+		}
-+		if (!node)
-+			node = iso_node_attach(parent, dentry->d_name.name);
++		node = iso_pid_acquire(parent, dentry->d_name.name,
++				       t->start_time);
 +		if (!node) {
 +			put_task_struct(t);
 +			return ERR_PTR(-ENOMEM);
@@ -5757,33 +6186,47 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		 * label with the /proc root label to avoid that denial.
 +		 */
 +		if (!fwd_bind_live(node)) {
-+			struct inode *ri = node->obj->fwd.dentry->d_inode;
++			struct path fp = {};
 +
-+			if (ri) {
-+				node_paint_label_live(node, ri);
-+				spin_lock(&node->obj->bind_lock);
-+				node->obj->fwd_state = FWD_LIVE;
-+				spin_unlock(&node->obj->bind_lock);
-+			} else {
-+				fwd_unbind(node);
++			iso_bind_lock(node->obj);
++			if (node->obj->fwd.dentry) {
++				fp = node->obj->fwd;
++				path_get(&fp);
++			}
++			iso_bind_unlock(node->obj);
++			if (fp.dentry) {
++				struct inode *ri = d_inode(fp.dentry);
++
++				if (ri) {
++					node_paint_label_live(node, ri);
++					iso_bind_lock(node->obj);
++					node->obj->fwd_state = FWD_LIVE;
++					iso_bind_unlock(node->obj);
++				} else {
++					fwd_unbind(node);
++				}
++				path_put(&fp);
 +			}
 +		}
 +		/*
 +		 * If binding fails, inherit the /proc label instead of leaving the
 +		 * node unlabeled.
 +		 */
-+		if (!node->obj->label)
-+			iso_label_take(node,
-+				       kstrdup(parent->obj->label, GFP_KERNEL),
-+				       ISO_LABEL_LIVE);
++		if (!iso_label_has(node->obj)) {
++			char *lbl = iso_label_dup(parent->obj);
++
++			if (lbl)
++				iso_label_take(node, lbl, ISO_LABEL_LIVE);
++		}
 +		/* Override live identity with task metadata but keep the label. */
 +		node_paint_from_task(node, t, tgid);
-+		spin_lock(&node->obj->bind_lock);
++		iso_bind_lock(node->obj);
 +		node->obj->face_start = t->start_time;
 +		node->obj->fwd_pid = tgid;
-+		spin_unlock(&node->obj->bind_lock);
++		iso_bind_unlock(node->obj);
 +		put_task_struct(t);
 +		inode = isolview_iget(dentry->d_sb, node);
++		iso_obj_put_inode(node->obj);
 +		if (IS_ERR(inode))
 +			return ERR_CAST(inode);
 +		d_add(dentry, inode);
@@ -5845,10 +6288,20 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		node = iso_node_find(parent, dentry->d_name.name);
 +		if (node && node->obj->state == NODE_GONE)
 +			return ERR_PTR(-ENOENT);
-+		if (node && (delta_backed(node) || node->obj->baseline))
++		if (node && (delta_backed(node) || node->obj->baseline ||
++			     node->obj->dyn_kind != ISO_DYN_NONE))
 +			goto hit;
 +
-+		return fwd_lookup(dentry, &parent->obj->fwd, parent);
++		{
++			struct path pfp;
++			struct dentry *res;
++
++			if (!fwd_get(parent->obj, &pfp))
++				return ERR_PTR(-ENOENT);
++			res = fwd_lookup(dentry, &pfp, parent);
++			path_put(&pfp);
++			return res;
++		}
 +	}
 +	node = iso_node_find(parent, dentry->d_name.name);
 +	if (!node)
@@ -5868,35 +6321,20 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	inode = isolview_iget(dir->i_sb, node);
 +	if (IS_ERR(inode))
 +		return ERR_CAST(inode);
-+	/*
-+	 * Defer to an existing bind mount. Return its root so child lookups use the
-+	 * mounted filesystem.
-+	 */
-+	if (d_mountpoint(dentry)) {
-+		struct path p;
-+
-+		p.mnt = current->fs->pwd.mnt;
-+		p.dentry = dentry;
-+		{
-+			struct vfsmount *m = lookup_mnt(&p);
-+
-+			if (m) {
-+				struct dentry *root = m->mnt_root;
-+
-+				mntput(m);
-+				iput(inode);
-+				d_drop(dentry);
-+				dget(root);
-+				return root;
-+			}
-+		}
-+	}
 +	d_add(dentry, inode);
 +	return NULL;
 +try_fwd:
 +	/* Continue forwarding names under live subtrees such as /proc/<pid>. */
-+	if (parent->obj->fwd_state == FWD_LIVE)
-+		return fwd_lookup(dentry, &parent->obj->fwd, parent);
++	if (parent->obj->fwd_state == FWD_LIVE) {
++		struct path pfp;
++		struct dentry *res;
++
++		if (!fwd_get(parent->obj, &pfp))
++			return ERR_PTR(-ENOENT);
++		res = fwd_lookup(dentry, &pfp, parent);
++		path_put(&pfp);
++		return res;
++	}
 +	/*
 +	 * Create FWD_ALIAS only for a normalized match in the view. Host-only names
 +	 * return ENOENT. Use the raw name for permission checks and the canonical
@@ -5918,11 +6356,11 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +				 * use generic permission checks.
 +				 */
 +				fwd_bind_live(n2);
-+				spin_lock(&n2->obj->bind_lock);
++				iso_bind_lock(n2->obj);
 +				if (n2->obj->fwd_state == FWD_NONE ||
 +				    n2->obj->fwd_state == FWD_DEAD)
 +					n2->obj->fwd_state = FWD_ALIAS;
-+				spin_unlock(&n2->obj->bind_lock);
++				iso_bind_unlock(n2->obj);
 +				node = n2;
 +				goto hit;
 +			}
@@ -5979,10 +6417,10 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	}
 +	fput(f);
 +	if (is_new) {
-+		spin_lock(&info->tree_lock);
++		iso_tree_lock(info);
 +		node->obj->private_leaf = !parent->obj->alias_exposed &&
 +					  parent->obj->inode_count == 1;
-+		spin_unlock(&info->tree_lock);
++		iso_tree_unlock(info);
 +	}
 +	node_paint_creator(node);
 +	inode = isolview_iget(dir->i_sb, node);
@@ -6031,7 +6469,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +			return -ENOMEM;
 +		is_new = true;
 +	}
-+	ret = delta_mkdir_p(info, node, true);
++	ret = delta_mkdir_p_mode(info, node, true, mode & 0777);
 +	if (ret)
 +		goto out_drop;
 +	/*
@@ -6081,8 +6519,21 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	if (iso_readonly(node) || t0_name_immutable(node))
 +		return -EROFS;
 +	switch (node->obj->state) {
-+	case NODE_DELTA:
-+		return delta_unlink(info, node);
++	case NODE_DELTA: {
++		struct iso_object *obj = node->obj;
++		struct inode *inode = d_inode(dentry);
++		int ret = delta_unlink(info, node);
++
++		if (!ret) {
++			if (inode && inode->i_nlink > 0)
++				drop_nlink(inode);
++			iso_bind_lock(obj);
++			if (obj->nlink > 0)
++				obj->nlink--;
++			iso_bind_unlock(obj);
++		}
++		return ret;
++	}
 +	default:
 +		return -ENOENT;
 +	}
@@ -6123,10 +6574,20 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	default:
 +		return -ENOENT;
 +	}
-+	for (n = rb_first(&node->obj->children); n; n = rb_next(n)) {
-+		struct iso_node *s = rb_entry(n, struct iso_node, rb);
++	{
++		bool nonempty = false;
 +
-+		if (node_exists(s))
++		iso_tree_lock(info);
++		for (n = rb_first(&node->obj->children); n; n = rb_next(n)) {
++			struct iso_node *s = rb_entry(n, struct iso_node, rb);
++
++			if (node_exists(s)) {
++				nonempty = true;
++				break;
++			}
++		}
++		iso_tree_unlock(info);
++		if (nonempty)
 +			return -ENOTEMPTY;
 +	}
 +	return delta_rmdir(info, node);
@@ -6148,10 +6609,10 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		return -EPERM;
 +	if (!iso_backend(parent)->delta_abs)
 +		return -ENODEV;
-+	node = iso_node_attach(parent, ".tmpfile");
++	node = iso_node_alloc_detached(parent);
 +	if (!node)
 +		return -ENOMEM;
-+	ret = delta_tmpfile(info, node, mode);
++	ret = delta_tmpfile(info, parent, node, mode);
 +	if (ret) {
 +		iso_node_drop(node);
 +		return ret;
@@ -6163,6 +6624,9 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		return PTR_ERR(inode);
 +	}
 +	node_paint_label(inode, dir, node, &file->f_path.dentry->d_name);
++	/* d_tmpfile() calls inode_dec_link_count(), expecting i_nlink == 1. */
++	if (inode->i_nlink == 0)
++		set_nlink(inode, 1);
 +	d_tmpfile(file, inode);
 +	return finish_open_simple(file, 0);
 +}
@@ -6202,15 +6666,40 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	default:
 +		return -ENOENT;
 +	}
++	{
++		struct iso_node *existing =
++			iso_node_find(parent, dentry->d_name.name);
++
++		if (existing) {
++			if (node_exists(existing))
++				return -EEXIST;
++			iso_node_drop(existing);
++		}
++	}
 +	if (iso_name_collides(info, parent, dentry->d_name.name))
 +		return -EEXIST;
-+	alias = iso_node_alias(info, parent, dentry->d_name.name, src);
-+	if (!alias)
-+		return -ENOMEM;
-+	ret = delta_link(info, src, alias);
-+	if (ret) {
-+		iso_node_drop(alias);
-+		return ret;
++	{
++		bool from_anon = !src->parent;
++
++		alias = iso_node_alias(info, parent, dentry->d_name.name, src);
++		if (!alias)
++			return -ENOMEM;
++		ret = delta_mkdir_p(info, alias, false);
++		if (ret) {
++			iso_node_drop(alias);
++			return ret;
++		}
++		ret = delta_link(info, src, alias);
++		if (ret) {
++			iso_node_drop(alias);
++			return ret;
++		}
++		if (from_anon) {
++			iso_tree_lock(info);
++			alias->obj->detached = false;
++			iso_tree_unlock(info);
++			iso_node_drop(src);
++		}
 +	}
 +	inc_nlink(old_dentry->d_inode);
 +	ihold(old_dentry->d_inode);
@@ -6226,6 +6715,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	struct isolview_info *info = dir->i_sb->s_fs_info;
 +	struct iso_node *node;
 +	struct inode *inode;
++	char *ntgt;
 +	bool is_new = false;
 +	int ret;
 +
@@ -6242,10 +6732,15 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		if (iso_name_collides(info, parent, dentry->d_name.name))
 +			return -EEXIST;
 +	}
++	ntgt = kstrdup(symname, GFP_KERNEL);
++	if (!ntgt)
++		return -ENOMEM;
 +	if (!node) {
 +		node = iso_node_attach(parent, dentry->d_name.name);
-+		if (!node)
++		if (!node) {
++			kfree(ntgt);
 +			return -ENOMEM;
++		}
 +		is_new = true;
 +	}
 +	ret = delta_mkdir_p(info, node, false);
@@ -6254,8 +6749,15 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	ret = delta_symlink(info, node, symname);
 +	if (ret)
 +		goto out_drop;
-+	kfree(node->obj->target);
-+	node->obj->target = kstrdup(symname, GFP_KERNEL);
++	{
++		char *old_tgt;
++
++		iso_bind_lock(node->obj);
++		old_tgt = node->obj->target;
++		node->obj->target = ntgt;
++		iso_bind_unlock(node->obj);
++		kfree(old_tgt);
++	}
 +	node_paint_creator(node);
 +	inode = isolview_iget(dir->i_sb, node);
 +	if (IS_ERR(inode))
@@ -6268,6 +6770,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	d_instantiate(dentry, inode);
 +	return 0;
 +out_drop:
++	kfree(ntgt);
 +	if (is_new)
 +		iso_node_drop(node);
 +	return ret;
@@ -6283,7 +6786,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	struct iso_node *src, *dst;
 +	const char *old_name = old_dentry->d_name.name;
 +	const char *new_name = new_dentry->d_name.name;
-+	char *new_rel, *old_rel;
++	char *new_rel = NULL, *old_rel = NULL;
 +	const char *tgt_name = new_name;
 +	char *tgt_alloc = NULL;
 +	int ret;
@@ -6349,6 +6852,26 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		}
 +	}
 +
++	if (dst && dst->obj->fwd_state == FWD_LIVE) {
++		ret = -EPERM;
++		goto out_rel;
++	}
++	if (dst && t0_name_immutable(dst)) {
++		ret = -EROFS;
++		goto out_rel;
++	}
++	if (flags & RENAME_EXCHANGE) {
++		if (!dst) {
++			ret = -ENOENT;
++			goto out_rel;
++		}
++		if (!delta_backed(dst)) {
++			ret = delta_materialize(info, dst);
++			if (ret)
++				goto out_rel;
++		}
++	}
++
 +	new_rel = iso_rel_join(np, tgt_name);
 +	old_rel = iso_node_rel_dup(src);
 +	if (!new_rel || !old_rel) {
@@ -6379,7 +6902,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +			ret = -ENOENT;
 +			goto out_rel;
 +		}
-+		spin_lock(&info->tree_lock);
++		iso_tree_lock(info);
 +		rb_erase(&src->rb, &src->parent->obj->children);
 +		rb_erase(&dst->rb, &dst->parent->obj->children);
 +		if (src->parent != dst->parent) {
@@ -6415,7 +6938,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		}
 +		rb_link_node(&dst->rb, q, p);
 +		rb_insert_color(&dst->rb, &dst->parent->obj->children);
-+		spin_unlock(&info->tree_lock);
++		iso_tree_unlock(info);
 +		goto out_rel;
 +	}
 +	if (dst)
@@ -6551,11 +7074,20 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +}
 +
 +/* Delta entries take precedence and never fall back to base. */
++struct iso_dir_snap {
++	u64		ino;
++	unsigned char	type;
++	size_t		name_off;
++};
++
 +static struct isolview_dirlist *build_list(struct iso_node *dirn)
 +{
 +	struct isolview_dirlist *list;
 +	struct isolview_info *info = iso_backend(dirn)->info;
-+	struct rb_node *n;
++	struct iso_dir_snap *ents = NULL;
++	char *names = NULL;
++	size_t n = 0, cap_n = 0, used = 0, cap_bytes = 0, i;
++	struct rb_node *rb;
 +	int ret;
 +	bool proc_root, mali_kprcs;
 +
@@ -6566,48 +7098,102 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	if (!list)
 +		return ERR_PTR(-ENOMEM);
 +	/*
-+	 * Keep the original .. inode number for open descriptors even if the parent
-+	 * is later recreated with a new number.
++	 * Snapshot under tree_lock without dropping it mid-traversal so
++	 * concurrent lookup (iso_transient_acquire) or evict_inode
++	 * (iso_finish_detach) cannot erase the current rb_node between steps.
 +	 */
-+	list->pino = dirn->parent ? dirn->parent->obj->ino : dirn->obj->ino;
++	for (;;) {
++		size_t need_n = 0, need_bytes = 0;
++		bool overflow = false;
 +
-+	/* Walk the rb tree once in lexical order. Node state excludes deleted delta entries. */
-+	spin_lock(&info->tree_lock);
-+	for (n = rb_first(&dirn->obj->children); n; n = rb_next(n)) {
-+		struct iso_node *s = rb_entry(n, struct iso_node, rb);
++		iso_tree_lock(info);
++		list->pino = dirn->parent ? dirn->parent->obj->ino :
++					    dirn->obj->ino;
++		for (rb = rb_first(&dirn->obj->children); rb; rb = rb_next(rb)) {
++			struct iso_node *s = rb_entry(rb, struct iso_node, rb);
 +
-+		if (!node_exists(s))
-+			continue;
-+		/*
-+		 * Ignore cached numeric names under /proc. Only build_list_pids can
-+		 * enumerate the current set of visible tasks, excluding stale PIDs.
-+		 */
-+		if (proc_root && name_is_numeric(s->name))
-+			continue;
-+		/* The shared directory lock pins non-PID names while
-+		 * list_add_ent allocates memory. PID entries never reach here.
-+		 */
-+		spin_unlock(&info->tree_lock);
-+		if (mali_kprcs && name_is_numeric(s->name)) {
-+			struct task_struct *kt = isolview_task_by_name(s->name);
++			if (!node_exists(s))
++				continue;
++			if (proc_root && name_is_numeric(s->name))
++				continue;
++			need_n++;
++			need_bytes += strlen(s->name) + 1;
++		}
++		iso_tree_unlock(info);
++
++		if (!need_n) {
++			n = 0;
++			break;
++		}
++
++		cap_n = need_n + 16;
++		cap_bytes = need_bytes + 256;
++		ents = kvmalloc_array(cap_n, sizeof(*ents), GFP_KERNEL);
++		names = kvmalloc(cap_bytes, GFP_KERNEL);
++		if (!ents || !names) {
++			kvfree(ents);
++			kvfree(names);
++			list_free(list);
++			return ERR_PTR(-ENOMEM);
++		}
++
++		n = 0;
++		used = 0;
++		iso_tree_lock(info);
++		list->pino = dirn->parent ? dirn->parent->obj->ino :
++					    dirn->obj->ino;
++		for (rb = rb_first(&dirn->obj->children); rb; rb = rb_next(rb)) {
++			struct iso_node *s = rb_entry(rb, struct iso_node, rb);
++			size_t len;
++
++			if (!node_exists(s))
++				continue;
++			if (proc_root && name_is_numeric(s->name))
++				continue;
++			len = strlen(s->name) + 1;
++			if (n >= cap_n || used + len > cap_bytes) {
++				overflow = true;
++				break;
++			}
++			ents[n].ino = s->obj->ino;
++			ents[n].type = fs_umode_to_dtype(s->obj->mode);
++			ents[n].name_off = used;
++			memcpy(names + used, s->name, len);
++			used += len;
++			n++;
++		}
++		iso_tree_unlock(info);
++
++		if (!overflow)
++			break;
++		kvfree(ents);
++		kvfree(names);
++		ents = NULL;
++		names = NULL;
++	}
++
++	for (i = 0; i < n; i++) {
++		const char *name = names + ents[i].name_off;
++
++		if (mali_kprcs && name_is_numeric(name)) {
++			struct task_struct *kt = isolview_task_by_name(name);
 +			bool vis = kt && isolview_pid_visible(info, kt);
 +
 +			if (kt)
 +				put_task_struct(kt);
-+			if (!vis) {
-+				spin_lock(&info->tree_lock);
++			if (!vis)
 +				continue;
-+			}
 +		}
-+		ret = list_add_ent(list, s->name, s->obj->ino,
-+				   fs_umode_to_dtype(s->obj->mode));
++		ret = list_add_ent(list, name, ents[i].ino, ents[i].type);
 +		if (ret) {
++			kvfree(ents);
++			kvfree(names);
 +			list_free(list);
 +			return ERR_PTR(ret);
 +		}
-+		spin_lock(&info->tree_lock);
 +	}
-+	spin_unlock(&info->tree_lock);
++	kvfree(ents);
++	kvfree(names);
 +	/*
 +	 * Follow procfs root ordering. Append the dynamic PID range in ascending
 +	 * order after the static entries.
@@ -6673,11 +7259,11 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	/* The directory lock excludes mutations. Concurrent lookups may
 +	 * insert forwarded names, so protect rb traversal with tree_lock.
 +	 */
-+	spin_lock(&info->tree_lock);
++	iso_tree_lock(info);
 +	for (rb = rb_first(&dir->obj->children); rb; rb = rb_next(rb))
 +		if (iso_local_entry(rb_entry(rb, struct iso_node, rb)))
 +			count++;
-+	spin_unlock(&info->tree_lock);
++	iso_tree_unlock(info);
 +	if (!count) {
 +		real->f_pos = ctx->pos;
 +		return iterate_dir(real, ctx);
@@ -6686,14 +7272,14 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	it.local = kcalloc(count, sizeof(*it.local), GFP_KERNEL);
 +	if (!it.local)
 +		return -ENOMEM;
-+	spin_lock(&info->tree_lock);
++	iso_tree_lock(info);
 +	for (rb = rb_first(&dir->obj->children); rb; rb = rb_next(rb)) {
 +		struct iso_node *node = rb_entry(rb, struct iso_node, rb);
 +
 +		if (iso_local_entry(node) && it.count < count)
 +			it.local[it.count++] = node;
 +	}
-+	spin_unlock(&info->tree_lock);
++	iso_tree_unlock(info);
 +	for (i = 0; i < it.count; i++) {
 +		struct iso_node *node = it.local[i];
 +
@@ -6708,7 +7294,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		it.prefix++;
 +	}
 +
-+	real->f_pos = ctx->pos - it.prefix;
++	real->f_pos = (ctx->pos >= it.prefix) ? (ctx->pos - it.prefix) : 0;
 +	ret = iterate_dir(real, &it.ctx);
 +	if (it.error || it.ctx.pos > MAX_LFS_FILESIZE - it.prefix)
 +		ret = -EOVERFLOW;
@@ -6719,47 +7305,78 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	return ret;
 +}
 +
++enum iso_dir_priv_kind {
++	ISO_DIR_LIVE_FILE = 1,
++	ISO_DIR_LIST = 2,
++};
++
++struct iso_dir_priv {
++	enum iso_dir_priv_kind kind;
++	union {
++		struct file *real;
++		struct isolview_dirlist *list;
++	};
++};
++
 +static int isolview_iterate(struct file *file, struct dir_context *ctx)
 +{
 +	struct iso_node *dirn = iso_inode_node(file_inode(file));
-+	struct isolview_dirlist *list = file->private_data;
++	struct iso_dir_priv *priv = file->private_data;
++	struct isolview_dirlist *list;
 +	loff_t i;
 +
-+	if (fwd_content_live(dirn->obj)) {
-+		struct file *real = file->private_data;
-+
-+		if (!real) {
++	if (!priv) {
++		priv = kzalloc(sizeof(*priv), GFP_KERNEL);
++		if (!priv)
++			return -ENOMEM;
++		if (fwd_content_live(dirn->obj)) {
 +			/* Drop the fwd_get reference once dentry_open holds its own. */
 +			struct path fp;
++			struct file *real;
 +
-+			if (!fwd_get(dirn->obj, &fp))
++			if (!fwd_get(dirn->obj, &fp)) {
++				kfree(priv);
 +				return -ENOENT;
++			}
 +			real = dentry_open(&fp,
 +					   O_RDONLY | O_DIRECTORY | O_NOATIME,
 +					   current_cred());
 +			path_put(&fp);
-+			if (IS_ERR(real))
++			if (IS_ERR(real)) {
++				kfree(priv);
 +				return PTR_ERR(real);
-+			file->private_data = real;
-+		}
-+		if (dirn->obj->pt_rule)
-+			return isolview_pt_iterate(dirn, real, ctx);
-+		return iso_iterate_live(dirn, real, ctx);
-+	}
-+	if (!list) {
-+		struct iso_node *list_dir = dirn;
++			}
++			priv->kind = ISO_DIR_LIVE_FILE;
++			priv->real = real;
++		} else {
++			struct iso_node *list_dir = dirn;
 +
-+		/* List the canonical view node's children for aliases, never the host directory. */
-+		if (dirn->obj->fwd_state == FWD_ALIAS) {
-+			list_dir = iso_alias_canon(iso_backend(dirn)->info, dirn);
-+			if (!list_dir)
-+				return -ENOENT;
++			/* List the canonical view node's children for aliases, never the host directory. */
++			if (dirn->obj->fwd_state == FWD_ALIAS) {
++				list_dir = iso_alias_canon(iso_backend(dirn)->info, dirn);
++				if (!list_dir) {
++					kfree(priv);
++					return -ENOENT;
++				}
++			}
++			list = build_list(list_dir);
++			if (IS_ERR(list)) {
++				kfree(priv);
++				return PTR_ERR(list);
++			}
++			priv->kind = ISO_DIR_LIST;
++			priv->list = list;
 +		}
-+		list = build_list(list_dir);
-+		if (IS_ERR(list))
-+			return PTR_ERR(list);
-+		file->private_data = list;
++		file->private_data = priv;
 +	}
++
++	if (priv->kind == ISO_DIR_LIVE_FILE) {
++		if (dirn->obj->pt_rule)
++			return isolview_pt_iterate(dirn, priv->real, ctx);
++		return iso_iterate_live(dirn, priv->real, ctx);
++	}
++
++	list = priv->list;
 +	/*
 +	 * Recompute the PID set on each call so long-lived directory streams track
 +	 * task creation and exit. As in proc_pid_readdir, resume at ctx->pos. The
@@ -6772,7 +7389,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +			return PTR_ERR(fresh);
 +		list_free(list);
 +		list = fresh;
-+		file->private_data = list;
++		priv->list = list;
 +	}
 +
 +	if (ctx->pos == 0) {
@@ -6805,19 +7422,19 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +
 +static int isolview_dir_release(struct inode *inode, struct file *file)
 +{
-+	struct iso_node *dirn = iso_inode_node(inode);
++	struct iso_dir_priv *priv = file->private_data;
 +
-+	if (dirn && fwd_content_live(dirn->obj)) {
-+		if (file->private_data) {
-+			fput(file->private_data);
-+			file->private_data = NULL;
-+		}
++	if (!priv)
 +		return 0;
++	if (priv->kind == ISO_DIR_LIVE_FILE) {
++		if (priv->real)
++			fput(priv->real);
++	} else if (priv->kind == ISO_DIR_LIST) {
++		if (priv->list)
++			list_free(priv->list);
 +	}
-+	if (file->private_data) {
-+		list_free(file->private_data);
-+		file->private_data = NULL;
-+	}
++	kfree(priv);
++	file->private_data = NULL;
 +	return 0;
 +}
 +
@@ -6844,14 +7461,26 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +				   current_cred());
 +		path_put(&fp);
 +	} else {
++		struct isolview_info *info = iso_backend(node)->info;
++		const struct cred *old;
++
 +		bd = delta_dget(node->obj);
 +		if (!bd)
 +			return 0;	/* Frozen directories have no dirty entries. */
 +		fp.mnt = iso_backend(node)->delta_root.mnt;
 +		fp.dentry = bd;
++		old = override_creds(info->cred);
 +		real = dentry_open(&fp, O_RDONLY | O_DIRECTORY | O_NOATIME,
-+				   current_cred());
++				   info->cred);
++		revert_creds(old);
 +		dput(bd);
++		if (IS_ERR(real))
++			return PTR_ERR(real);
++		old = override_creds(info->cred);
++		ret = vfs_fsync(real, datasync);
++		revert_creds(old);
++		fput(real);
++		return ret;
 +	}
 +	if (IS_ERR(real))
 +		return PTR_ERR(real);
@@ -6877,14 +7506,19 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +static vm_fault_t isolview_page_mkwrite(struct vm_fault *vmf)
 +{
 +	struct file *real = vmf->vma->vm_file->private_data;
++	struct inode *inode = file_inode(vmf->vma->vm_file);
++	struct iso_node *node = iso_inode_node(inode);
++	struct isolview_info *info = inode->i_sb->s_fs_info;
 +	loff_t start = (loff_t)vmf->pgoff << PAGE_SHIFT;
++	size_t psz = page_size(vmf->page);
 +	int err;
 +
-+	if (!real || iso_readonly(iso_inode_node(file_inode(vmf->vma->vm_file))))
++	if (!real || !node || iso_readonly(node))
 +		return VM_FAULT_SIGBUS;
-+	err = vfs_fallocate(real, FALLOC_FL_KEEP_SIZE,
-+			    start, page_size(vmf->page));
-+	if (err)
++	if (isolview_space_check_write(info, iso_backend(node), psz))
++		return VM_FAULT_SIGBUS;
++	err = vfs_fallocate(real, FALLOC_FL_KEEP_SIZE, start, psz);
++	if (err && err != -EOPNOTSUPP)
 +		return vmf_error(err);
 +	return filemap_page_mkwrite(vmf);
 +}
@@ -6902,10 +7536,8 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +int iso_mmap_delegated(struct file *file, struct vm_area_struct *vma,
 +		       struct address_space *mapping)
 +{
-+	struct inode *inode = file_inode(file);
 +	int ret;
 +
-+	inode->i_mapping = mapping;
 +	file->f_mapping = mapping;
 +	ret = generic_file_mmap(file, vma);
 +	if (ret)
@@ -6929,6 +7561,11 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +{
 +	struct iso_node *node = iso_inode_node(file_inode(file));
 +
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(iso_backend(node)->info, node);
++		if (!node)
++			return -ENOENT;
++	}
 +	if ((vma->vm_flags & VM_SHARED) && iso_readonly(node)) {
 +		if (vma->vm_flags & VM_WRITE)
 +			return -EROFS;
@@ -6961,6 +7598,7 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	char *buf;
 +	int ret = 0;
 +
++	iso_might_sleep();
 +	if (node->obj->fwd.dentry)
 +		return 0;
 +	/* Negative cache for stable paths only. */
@@ -6992,10 +7630,10 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		/* Cache a missing object, but retry transient errors such as ENOMEM or EACCES. */
 +		if (ret == -ENOENT && strcmp(iso_backend(node)->scope, "/proc") &&
 +		    strcmp(iso_backend(node)->scope, "/sys")) {
-+			spin_lock(&node->obj->bind_lock);
++			iso_bind_lock(node->obj);
 +			if (node->obj->fwd_state == FWD_NONE)
 +				node->obj->fwd_state = FWD_DEAD;
-+			spin_unlock(&node->obj->bind_lock);
++			iso_bind_unlock(node->obj);
 +		}
 +		return ret;
 +	}
@@ -7005,10 +7643,10 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +		if (!strcmp(iso_backend(node)->scope, "/proc") ||
 +		    !strcmp(iso_backend(node)->scope, "/sys"))
 +			return -ENOENT;
-+		spin_lock(&node->obj->bind_lock);
++		iso_bind_lock(node->obj);
 +		if (node->obj->fwd_state == FWD_NONE)
 +			node->obj->fwd_state = FWD_DEAD;
-+		spin_unlock(&node->obj->bind_lock);
++		iso_bind_unlock(node->obj);
 +		return -ENOENT;
 +	}
 +publish:
@@ -7016,22 +7654,22 @@ index 0000000000000000000000000000000000000000..e645a89520084a38fbdf903ad356e7eb
 +	 * Publish under lock. If another thread bound the path first, keep its
 +	 * binding and drop our reference.
 +	 */
-+	spin_lock(&node->obj->bind_lock);
++	iso_bind_lock(node->obj);
 +	if (node->obj->fwd.dentry) {
-+		spin_unlock(&node->obj->bind_lock);
++		iso_bind_unlock(node->obj);
 +		path_put(&p);
 +		return 0;
 +	}
 +	node->obj->fwd = p;
-+	spin_unlock(&node->obj->bind_lock);
++	iso_bind_unlock(node->obj);
 +	return 0;
 +}
 diff --git a/fs/isolview/passthrough.c b/fs/isolview/passthrough.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c635c1e85
+index 000000000..b12c10913
 --- /dev/null
 +++ b/fs/isolview/passthrough.c
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,937 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -7453,14 +8091,14 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +				if (vdev)
 +					node->obj->dev = vdev;
 +			}
-+			spin_lock(&node->obj->bind_lock);
++			iso_bind_lock(node->obj);
 +			old = node->obj->fwd;
 +			node->obj->fwd = real;
 +			node->obj->fwd_state = FWD_LIVE;
 +			node->obj->live_readonly = !!(rule->flags & (ISO_PT_RO | ISO_PT_DEV));
 +			node->obj->pt_rule = rule;
 +			node->obj->pt_depth = 0;
-+			spin_unlock(&node->obj->bind_lock);
++			iso_bind_unlock(node->obj);
 +			if (old.dentry)
 +				path_put(&old);
 +		}
@@ -7481,15 +8119,26 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +	if (!pos || hide_path[pos - 1] != '/')
 +		return false;
 +	pos--;
-+	for (cur = parent; cur && cur->parent; cur = cur->parent) {
-+		size_t clen = strlen(cur->name);
++	if (parent) {
++		struct isolview_info *info = iso_backend(parent)->info;
 +
-+		if (pos < clen + 1 || memcmp(hide_path + pos - clen, cur->name, clen))
-+			return false;
-+		pos -= clen;
-+		if (!pos || hide_path[pos - 1] != '/')
-+			return false;
-+		pos--;
++		iso_tree_lock(info);
++		for (cur = parent; cur && cur->parent; cur = cur->parent) {
++			size_t clen = strlen(cur->name);
++
++			if (pos < clen + 1 ||
++			    memcmp(hide_path + pos - clen, cur->name, clen)) {
++				iso_tree_unlock(info);
++				return false;
++			}
++			pos -= clen;
++			if (!pos || hide_path[pos - 1] != '/') {
++				iso_tree_unlock(info);
++				return false;
++			}
++			pos--;
++		}
++		iso_tree_unlock(info);
 +	}
 +	return pos == 0;
 +}
@@ -7635,33 +8284,11 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +	struct iso_node *node;
 +	struct inode *inode;
 +
-+	node = iso_transient_acquire(parent, dentry->d_name.name, real);
-+	if (!node) {
-+		path_put(real);
++	node = iso_transient_acquire(parent, dentry->d_name.name, real, st,
++				     rule, depth, readonly, fwd_pid,
++				     face_start);
++	if (!node)
 +		return ERR_PTR(-ENOMEM);
-+	}
-+	node_paint_attach(node, real->dentry->d_inode, st);
-+	if (rule) {
-+		struct isolview_info *pinfo = iso_backend(parent)->info;
-+		dev_t vdev = isolview_dev_for_node(pinfo, node);
-+
-+		if (vdev)
-+			node->obj->dev = vdev;
-+	}
-+	spin_lock(&node->obj->bind_lock);
-+	if (node->obj->fwd_state == FWD_LIVE || node->obj->fwd.dentry) {
-+		spin_unlock(&node->obj->bind_lock);
-+		path_put(real);
-+	} else {
-+		node->obj->fwd = *real;
-+		node->obj->fwd_state = FWD_LIVE;
-+		node->obj->live_readonly = readonly;
-+		node->obj->pt_rule = rule;
-+		node->obj->pt_depth = depth;
-+		spin_unlock(&node->obj->bind_lock);
-+	}
-+	node->obj->fwd_pid = fwd_pid;
-+	node->obj->face_start = face_start;
 +	inode = isolview_iget(dentry->d_sb, node);
 +	/* Drop temporary lookup pin; on iget failure, reclaims node cleanly. */
 +	iso_obj_put_inode(node->obj);
@@ -7723,8 +8350,15 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +			}
 +		}
 +
-+		ret = isolview_pt_resolve_child(rule, &parent->obj->fwd,
-+						lname, llen, &real);
++		{
++			struct path pfp;
++
++			if (!fwd_get(parent->obj, &pfp))
++				return ERR_PTR(-ENOENT);
++			ret = isolview_pt_resolve_child(rule, &pfp,
++							lname, llen, &real);
++			path_put(&pfp);
++		}
 +		if (ret)
 +			return ERR_PTR(ret);
 +
@@ -7817,13 +8451,25 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +	      info->host_ashmem_name[0]))
 +		return iso_iterate_live(dirn, real, ctx);
 +
++	if (ctx->pos == S64_MAX)
++		return 0;
 +	if (ctx->pos == 0) {
-+		if (!dir_emit_dot(real, ctx))
++		bool ok = (depth == 0) ?
++			dir_emit(ctx, ".", 1, dirn->obj->ino, DT_DIR) :
++			dir_emit_dot(real, ctx);
++
++		if (!ok)
 +			return 0;
 +		ctx->pos = 1;
 +	}
 +	if (ctx->pos == 1) {
-+		if (!dir_emit_dotdot(real, ctx))
++		u64 pino = dirn->parent ? dirn->parent->obj->ino :
++					  dirn->obj->ino;
++		bool ok = (depth == 0) ?
++			dir_emit(ctx, "..", 2, pino, DT_DIR) :
++			dir_emit_dotdot(real, ctx);
++
++		if (!ok)
 +			return 0;
 +		ctx->pos = 2;
 +	}
@@ -7892,6 +8538,8 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +			break;
 +		ctx->pos = i + 3;
 +	}
++	if (i == n_kept)
++		ctx->pos = S64_MAX;
 +out:
 +	kfree(kept);
 +	for (i = 0; i < lc.n; i++)
@@ -7904,6 +8552,8 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +{
 +	struct file *real = file->private_data;
 +
++	int ret;
++
 +	if (!real || !real->f_op->mmap)
 +		return -ENODEV;
 +	if (WARN_ON(file != vma->vm_file))
@@ -7912,7 +8562,10 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +	 * vm_ops/fault (e.g. incfs) see their own inode.
 +	 */
 +	vma_set_file(vma, real);
-+	return call_mmap(vma->vm_file, vma);
++	ret = call_mmap(vma->vm_file, vma);
++	if (ret)
++		vma_set_file(vma, file);
++	return ret;
 +}
 +
 +int isolview_pt_revalidate(struct iso_node *node, const struct path *fp,
@@ -7956,10 +8609,10 @@ index 0000000000000000000000000000000000000000..35ecfde038411af9cb9331b3c4fad75c
 +}
 diff --git a/fs/isolview/space.c b/fs/isolview/space.c
 new file mode 100755
-index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae4007b1e4
+index 000000000..50d14e695
 --- /dev/null
 +++ b/fs/isolview/space.c
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,281 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: internal virtual storage accounting engine (F3)
@@ -7972,6 +8625,7 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +#include <linux/fs.h>
 +#include <linux/fs_struct.h>
 +#include <linux/isolation.h>
++#include <linux/math64.h>
 +#include <linux/mount.h>
 +#include <linux/statfs.h>
 +#include <linux/string.h>
@@ -7989,7 +8643,7 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +	struct iso_space *sp = &info->space;
 +	struct iso_object *obj;
 +	u64 t0_sectors = 0, t0_inodes = 0;
-+	u64 d_sectors = 0, d_inodes = 0;
++	u64 d_sectors = 0, d_inodes = 0, r_sectors = 0;
 +	u32 rsv_mb;
 +
 +	if (!sp->enabled || !sp->total_mb)
@@ -8012,6 +8666,8 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +			   obj->state == NODE_BASE_DELTA) {
 +			d_sectors += obj->blocks;
 +			d_inodes++;
++			if (obj->state == NODE_BASE_DELTA && sp->base_mb)
++				r_sectors += obj->blocks;
 +		}
 +	}
 +
@@ -8019,7 +8675,7 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +					((t0_sectors + 7) >> 3);
 +	sp->base_inodes = t0_inodes;
 +	atomic64_set(&sp->delta_sectors, (s64)d_sectors);
-+	atomic64_set(&sp->reclaimed_sectors, 0);
++	atomic64_set(&sp->reclaimed_sectors, (s64)r_sectors);
 +	atomic64_set(&sp->delta_inodes, (s64)d_inodes);
 +
 +	pr_info("isolview: space_init pool=%uMiB base=%llu blk delta=%llu sec rsv=%llu blk enforce=%u clamp=%u\n",
@@ -8081,11 +8737,13 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +		/*
 +		 * Transfer baseline sectors into delta+reclaimed together so
 +		 * net change is 0 until delta_refresh updates real delta size.
++		 * Increment delta_inodes to match space_init and on_kill.
 +		 */
 +		atomic64_add((s64)prev_base_sectors,
 +			     &info->space.reclaimed_sectors);
 +		atomic64_add((s64)prev_base_sectors,
 +			     &info->space.delta_sectors);
++		atomic64_inc(&info->space.delta_inodes);
 +	} else if (prev_state == NODE_ABSENT || prev_state == NODE_GONE) {
 +		atomic64_inc(&info->space.delta_inodes);
 +	}
@@ -8106,27 +8764,6 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +	}
 +}
 +
-+int isolview_space_check_write(struct isolview_info *info,
-+			       const struct isolview_backend *be,
-+			       u64 add_bytes)
-+{
-+	struct iso_space *sp = &info->space;
-+	struct super_block *sb;
-+	u64 used_blocks, used_inodes, add_blocks;
-+
-+	if (!sp->enabled || !sp->enforce || !isolview_space_owns(be))
-+		return 0;
-+	add_blocks = (add_bytes + 4095ULL) >> 12;
-+	if (!add_blocks)
-+		return 0;
-+	sb = be->statfs_root.dentry ? be->statfs_root.dentry->d_sb : NULL;
-+	isolview_space_used(info, sb, &used_blocks, &used_inodes);
-+	if (used_blocks >= sp->total_blocks ||
-+	    add_blocks > sp->total_blocks - used_blocks)
-+		return -ENOSPC;
-+	return 0;
-+}
-+
 +static struct isolview_backend *iso_data_backend(struct isolview_info *info,
 +						 struct isolview_backend *fallback)
 +{
@@ -8138,6 +8775,29 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +			return &info->backends[i];
 +	}
 +	return fallback;
++}
++
++int isolview_space_check_write(struct isolview_info *info,
++			       const struct isolview_backend *be,
++			       u64 add_bytes)
++{
++	struct iso_space *sp = &info->space;
++	struct isolview_backend *pbe;
++	struct super_block *sb;
++	u64 used_blocks, used_inodes, add_blocks;
++
++	if (!sp->enabled || !sp->enforce || !isolview_space_owns(be))
++		return 0;
++	add_blocks = (add_bytes + 4095ULL) >> 12;
++	if (!add_blocks)
++		return 0;
++	pbe = iso_data_backend(info, (struct isolview_backend *)be);
++	sb = pbe->statfs_root.dentry ? pbe->statfs_root.dentry->d_sb : NULL;
++	isolview_space_used(info, sb, &used_blocks, &used_inodes);
++	if (used_blocks >= sp->total_blocks ||
++	    add_blocks > sp->total_blocks - used_blocks)
++		return -ENOSPC;
++	return 0;
 +}
 +
 +void isolview_space_statfs(struct isolview_info *info,
@@ -8156,12 +8816,24 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +		(sp->total_blocks - used_blocks);
 +	bavail = (bfree > sp->rsv_blocks) ? (bfree - sp->rsv_blocks) : 0;
 +
-+	if (sp->clamp_phys && pbe->statfs_root.dentry &&
-+	    !vfs_statfs(&pbe->statfs_root, &live)) {
-+		bfree = min_t(u64, bfree, live.f_bfree);
-+		bavail = min_t(u64, bavail, live.f_bavail);
-+		if (bavail > bfree)
-+			bavail = bfree;
++	if (sp->clamp_phys && pbe->statfs_root.dentry) {
++		const struct cred *old = override_creds(info->cred);
++		int ret = vfs_statfs(&pbe->statfs_root, &live);
++
++		revert_creds(old);
++		if (!ret) {
++			u64 lfree = live.f_bfree;
++			u64 lavail = live.f_bavail;
++
++			if (live.f_bsize && live.f_bsize != 4096) {
++				lfree = div64_u64(lfree * live.f_bsize, 4096ULL);
++				lavail = div64_u64(lavail * live.f_bsize, 4096ULL);
++			}
++			bfree = min_t(u64, bfree, lfree);
++			bavail = min_t(u64, bavail, lavail);
++			if (bavail > bfree)
++				bavail = bfree;
++		}
 +	}
 +
 +	ffree = (used_inodes >= sp->total_inodes) ? 0 :
@@ -8193,13 +8865,12 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +		if (root.mnt && root.mnt->mnt_sb &&
 +		    root.mnt->mnt_sb->s_magic == ISOLVIEW_MAGIC)
 +			info = root.mnt->mnt_sb->s_fs_info;
-+		path_put(&root);
 +	}
 +	if (!info)
-+		return;
++		goto out;
 +	namebuf = __getname();
 +	if (!namebuf)
-+		return;
++		goto out;
 +	p = d_path(path, namebuf, PATH_MAX);
 +	if (!IS_ERR(p)) {
 +		is_emulated = !strcmp(p, "/storage/emulated") ||
@@ -8218,14 +8889,17 @@ index 0000000000000000000000000000000000000000..83d18b0e792c66baf48f612c64eefeae
 +		}
 +	}
 +	__putname(namebuf);
++out:
++	if (root.mnt)
++		path_put(&root);
 +}
 +EXPORT_SYMBOL_GPL(isolview_vfs_statfs_fixup);
 diff --git a/fs/isolview/super.c b/fs/isolview/super.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad5800d9c7f9
+index 000000000..aafb5237a
 --- /dev/null
 +++ b/fs/isolview/super.c
-@@ -0,0 +1,1255 @@
+@@ -0,0 +1,1307 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -8248,6 +8922,7 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +#include <linux/namei.h>
 +#include <linux/dcache.h>
 +#include <linux/limits.h>
++#include <linux/math64.h>
 +#include <linux/quota.h>
 +#include <linux/magic.h>
 +#include <linux/slab.h>
@@ -8256,6 +8931,7 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +#include <linux/isolation.h>
 +
 +#include "isolview.h"
++#include "../mount.h"
 +
 +enum isolview_opt {
 +	Opt_view,
@@ -8719,13 +9395,16 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +		struct path fp;
 +
 +		if (obj->pt_rule && fwd_get(obj, &fp)) {
++			struct kstatfs pt_live = {};
 +			const struct cred *old = override_creds(be->info->cred);
-+			int ret = vfs_statfs(&fp, buf);
++			int ret = vfs_statfs(&fp, &pt_live);
 +
 +			revert_creds(old);
 +			path_put(&fp);
-+			if (!ret)
++			if (!ret) {
++				*buf = pt_live;
 +				return 0;
++			}
 +		}
 +	}
 +
@@ -8736,21 +9415,32 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +	 * Adjust bavail by the same amount. Use live f_files and f_ffree.
 +	 * Fall back to the captured M row if the backing source is unavailable.
 +	 */
-+	if (be->statfs_root.dentry &&
-+	    !vfs_statfs(&be->statfs_root, &live)) {
-+		long add = isolation_proj_foreign_delta_blocks(
-+				be->statfs_root.dentry->d_sb);
++	if (be->statfs_root.dentry) {
++		const struct cred *old = override_creds(be->info->cred);
++		int ret = vfs_statfs(&be->statfs_root, &live);
 +
-+		if (add < 0)
-+			add = 0;
-+		buf->f_bsize = live.f_bsize;
-+		buf->f_frsize = live.f_frsize ? live.f_frsize : live.f_bsize;
-+		buf->f_blocks = live.f_blocks;
-+		buf->f_bfree = live.f_bfree + add;
-+		buf->f_bavail = live.f_bavail + add;
-+		buf->f_files = live.f_files;
-+		buf->f_ffree = live.f_ffree;
-+		return 0;
++		revert_creds(old);
++		if (!ret) {
++			long add = isolation_proj_foreign_delta_blocks(
++					be->statfs_root.dentry->d_sb);
++			u64 add_blk;
++
++			if (add < 0)
++				add = 0;
++			add_blk = live.f_bsize ?
++				  div64_u64((u64)add * 4096ULL, live.f_bsize) :
++				  (u64)add;
++			buf->f_bsize = live.f_bsize;
++			buf->f_frsize = live.f_frsize ? live.f_frsize : live.f_bsize;
++			buf->f_blocks = live.f_blocks;
++			buf->f_bfree = min_t(u64, live.f_bfree + add_blk,
++					     live.f_blocks);
++			buf->f_bavail = min_t(u64, live.f_bavail + add_blk,
++					      buf->f_bfree);
++			buf->f_files = live.f_files;
++			buf->f_ffree = live.f_ffree;
++			return 0;
++		}
 +	}
 +
 +	buf->f_bsize = be->mnt.f_bsize;
@@ -8805,6 +9495,7 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +const struct super_operations isolview_sops = {
 +	.statfs		= isolview_statfs,
 +	.show_options	= isolview_show_options,
++	.drop_inode	= generic_delete_inode,
 +	.evict_inode	= isolview_evict_inode,
 +	.put_super	= isolview_put_super,
 +};
@@ -8940,6 +9631,8 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +		isolview_backend_release(&info->backends[i]);
 +	if (info->real_root.dentry)
 +		path_put(&info->real_root);
++	if (info->sys_root.dentry)
++		path_put(&info->sys_root);
 +	isolview_pt_release(info);
 +	for (i = 0; i < info->nr_apk_pkgs; i++)
 +		kfree(info->apk_pkgs[i]);
@@ -9068,8 +9761,13 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +		unsigned int total;
 +
 +		for (i = 0; i < o->nr_pt_rules; i++) {
-+			if (!strcmp(o->pt_paths[i], "/data/app"))
++			if (!strcmp(o->pt_paths[i], "/data/app")) {
 +				need_apk_rule = false;
++				if (info->nr_apk_pkgs > 0)
++					o->pt_flags[i] |= ISO_PT_CROSS_MNT |
++							  ISO_PT_REAL_MMAP |
++							  ISO_PT_APK_WHITELIST;
++			}
 +		}
 +		total = o->nr_pt_rules + (need_apk_rule ? 1 : 0);
 +		if (total) {
@@ -9129,8 +9827,13 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +		o->nr_pt_allows = 0;
 +	}
 +
-+	/* cred & pt_init run before serve_pass so O overrides can target pt= subtrees. */
++	/* cred, real_root & sys_root run before pt_init/serve_pass/dyn_init so
++	 * mount-time and runtime host sysfs reads survive MNT_DETACH of old root. */
 +	info->cred = get_current_cred();
++	if (kern_path("/", 0, &info->real_root))
++		info->real_root.dentry = NULL;
++	if (kern_path("/sys", 0, &info->sys_root))
++		info->sys_root.dentry = NULL;
 +	ret = isolview_pt_init(info);
 +	if (ret)
 +		goto out_err;
@@ -9140,6 +9843,18 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +	if (ret)
 +		goto out_err;
 +
++	if (o->gpu_node &&
++	    (!o->gpu_node[0] || !strcmp(o->gpu_node, ".") ||
++	     !strcmp(o->gpu_node, "..") || strchr(o->gpu_node, '/'))) {
++		ret = -EINVAL;
++		goto out_err;
++	}
++	if (o->bat_node &&
++	    (!o->bat_node[0] || !strcmp(o->bat_node, ".") ||
++	     !strcmp(o->bat_node, "..") || strchr(o->bat_node, '/'))) {
++		ret = -EINVAL;
++		goto out_err;
++	}
 +	strscpy(info->gpu_node, o->gpu_node ? o->gpu_node : "1f000000.mali",
 +		sizeof(info->gpu_node));
 +	strscpy(info->bat_node, o->bat_node ? o->bat_node : "google,battery",
@@ -9218,12 +9933,13 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +	 * its own number at kill_sb (kill_anon_super frees s_dev).
 +	 * Override s_dev only after the last fallible step. Restore it in kill_sb. */
 +	info->anon_dev = sb->s_dev;
-+	sb->s_dev = MKDEV(be->mnt.dev_major, be->mnt.dev_minor);
++	{
++		dev_t mdev = MKDEV(be->mnt.dev_major, be->mnt.dev_minor);
++
++		if (mdev)
++			sb->s_dev = mdev;
++	}
 +	strscpy(sb->s_id, be->mnt.s_id, sizeof(sb->s_id));
-+	/* Before mount --move, / still names the host root. Save it for base
-+	 * quota queries, which fall back to ENOSYS if capture fails. */
-+	if (kern_path("/", 0, &info->real_root))
-+		info->real_root.dentry = NULL;
 +	sb->s_qcop = &isolview_qops;
 +	sb->s_quota_types = (1 << USRQUOTA) | (1 << GRPQUOTA) | (1 << PRJQUOTA);
 +	/* Once s_root exists, vfs_get_super() tears down a failed mount
@@ -9421,6 +10137,7 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +		return;
 +	for (i = 0; i < info->nr_apk_pkgs; i++) {
 +		if (info->apk_pkgs[i] && !strcmp(info->apk_pkgs[i], f->pkg)) {
++			get_mnt_ns(info->view_ns);
 +			f->ns = info->view_ns;
 +			return;
 +		}
@@ -9440,12 +10157,21 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +
 +static int __init isolview_init(void)
 +{
-+	return register_filesystem(&isolview_fs_type);
++	int ret;
++
++	ret = isolview_cache_init();
++	if (ret)
++		return ret;
++	ret = register_filesystem(&isolview_fs_type);
++	if (ret)
++		isolview_cache_destroy();
++	return ret;
 +}
 +
 +static void __exit isolview_exit(void)
 +{
 +	unregister_filesystem(&isolview_fs_type);
++	isolview_cache_destroy();
 +}
 +
 +module_init(isolview_init);
@@ -9483,10 +10209,10 @@ index 0000000000000000000000000000000000000000..3ae28b8a1272b222a39681e9be68ad58
 +EXPORT_SYMBOL_GPL(isolview_uts_fill);
 diff --git a/fs/isolview/tree.c b/fs/isolview/tree.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd100eb4c186
+index 000000000..5c44260b7
 --- /dev/null
 +++ b/fs/isolview/tree.c
-@@ -0,0 +1,2724 @@
+@@ -0,0 +1,3129 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -9504,6 +10230,8 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +#include <linux/statfs.h>
 +#include <linux/file.h>
 +#include <linux/magic.h>
++#include <linux/moduleparam.h>
++#include <linux/sysfs.h>
 +#include <linux/slab.h>
 +#include <linux/vmalloc.h>
 +#include <linux/string.h>
@@ -9521,6 +10249,125 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +#endif
 +
 +#include "isolview.h"
++
++/* ---------- per-CPU lock-order guards & dedicated slab caches ---------- */
++
++DEFINE_PER_CPU(int, iso_tree_depth);
++DEFINE_PER_CPU(int, iso_bind_depth);
++
++static struct kmem_cache *iso_obj_cache;
++static struct kmem_cache *iso_node_cache;
++static atomic64_t iso_live_objects = ATOMIC64_INIT(0);
++static atomic64_t iso_live_nodes = ATOMIC64_INIT(0);
++
++static int iso_live_objects_get(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%lld\n",
++			  (long long)atomic64_read(&iso_live_objects));
++}
++
++static const struct kernel_param_ops iso_live_objects_ops = {
++	.get = iso_live_objects_get,
++};
++module_param_cb(live_objects, &iso_live_objects_ops, NULL, 0444);
++
++static int iso_live_nodes_get(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%lld\n",
++			  (long long)atomic64_read(&iso_live_nodes));
++}
++
++static const struct kernel_param_ops iso_live_nodes_ops = {
++	.get = iso_live_nodes_get,
++};
++module_param_cb(live_nodes, &iso_live_nodes_ops, NULL, 0444);
++
++int isolview_cache_init(void)
++{
++	iso_obj_cache = kmem_cache_create("isolview_obj",
++					  sizeof(struct iso_object), 0,
++					  SLAB_RECLAIM_ACCOUNT, NULL);
++	if (!iso_obj_cache)
++		return -ENOMEM;
++	iso_node_cache = kmem_cache_create("isolview_node",
++					   sizeof(struct iso_node), 0,
++					   SLAB_RECLAIM_ACCOUNT, NULL);
++	if (!iso_node_cache) {
++		kmem_cache_destroy(iso_obj_cache);
++		iso_obj_cache = NULL;
++		return -ENOMEM;
++	}
++	return 0;
++}
++
++void isolview_cache_destroy(void)
++{
++	rcu_barrier();
++	kmem_cache_destroy(iso_node_cache);
++	kmem_cache_destroy(iso_obj_cache);
++	iso_node_cache = NULL;
++	iso_obj_cache = NULL;
++}
++
++static struct iso_object *iso_obj_alloc(void)
++{
++	struct iso_object *obj = kmem_cache_zalloc(iso_obj_cache, GFP_KERNEL);
++
++	if (obj)
++		atomic64_inc(&iso_live_objects);
++	return obj;
++}
++
++static struct iso_node *iso_node_alloc_raw(void)
++{
++	struct iso_node *node = kmem_cache_zalloc(iso_node_cache, GFP_KERNEL);
++
++	if (node)
++		atomic64_inc(&iso_live_nodes);
++	return node;
++}
++
++static void iso_obj_free_raw(struct iso_object *obj)
++{
++	if (!obj)
++		return;
++	atomic64_dec(&iso_live_objects);
++	kmem_cache_free(iso_obj_cache, obj);
++}
++
++static void iso_node_free_raw(struct iso_node *node)
++{
++	if (!node)
++		return;
++	atomic64_dec(&iso_live_nodes);
++	kmem_cache_free(iso_node_cache, node);
++}
++
++static void iso_obj_rcu_cb(struct rcu_head *head)
++{
++	struct iso_object *obj = container_of(head, struct iso_object, rcu);
++
++	atomic64_dec(&iso_live_objects);
++	kmem_cache_free(iso_obj_cache, obj);
++}
++
++static void iso_node_rcu_cb(struct rcu_head *head)
++{
++	struct iso_node *node = container_of(head, struct iso_node, rcu);
++
++	atomic64_dec(&iso_live_nodes);
++	kmem_cache_free(iso_node_cache, node);
++}
++
++static void iso_obj_free_rcu(struct iso_object *obj)
++{
++	call_rcu(&obj->rcu, iso_obj_rcu_cb);
++}
++
++static void iso_node_free_rcu(struct iso_node *node)
++{
++	call_rcu(&node->rcu, iso_node_rcu_cb);
++}
 +
 +/* ---------- escaping (seq_escape convention, see isolation_table.h) ---------- */
 +
@@ -9629,8 +10476,12 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +static struct unicode_map *isolview_get_utf8(void)
 +{
 +	mutex_lock(&isolview_utf8_lock);
-+	if (!isolview_utf8)
-+		isolview_utf8 = utf8_load(0x000C0100);	/* Unicode 12.1.0 */
++	if (!isolview_utf8) {
++		struct unicode_map *um = utf8_load(0x000C0100);	/* Unicode 12.1.0 */
++
++		if (!IS_ERR(um))
++			isolview_utf8 = um;
++	}
 +	mutex_unlock(&isolview_utf8_lock);
 +	return isolview_utf8;
 +}
@@ -9665,7 +10516,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +		um = isolview_get_utf8();
 +	if (!um)
 +		return NULL;
-+	spin_lock(&info->tree_lock);
++	iso_tree_lock(info);
 +	for (n = rb_first(&dir->obj->children); n; n = rb_next(n)) {
 +		struct iso_node *s = rb_entry(n, struct iso_node, rb);
 +
@@ -9675,11 +10526,11 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +		    iso_name_cmp_map(um, name, s->name) == 0) {
 +			/* Alias callers can retain a raw pointer across sleeping I/O. */
 +			s->obj->alias_exposed = true;
-+			spin_unlock(&info->tree_lock);
++			iso_tree_unlock(info);
 +			return s;
 +		}
 +	}
-+	spin_unlock(&info->tree_lock);
++	iso_tree_unlock(info);
 +	return NULL;
 +}
 +#else
@@ -9722,9 +10573,9 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	/* Directory aliases share their object's children. Parallel lookups
 +	 * under a shared directory lock can also modify the tree, so use
 +	 * the same lock for traversal, insertion and removal. */
-+	spin_lock(&info->tree_lock);
++	iso_tree_lock(info);
 +	node = iso_node_find_raw(dir, name);
-+	spin_unlock(&info->tree_lock);
++	iso_tree_unlock(info);
 +	return node;
 +}
 +
@@ -9744,7 +10595,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +		return NULL;
 +	p = buf + size - 1;
 +	*p = '\0';
-+	spin_lock(&info->tree_lock);
++	iso_tree_lock(info);
 +	while (part || (it != root && it->parent)) {
 +		size_t len;
 +
@@ -9761,7 +10612,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +			*--p = '/';
 +		part = NULL;
 +	}
-+	spin_unlock(&info->tree_lock);
++	iso_tree_unlock(info);
 +	return part ? NULL : p;
 +}
 +
@@ -9807,6 +10658,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 + * Drop frees an object only at its last link, never while aliases remain. */
 +static void iso_obj_release(struct iso_object *obj)
 +{
++	iso_might_sleep();
 +	/* A non-NULL dentry holds a reference. */
 +	if (obj->fwd.dentry)
 +		path_put(&obj->fwd);
@@ -9819,7 +10671,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +static void iso_obj_free(struct iso_object *obj)
 +{
 +	iso_obj_release(obj);
-+	kfree(obj);
++	iso_obj_free_raw(obj);
 +}
 +
 +/* Only the unlink/overwrite path removes the rb entry, with the VFS
@@ -9833,7 +10685,8 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	return node && node->parent && obj->nlinks == 1 &&
 +	       !obj->detached_children && RB_EMPTY_ROOT(&obj->children) &&
 +	       READ_ONCE(obj->state) == NODE_ABSENT &&
-+	       READ_ONCE(obj->fwd_state) == FWD_LIVE &&
++	       (READ_ONCE(obj->fwd_state) == FWD_LIVE ||
++		READ_ONCE(obj->fwd_pid) != 0) &&
 +	       !obj->baseline && !obj->face_inst &&
 +	       (!obj->pt_rule || obj->pt_depth > 0);
 +}
@@ -9841,46 +10694,73 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +static void iso_finish_detach(struct iso_object *obj, bool last_name)
 +{
 +	struct isolview_info *info = obj->backend->info;
-+	struct iso_node *node;
-+	bool was_detached;
++	struct iso_object *cur = obj, *tmp;
++	LIST_HEAD(dead_objs);
++	bool first = true;
 +
-+	spin_lock(&info->tree_lock);
-+	if (last_name)
-+		obj->detached = true;
-+	else
-+		obj->inode_count--;
-+	if (obj->inode_count) {
-+		spin_unlock(&info->tree_lock);
-+		return;
-+	}
-+	was_detached = obj->detached;
-+	if (was_detached &&
-+	    (obj->detached_children || !RB_EMPTY_ROOT(&obj->children))) {
-+		spin_unlock(&info->tree_lock);
-+		return;
-+	}
-+	if (!was_detached && !iso_transient_reclaimable(obj)) {
-+		spin_unlock(&info->tree_lock);
-+		return;
-+	}
-+	node = obj->home;
-+	if (was_detached) {
-+		node->parent->obj->detached_children--;
-+	} else if (!RB_EMPTY_NODE(&node->rb)) {
-+		rb_erase(&node->rb, &node->parent->obj->children);
-+		RB_CLEAR_NODE(&node->rb);
-+	}
-+	list_del(&node->link);
-+	iso_obj_unchain(obj);
-+	spin_unlock(&info->tree_lock);
++	iso_tree_lock(info);
++	for (;;) {
++		struct iso_object *parent_obj = NULL;
++		struct iso_node *node;
++		bool was_detached;
 +
-+	/* Sleeping puts outside both locks. RCU path walk can still read
-+	 * inode->i_private, obj->home and node->obj without an inode ref.
-+	 */
-+	iso_obj_release(obj);
-+	kfree(node->name);
-+	kfree_rcu(node, rcu);
-+	kfree_rcu(obj, rcu);
++		if (first) {
++			first = false;
++			if (last_name)
++				cur->detached = true;
++			else
++				cur->inode_count--;
++			if (cur->inode_count)
++				break;
++			was_detached = cur->detached;
++			if (was_detached &&
++			    (cur->detached_children ||
++			     !RB_EMPTY_ROOT(&cur->children)))
++				break;
++			if (!was_detached && !iso_transient_reclaimable(cur))
++				break;
++		} else {
++			if (cur->inode_count)
++				break;
++			was_detached = cur->detached;
++			if (was_detached) {
++				if (cur->detached_children ||
++				    !RB_EMPTY_ROOT(&cur->children) ||
++				    cur->nlinks != 1)
++					break;
++			} else if (!iso_transient_reclaimable(cur)) {
++				break;
++			}
++		}
++
++		node = cur->home;
++		if (was_detached) {
++			if (node->parent) {
++				parent_obj = node->parent->obj;
++				parent_obj->detached_children--;
++			}
++		} else if (node->parent && !RB_EMPTY_NODE(&node->rb)) {
++			parent_obj = node->parent->obj;
++			rb_erase(&node->rb, &parent_obj->children);
++			RB_CLEAR_NODE(&node->rb);
++		}
++		list_del(&node->link);
++		list_move_tail(&cur->link, &dead_objs);
++		if (!parent_obj)
++			break;
++		cur = parent_obj;
++	}
++	iso_tree_unlock(info);
++
++	list_for_each_entry_safe(cur, tmp, &dead_objs, link) {
++		struct iso_node *node = cur->home;
++
++		list_del(&cur->link);
++		iso_obj_release(cur);
++		kfree(node->name);
++		iso_node_free_rcu(node);
++		iso_obj_free_rcu(cur);
++	}
 +}
 +
 +/* Race-free acquire for transient FWD_LIVE nodes.  Returns a node with a
@@ -9890,26 +10770,35 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 + */
 +struct iso_node *iso_transient_acquire(struct iso_node *parent,
 +				       const char *name,
-+				       const struct path *real)
++				       struct path *real,
++				       struct kstat *st,
++				       const struct iso_pt_rule *rule,
++				       u8 depth, bool readonly,
++				       pid_t fwd_pid, u64 face_start)
 +{
 +	struct isolview_backend *be = iso_backend(parent);
 +	struct isolview_info *info = be->info;
-+	struct iso_object *stale = NULL;
++	struct iso_node *reclaim = NULL;
 +	struct iso_node *fresh, *cur;
 +	struct rb_node **p, *q = NULL;
 +
-+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
-+	if (!fresh)
++	iso_might_sleep();
++	fresh = iso_node_alloc_raw();
++	if (!fresh) {
++		path_put(real);
 +		return NULL;
-+	fresh->obj = kzalloc(sizeof(*fresh->obj), GFP_KERNEL);
++	}
++	fresh->obj = iso_obj_alloc();
 +	if (!fresh->obj) {
-+		kfree(fresh);
++		iso_node_free_raw(fresh);
++		path_put(real);
 +		return NULL;
 +	}
 +	fresh->name = kstrdup(name, GFP_KERNEL);
 +	if (!fresh->name) {
-+		kfree(fresh->obj);
-+		kfree(fresh);
++		iso_obj_free_raw(fresh->obj);
++		iso_node_free_raw(fresh);
++		path_put(real);
 +		return NULL;
 +	}
 +	fresh->parent = parent;
@@ -9922,7 +10811,24 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	fresh->obj->backend = be;
 +	spin_lock_init(&fresh->obj->bind_lock);
 +
-+	spin_lock(&info->tree_lock);
++	/* Fully initialize fresh before publishing it in the rb-tree so
++	 * concurrent lookup/readdir never observe mode==0 or missing label. */
++	node_paint_attach(fresh, real->dentry->d_inode, st);
++	if (rule) {
++		dev_t vdev = isolview_dev_for_node(info, fresh);
++
++		if (vdev)
++			fresh->obj->dev = vdev;
++	}
++	fresh->obj->fwd = *real;
++	fresh->obj->fwd_state = FWD_LIVE;
++	fresh->obj->live_readonly = readonly;
++	fresh->obj->pt_rule = rule;
++	fresh->obj->pt_depth = depth;
++	fresh->obj->fwd_pid = fwd_pid;
++	fresh->obj->face_start = face_start;
++
++	iso_tree_lock(info);
 +	p = &parent->obj->children.rb_node;
 +	while (*p) {
 +		int cmp;
@@ -9937,28 +10843,58 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +		} else {
 +			bool match = false;
 +
-+			spin_lock(&cur->obj->bind_lock);
++			iso_bind_lock(cur->obj);
 +			if (cur->obj->state == NODE_ABSENT &&
 +			    cur->obj->fwd_state == FWD_LIVE &&
 +			    cur->obj->fwd.dentry == real->dentry &&
 +			    cur->obj->fwd.mnt == real->mnt)
 +				match = true;
-+			spin_unlock(&cur->obj->bind_lock);
++			iso_bind_unlock(cur->obj);
 +			if (match) {
 +				cur->obj->inode_count++;
-+				spin_unlock(&info->tree_lock);
++				iso_tree_unlock(info);
++				iso_obj_release(fresh->obj);
 +				kfree(fresh->name);
-+				kfree(fresh->obj);
-+				kfree(fresh);
++				iso_obj_free_raw(fresh->obj);
++				iso_node_free_raw(fresh);
++				return cur;
++			}
++			/* Keep overrides, delta/tombstone entries, dyn nodes,
++			 * pt roots / O-override ancestors, and multi-link nodes;
++			 * allow live passthrough to shadow plain table NODE_BASE
++			 * rows (e.g. /dev/null, /dev/binder, /apex/...) and replace
++			 * stale transient NODE_ABSENT entries. */
++			if (cur->obj->baseline ||
++			    cur->obj->dyn_kind != ISO_DYN_NONE ||
++			    cur->obj->face_inst ||
++			    cur->obj->nlinks != 1 ||
++			    READ_ONCE(cur->obj->state) == NODE_DELTA ||
++			    READ_ONCE(cur->obj->state) == NODE_BASE_DELTA ||
++			    READ_ONCE(cur->obj->state) == NODE_GONE ||
++			    (cur->obj->pt_rule &&
++			     (cur->obj->pt_depth == 0 ||
++			      READ_ONCE(cur->obj->state) == NODE_BASE))) {
++				cur->obj->inode_count++;
++				iso_tree_unlock(info);
++				iso_obj_release(fresh->obj);
++				kfree(fresh->name);
++				iso_obj_free_raw(fresh->obj);
++				iso_node_free_raw(fresh);
 +				return cur;
 +			}
 +			rb_erase(&cur->rb, &parent->obj->children);
 +			RB_CLEAR_NODE(&cur->rb);
-+			if (cur->obj->state == NODE_ABSENT &&
-+			    !cur->obj->detached_children &&
-+			    RB_EMPTY_ROOT(&cur->obj->children)) {
-+				parent->obj->detached_children++;
-+				stale = cur->obj;
++			if (READ_ONCE(cur->obj->state) == NODE_ABSENT) {
++				cur->obj->detached = true;
++				if (!cur->obj->inode_count &&
++				    !cur->obj->detached_children &&
++				    RB_EMPTY_ROOT(&cur->obj->children)) {
++					list_del(&cur->link);
++					iso_obj_unchain(cur->obj);
++					reclaim = cur;
++				} else {
++					parent->obj->detached_children++;
++				}
 +			}
 +			break;
 +		}
@@ -9978,10 +10914,124 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	list_add_tail(&fresh->obj->link, &info->objects);
 +	rb_link_node(&fresh->rb, q, p);
 +	rb_insert_color(&fresh->rb, &parent->obj->children);
-+	spin_unlock(&info->tree_lock);
++	iso_tree_unlock(info);
 +
-+	if (stale)
-+		iso_finish_detach(stale, true);
++	if (reclaim) {
++		struct iso_object *robj = reclaim->obj;
++
++		iso_obj_release(robj);
++		kfree(reclaim->name);
++		iso_node_free_rcu(reclaim);
++		iso_obj_free_rcu(robj);
++	}
++	return fresh;
++}
++
++/* Race-free acquire for /proc/<pid> nodes. Returns a node with a temporary
++ * lookup pin (inode_count++) so concurrent evict_inode cannot reclaim it
++ * before isolview_iget() finishes. Caller must drop the pin via
++ * iso_obj_put_inode(). On PID reuse, detach the old node cleanly. */
++struct iso_node *iso_pid_acquire(struct iso_node *parent, const char *name,
++				 u64 start_time)
++{
++	struct isolview_backend *be = iso_backend(parent);
++	struct isolview_info *info = be->info;
++	struct iso_node *reclaim = NULL;
++	struct iso_node *fresh, *cur;
++	struct rb_node **p, *q = NULL;
++
++	iso_might_sleep();
++	parent = parent->obj->home;
++	fresh = iso_node_alloc_raw();
++	if (!fresh)
++		return NULL;
++	fresh->obj = iso_obj_alloc();
++	if (!fresh->obj) {
++		iso_node_free_raw(fresh);
++		return NULL;
++	}
++	fresh->name = kstrdup(name, GFP_KERNEL);
++	if (!fresh->name) {
++		iso_obj_free_raw(fresh->obj);
++		iso_node_free_raw(fresh);
++		return NULL;
++	}
++	fresh->parent = parent;
++	fresh->obj->dev = parent->obj->dev;
++	fresh->obj->casefold = parent->obj->casefold;
++	fresh->obj->children = RB_ROOT;
++	fresh->obj->home = fresh;
++	fresh->obj->nlinks = 1;
++	fresh->obj->inode_count = 1;
++	fresh->obj->backend = be;
++	spin_lock_init(&fresh->obj->bind_lock);
++
++	iso_tree_lock(info);
++	p = &parent->obj->children.rb_node;
++	while (*p) {
++		int cmp;
++
++		q = *p;
++		cur = rb_entry(q, struct iso_node, rb);
++		cmp = strcmp(name, cur->name);
++		if (cmp < 0) {
++			p = &q->rb_left;
++		} else if (cmp > 0) {
++			p = &q->rb_right;
++		} else {
++			bool reused;
++
++			iso_bind_lock(cur->obj);
++			reused = cur->obj->fwd_pid &&
++				 cur->obj->face_start != start_time;
++			iso_bind_unlock(cur->obj);
++			if (!reused) {
++				cur->obj->inode_count++;
++				iso_tree_unlock(info);
++				kfree(fresh->name);
++				iso_obj_free_raw(fresh->obj);
++				iso_node_free_raw(fresh);
++				return cur;
++			}
++			rb_erase(&cur->rb, &parent->obj->children);
++			RB_CLEAR_NODE(&cur->rb);
++			cur->obj->detached = true;
++			if (!cur->obj->inode_count && cur->obj->nlinks == 1 &&
++			    !cur->obj->detached_children &&
++			    RB_EMPTY_ROOT(&cur->obj->children)) {
++				list_del(&cur->link);
++				iso_obj_unchain(cur->obj);
++				reclaim = cur;
++			} else {
++				parent->obj->detached_children++;
++			}
++			break;
++		}
++	}
++	p = &parent->obj->children.rb_node;
++	q = NULL;
++	while (*p) {
++		int cmp;
++
++		q = *p;
++		cur = rb_entry(q, struct iso_node, rb);
++		cmp = strcmp(name, cur->name);
++		p = cmp < 0 ? &q->rb_left : &q->rb_right;
++	}
++	list_add_tail(&fresh->link, &info->nodes);
++	list_add_tail(&fresh->obj->link, &info->objects);
++	rb_link_node(&fresh->rb, q, p);
++	rb_insert_color(&fresh->rb, &parent->obj->children);
++	iso_tree_unlock(info);
++
++	if (reclaim) {
++		struct iso_object *robj = reclaim->obj;
++
++		iso_obj_release(robj);
++		kfree(reclaim->name);
++		iso_node_free_rcu(reclaim);
++		iso_obj_free_rcu(robj);
++	}
 +	return fresh;
 +}
 +
@@ -9993,7 +11043,11 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +static bool iso_private_leaf(struct iso_node *node)
 +{
 +	struct iso_object *obj = node->obj;
-+	struct iso_object *parent = node->parent->obj;
++	struct iso_object *parent;
++
++	if (!node->parent)
++		return false;
++	parent = node->parent->obj;
 +
 +	return obj->private_leaf && !obj->alias_exposed &&
 +	       !parent->alias_exposed && parent->inode_count == 1 &&
@@ -10011,7 +11065,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +{
 +	list_del(&node->link);
 +	kfree(node->name);
-+	kfree(node);
++	iso_node_free_raw(node);
 +}
 +
 +static struct iso_node *iso_node_insert(struct isolview_backend *be,
@@ -10022,18 +11076,18 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	struct iso_node *s, *node;
 +
 +	/* Allocate before taking the spinlock to link the node. */
-+	node = kzalloc(sizeof(*node), GFP_KERNEL);
++	node = iso_node_alloc_raw();
 +	if (!node)
 +		return NULL;
-+	node->obj = kzalloc(sizeof(*node->obj), GFP_KERNEL);
++	node->obj = iso_obj_alloc();
 +	if (!node->obj) {
-+		kfree(node);
++		iso_node_free_raw(node);
 +		return NULL;
 +	}
 +	node->name = kstrdup(name, GFP_KERNEL);
 +	if (!node->name) {
-+		kfree(node->obj);
-+		kfree(node);
++		iso_obj_free_raw(node->obj);
++		iso_node_free_raw(node);
 +		return NULL;
 +	}
 +	node->parent = parent;
@@ -10049,7 +11103,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	node->obj->backend = be;
 +	spin_lock_init(&node->obj->bind_lock);
 +
-+	spin_lock(&info->tree_lock);
++	iso_tree_lock(info);
 +	if (parent) {
 +		p = &parent->obj->children.rb_node;
 +		while (*p) {
@@ -10063,11 +11117,11 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +			else if (cmp > 0)
 +				p = &q->rb_right;
 +			else {
-+				spin_unlock(&info->tree_lock);
++				iso_tree_unlock(info);
 +				/* Duplicate. Free the unlinked node. */
 +				kfree(node->name);
-+				kfree(node->obj);
-+				kfree(node);
++				iso_obj_free_raw(node->obj);
++				iso_node_free_raw(node);
 +				return s;	/* already present */
 +			}
 +		}
@@ -10077,8 +11131,10 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	if (parent) {
 +		rb_link_node(&node->rb, q, p);
 +		rb_insert_color(&node->rb, &parent->obj->children);
++	} else {
++		RB_CLEAR_NODE(&node->rb);
 +	}
-+	spin_unlock(&info->tree_lock);
++	iso_tree_unlock(info);
 +	return node;
 +}
 +
@@ -10086,6 +11142,20 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +{
 +	parent = parent->obj->home;
 +	return iso_node_insert(iso_backend(parent), parent, name);
++}
++
++struct iso_node *iso_node_alloc_detached(struct iso_node *parent)
++{
++	struct iso_node *node;
++
++	parent = parent->obj->home;
++	node = iso_node_insert(iso_backend(parent), NULL, "");
++	if (!node)
++		return NULL;
++	node->obj->dev = parent->obj->dev;
++	node->obj->casefold = parent->obj->casefold;
++	node->obj->detached = true;
++	return node;
 +}
 +
 +/* Move this node to (np, new_name), keeping its inode as d_move does.
@@ -10104,9 +11174,9 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	nname = kstrdup(new_name, GFP_KERNEL);	/* Allocate outside tree_lock. */
 +	if (!nname)
 +		return -ENOMEM;
-+	spin_lock(&info->tree_lock);
++	iso_tree_lock(info);
 +	if (iso_node_find_raw(np, new_name)) {
-+		spin_unlock(&info->tree_lock);
++		iso_tree_unlock(info);
 +		kfree(nname);
 +		return -EEXIST;
 +	}
@@ -10128,7 +11198,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	}
 +	rb_link_node(&node->rb, q, p);
 +	rb_insert_color(&node->rb, &np->obj->children);
-+	spin_unlock(&info->tree_lock);
++	iso_tree_unlock(info);
 +	return 0;
 +}
 +
@@ -10149,7 +11219,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	struct isolview_info *info = obj->backend->info;
 +	bool free_obj = false;
 +
-+	spin_lock(&info->tree_lock);
++	iso_tree_lock(info);
 +	if (node != obj->home || obj->nlinks > 1) {
 +		/* Another link still references this object. Remove only this name. */
 +		if (node == obj->home) {
@@ -10162,21 +11232,29 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +				}
 +			}
 +			if (other)
-+				obj->home = other;
++				WRITE_ONCE(obj->home, other);
 +		}
 +		obj->nlinks--;
-+		rb_erase(&node->rb, &node->parent->obj->children);
-+		iso_node_free(node);
-+		spin_unlock(&info->tree_lock);
++		if (node->parent && !RB_EMPTY_NODE(&node->rb)) {
++			rb_erase(&node->rb, &node->parent->obj->children);
++			RB_CLEAR_NODE(&node->rb);
++		}
++		list_del(&node->link);
++		iso_tree_unlock(info);
++		kfree(node->name);
++		iso_node_free_rcu(node);
 +		return;
 +	}
 +	/* Private regular files have no base entry to mask. A new file
 +	 * with this name gets a distinct object even while old fds live.
 +	 */
 +	if (iso_private_leaf(node)) {
-+		rb_erase(&node->rb, &node->parent->obj->children);
++		if (node->parent && !RB_EMPTY_NODE(&node->rb)) {
++			rb_erase(&node->rb, &node->parent->obj->children);
++			RB_CLEAR_NODE(&node->rb);
++		}
 +		node->parent->obj->detached_children++;
-+		spin_unlock(&info->tree_lock);
++		iso_tree_unlock(info);
 +		node_kill(node);
 +		iso_finish_detach(obj, true);
 +		return;
@@ -10184,24 +11262,32 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	obj->private_leaf = false;
 +	if (!obj->inode_count && !obj->detached_children &&
 +	    RB_EMPTY_ROOT(&obj->children)) {
-+		rb_erase(&node->rb, &node->parent->obj->children);
-+		iso_node_free(node);
++		if (node->parent && !RB_EMPTY_NODE(&node->rb)) {
++			rb_erase(&node->rb, &node->parent->obj->children);
++			RB_CLEAR_NODE(&node->rb);
++		}
++		list_del(&node->link);
 +		iso_obj_unchain(obj);
 +		free_obj = true;
 +	} else if (READ_ONCE(obj->delta_d) || READ_ONCE(obj->state) == NODE_GONE) {
 +		/* Keep delta_d for open files after unlink. Mark the object
 +		 * GONE through node_kill so bind_lock protects the change. */
-+		if (!keep_in_tree) {
++		if (!keep_in_tree && node->parent && !RB_EMPTY_NODE(&node->rb)) {
 +			rb_erase(&node->rb, &node->parent->obj->children);
++			RB_CLEAR_NODE(&node->rb);
 +			/* Keep on info->nodes for unmount. */
 +		}
-+		spin_unlock(&info->tree_lock);
++		iso_tree_unlock(info);
 +		node_kill(node);
 +		return;
 +	}
-+	spin_unlock(&info->tree_lock);
-+	if (free_obj)
-+		iso_obj_free(obj);	/* Release outside the lock. This can sleep. */
++	iso_tree_unlock(info);
++	if (free_obj) {
++		iso_obj_release(obj);	/* Release outside the lock. This can sleep. */
++		kfree(node->name);
++		iso_node_free_rcu(node);
++		iso_obj_free_rcu(obj);
++	}
 +}
 +
 +void iso_node_drop(struct iso_node *node)
@@ -10217,24 +11303,50 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +				struct iso_node *parent, const char *name,
 +				struct iso_node *target)
 +{
-+	struct iso_node *node;
-+	struct iso_object *fresh;
++	struct iso_node *node, *s;
++	struct rb_node **p, *q = NULL;
 +
 +	parent = parent->obj->home;
 +	target = target->obj->home;
-+	node = iso_node_insert(iso_backend(parent), parent, name);
++	node = iso_node_alloc_raw();
 +	if (!node)
 +		return NULL;
-+	if (node->obj == target->obj)
-+		return node;
-+	fresh = node->obj;
-+	spin_lock(&info->tree_lock);
-+	iso_obj_unchain(fresh);
++	node->name = kstrdup(name, GFP_KERNEL);
++	if (!node->name) {
++		iso_node_free_raw(node);
++		return NULL;
++	}
++	node->parent = parent;
++
++	iso_tree_lock(info);
++	p = &parent->obj->children.rb_node;
++	while (*p) {
++		int cmp;
++
++		q = *p;
++		s = rb_entry(q, struct iso_node, rb);
++		cmp = strcmp(name, s->name);
++		if (cmp < 0)
++			p = &q->rb_left;
++		else if (cmp > 0)
++			p = &q->rb_right;
++		else {
++			struct iso_node *ret_node =
++				(s->obj == target->obj) ? s : NULL;
++
++			iso_tree_unlock(info);
++			kfree(node->name);
++			iso_node_free_raw(node);
++			return ret_node;
++		}
++	}
 +	node->obj = target->obj;
 +	node->obj->private_leaf = false;
 +	node->obj->nlinks++;
-+	spin_unlock(&info->tree_lock);
-+	iso_obj_free(fresh);
++	list_add_tail(&node->link, &info->nodes);
++	rb_link_node(&node->rb, q, p);
++	rb_insert_color(&node->rb, &parent->obj->children);
++	iso_tree_unlock(info);
 +	return node;
 +}
 +
@@ -10851,10 +11963,12 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +		return 0;
 +	p = buf + PATH_MAX - 1;
 +	*p = '\0';
++	iso_tree_lock(info);
 +	for (cur = node; cur && cur->parent; cur = cur->parent) {
 +		size_t nlen = strlen(cur->name);
 +
 +		if ((size_t)(p - buf) < nlen + 1) {
++			iso_tree_unlock(info);
 +			__putname(buf);
 +			return 0;
 +		}
@@ -10862,6 +11976,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +		memcpy(p, cur->name, nlen);
 +		*--p = '/';
 +	}
++	iso_tree_unlock(info);
 +	if (!*p)
 +		*--p = '/';
 +	dev = isolview_dev_for_abs(info, p);
@@ -10894,14 +12009,13 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +		if (root.mnt && root.mnt->mnt_sb &&
 +		    root.mnt->mnt_sb->s_magic == ISOLVIEW_MAGIC)
 +			info = root.mnt->mnt_sb->s_fs_info;
-+		path_put(&root);
 +	}
 +	if (!info || !info->snapshot || !info->snapshot->ndevmap)
-+		return -1;
++		goto out_put_root;
 +
 +	buf = __getname();
 +	if (!buf)
-+		return -1;
++		goto out_put_root;
 +	p = d_path(path, buf, PATH_MAX);
 +	if (IS_ERR(p) || p[0] != '/')
 +		goto out;
@@ -10918,6 +12032,9 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	}
 +out:
 +	__putname(buf);
++out_put_root:
++	if (root.mnt)
++		path_put(&root);
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(isolview_path_mnt_id);
@@ -10942,15 +12059,19 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +		return true;
 +	p = buf + PATH_MAX - 1;
 +	*p = '\0';
++	iso_tree_lock(info);
 +	for (cur = node; cur && cur->parent; cur = cur->parent) {
 +		size_t nlen = strlen(cur->name);
 +
-+		if ((size_t)(p - buf) < nlen + 1)
++		if ((size_t)(p - buf) < nlen + 1) {
++			iso_tree_unlock(info);
 +			goto out;
++		}
 +		p -= nlen;
 +		memcpy(p, cur->name, nlen);
 +		*--p = '/';
 +	}
++	iso_tree_unlock(info);
 +	if (!*p)
 +		*--p = '/';
 +	entry = isolview_devmap_find(info->snapshot, p, NULL);
@@ -11114,6 +12235,7 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +
 +		if (!canon) {
 +			kfree(r->path);
++			r->path = NULL;
 +			return -ENOMEM;
 +		}
 +		kfree(r->path);
@@ -11318,6 +12440,10 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +			struct iso_row r;
 +			struct iso_node *node;
 +
++			if (!p[1]) {
++				ret = -EINVAL;
++				goto out;
++			}
 +			ret = iso_parse_e(info, p + 2, ver, &r, esc);
 +			/* A dedicated table owns the entire subtree, including
 +			 * its root. Never fall back to stale entries in the root table.
@@ -11695,12 +12821,14 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +							node_paint_attach(nd, d_inode(real.dentry), &st);
 +						path_put(&real);
 +					} else {
++						char *lbl;
++
 +						nd->obj->mode = S_IFREG | 0444;
 +						nd->obj->nlink = 1;
 +						nd->obj->dev = cur->obj->dev;
-+						if (cur->obj->label)
-+							iso_label_take(nd,
-+								kstrdup(cur->obj->label, GFP_KERNEL),
++						lbl = iso_label_dup(cur->obj);
++						if (lbl)
++							iso_label_take(nd, lbl,
 +								ISO_LABEL_LIVE);
 +					}
 +					nd->obj->state = NODE_BASE;
@@ -11848,11 +12976,14 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +	struct isolview_info *info = iso_backend(node)->info;
 +	struct iso_object *obj = node->obj;
 +
-+	spin_lock(&info->tree_lock);
-+	iso_node_free(node);
++	iso_tree_lock(info);
++	list_del(&node->link);
 +	list_del(&obj->link);
-+	spin_unlock(&info->tree_lock);
-+	iso_obj_free(obj);
++	iso_tree_unlock(info);
++	iso_obj_release(obj);
++	kfree(node->name);
++	iso_node_free_rcu(node);
++	iso_obj_free_rcu(obj);
 +}
 +
 +struct inode *isolview_face_inode_get(struct isolview_info *info,
@@ -12213,10 +13344,10 @@ index 0000000000000000000000000000000000000000..8eff913b810e061c35ff548159fecd10
 +}
 diff --git a/fs/isolview/xattr.c b/fs/isolview/xattr.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c0dd31e31
+index 000000000..c36f10e93
 --- /dev/null
 +++ b/fs/isolview/xattr.c
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,653 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -12270,6 +13401,11 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +
 +	if (!node)
 +		return -ENODATA;
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(iso_backend(node)->info, node);
++		if (!node)
++			return -ENODATA;
++	}
 +	full = xattr_full_name(handler, name);
 +	if (node->obj->fwd_state == FWD_LIVE) {
 +		struct path fp;
@@ -12286,11 +13422,15 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +	if (!delta_bound(node))
 +		return -ENODATA;
 +	{
++		struct isolview_info *info = inode->i_sb->s_fs_info;
 +		struct dentry *bd = delta_dget_face(node, dentry);
++		const struct cred *old;
 +
 +		if (!bd)
 +			return -ENODATA;
++		old = override_creds(info->cred);
 +		ret = vfs_getxattr(&init_user_ns, bd, full, buffer, size);
++		revert_creds(old);
 +		dput(bd);
 +		return ret;
 +	}
@@ -12312,6 +13452,11 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +
 +	if (!node)
 +		return -ENODATA;
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(info, node);
++		if (!node)
++			return -ENODATA;
++	}
 +	if (iso_readonly(node))
 +		return -EROFS;
 +	full = xattr_full_name(handler, name);
@@ -12322,11 +13467,17 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +
 +		if (!fwd_get(node->obj, &fp))
 +			return -ENODATA;
++		ret = mnt_want_write(fp.mnt);
++		if (ret) {
++			path_put(&fp);
++			return ret;
++		}
 +		if (!buffer)
 +			ret = vfs_removexattr(&init_user_ns, fp.dentry, full);
 +		else
 +			ret = vfs_setxattr(&init_user_ns, fp.dentry, full,
 +					   buffer, size, flags);
++		mnt_drop_write(fp.mnt);
 +		path_put(&fp);
 +		return ret;
 +	}
@@ -12339,22 +13490,27 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +		if (ret)
 +			return ret;
 +	}
-+	old = override_creds(info->cred);
 +	{
++		struct vfsmount *dmnt = iso_backend(node)->delta_root.mnt;
 +		struct dentry *bd = delta_dget_face(node, dentry);
 +
-+		if (!bd) {
-+			revert_creds(old);
++		if (!bd)
 +			return -ENODATA;
++		ret = mnt_want_write(dmnt);
++		if (ret) {
++			dput(bd);
++			return ret;
 +		}
++		old = override_creds(info->cred);
 +		if (!buffer)
 +			ret = vfs_removexattr(&init_user_ns, bd, full);
 +		else
 +			ret = vfs_setxattr(&init_user_ns, bd, full,
 +					   buffer, size, flags);
++		revert_creds(old);
++		mnt_drop_write(dmnt);
 +		dput(bd);
 +	}
-+	revert_creds(old);
 +	return ret;
 +}
 +
@@ -12374,6 +13530,60 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +	return 0;
 +}
 +
++static enum iso_label_src iso_label_src_get(struct iso_object *obj)
++{
++	enum iso_label_src src;
++
++	iso_bind_lock(obj);
++	src = obj->label_src;
++	iso_bind_unlock(obj);
++	return src;
++}
++
++bool iso_label_has(struct iso_object *obj)
++{
++	bool has;
++
++	iso_bind_lock(obj);
++	has = obj->label != NULL;
++	iso_bind_unlock(obj);
++	return has;
++}
++
++char *iso_label_dup(struct iso_object *obj)
++{
++	size_t len;
++	char *buf;
++
++	for (;;) {
++		iso_bind_lock(obj);
++		if (!obj->label) {
++			iso_bind_unlock(obj);
++			return NULL;
++		}
++		len = strlen(obj->label) + 1;
++		iso_bind_unlock(obj);
++
++		buf = kmalloc(len, GFP_KERNEL);
++		if (!buf)
++			return NULL;
++
++		iso_bind_lock(obj);
++		if (!obj->label) {
++			iso_bind_unlock(obj);
++			kfree(buf);
++			return NULL;
++		}
++		if (strlen(obj->label) + 1 <= len) {
++			memcpy(buf, obj->label, strlen(obj->label) + 1);
++			iso_bind_unlock(obj);
++			return buf;
++		}
++		iso_bind_unlock(obj);
++		kfree(buf);
++	}
++}
++
 +/* Consume a kmalloc string for the view label. Only SET may replace
 + * an existing T0 or SET label. Other labels may be recomputed.
 + * On rejection free owned and return false. NULL also returns false.
@@ -12381,25 +13591,38 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +bool iso_label_take(struct iso_node *node, char *owned,
 +		    enum iso_label_src src)
 +{
++	struct iso_object *obj = node->obj;
++	char *old;
++
 +	if (!owned)
 +		return false;
++	iso_bind_lock(obj);
 +	if (src != ISO_LABEL_SET &&
-+	    (node->obj->label_src == ISO_LABEL_T0 ||
-+	     node->obj->label_src == ISO_LABEL_SET)) {
++	    (obj->label_src == ISO_LABEL_T0 ||
++	     obj->label_src == ISO_LABEL_SET)) {
++		iso_bind_unlock(obj);
 +		kfree(owned);
 +		return false;
 +	}
-+	kfree(node->obj->label);
-+	node->obj->label = owned;
-+	node->obj->label_src = src;
++	old = obj->label;
++	obj->label = owned;
++	obj->label_src = src;
++	iso_bind_unlock(obj);
++	kfree(old);
 +	return true;
 +}
 +
 +void iso_label_clear(struct iso_node *node)
 +{
-+	kfree(node->obj->label);
-+	node->obj->label = NULL;
-+	node->obj->label_src = ISO_LABEL_NONE;
++	struct iso_object *obj = node->obj;
++	char *old;
++
++	iso_bind_lock(obj);
++	old = obj->label;
++	obj->label = NULL;
++	obj->label_src = ISO_LABEL_NONE;
++	iso_bind_unlock(obj);
++	kfree(old);
 +}
 +
 +/* Inherit the entire parent label, including categories. Children of
@@ -12410,20 +13633,24 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +void iso_label_birth(struct iso_node *node, struct iso_node *parent,
 +		     struct inode *inode)
 +{
-+	char *tctx = NULL, *nctx;
++	char *tctx = NULL, *nctx, *copy;
 +	u32 sid = 0, tlen = 0;
 +	const char *mls;
 +	int ncolon;
 +
-+	if (parent && parent->obj->label) {
-+		nctx = kstrdup(parent->obj->label, GFP_KERNEL);
-+		if (!nctx)
-+			return;
++	nctx = parent ? iso_label_dup(parent->obj) : NULL;
++	if (nctx) {
 +		if (!iso_label_take(node, nctx, ISO_LABEL_BIRTH))
 +			return;
-+		if (inode)
-+			security_inode_setsecurity(inode, "selinux", nctx,
-+						  strlen(nctx) + 1, 0);
++		if (inode) {
++			copy = iso_label_dup(node->obj);
++			if (copy) {
++				security_inode_setsecurity(inode, "selinux",
++							   copy,
++							   strlen(copy) + 1, 0);
++				kfree(copy);
++			}
++		}
 +		return;
 +	}
 +	security_cred_getsecid(current_cred(), &sid);
@@ -12437,35 +13664,46 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +			ncolon++;
 +	}
 +	if (ncolon < 3) {
-+		kfree(tctx);
++		security_release_secctx(tctx, tlen);
 +		return;
 +	}
 +	nctx = kasprintf(GFP_KERNEL, "u:object_r:app_data_file:%s", mls);
-+	kfree(tctx);
++	security_release_secctx(tctx, tlen);
 +	if (!nctx)
 +		return;
 +	if (!iso_label_take(node, nctx, ISO_LABEL_BIRTH))
 +		return;
-+	if (inode)
-+		security_inode_setsecurity(inode, "selinux", nctx,
-+					  strlen(nctx) + 1, 0);
++	if (inode) {
++		copy = iso_label_dup(node->obj);
++		if (copy) {
++			security_inode_setsecurity(inode, "selinux", copy,
++						   strlen(copy) + 1, 0);
++			kfree(copy);
++		}
++	}
 +}
 +
 +void node_paint_label(struct inode *inode, struct inode *dir,
 +		      struct iso_node *node, const struct qstr *name)
 +{
-+	if (node->obj->label_src != ISO_LABEL_NONE)
++	int ret;
++
++	if (iso_label_src_get(node->obj) != ISO_LABEL_NONE)
 +		return;
 +	if (delta_backed(node)) {
 +		/* iso_label_birth supplies the view label. init_security
 +		 * only handles the may_create and associate checks. */
-+		security_inode_init_security(inode, dir, name,
-+					     isolview_initxattrs, node);
++		ret = security_inode_init_security(inode, dir, name,
++						   isolview_initxattrs, node);
++		if (ret && ret != -EOPNOTSUPP)
++			pr_debug("isolview: init_security failed: %d\n", ret);
 +		iso_label_birth(node, iso_inode_node(dir), inode);
 +		return;
 +	}
-+	security_inode_init_security(inode, dir, name,
-+				     isolview_initxattrs, node);
++	ret = security_inode_init_security(inode, dir, name,
++					   isolview_initxattrs, node);
++	if (ret && ret != -EOPNOTSUPP)
++		pr_debug("isolview: init_security failed: %d\n", ret);
 +}
 +
 +/* Live files on procfs or sysfs may use genfscon without an on-disk
@@ -12478,7 +13716,7 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +	void *ctx = NULL;
 +	int n;
 +
-+	if (node->obj->label_src != ISO_LABEL_NONE)
++	if (iso_label_src_get(node->obj) != ISO_LABEL_NONE)
 +		return;
 +	n = security_inode_getsecurity(&init_user_ns, src, "selinux",
 +				      &ctx, true);
@@ -12504,29 +13742,26 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +
 +	if (!node || !node->obj || !node->obj->inode || !node->obj->face_tgid)
 +		return;
-+	t = find_task_by_vpid(node->obj->face_tgid);
-+	if (!t)
-+		return;
-+	get_task_struct(t);
 +	rcu_read_lock();
-+	cred = __task_cred(t);
-+	security_cred_getsecid(cred, &sid);
++	t = find_task_by_vpid(node->obj->face_tgid);
++	if (t && t->start_time == READ_ONCE(node->obj->face_start) &&
++	    isolview_pid_visible(iso_backend(node)->info, t)) {
++		cred = __task_cred(t);
++		security_cred_getsecid(cred, &sid);
++	}
 +	rcu_read_unlock();
-+	put_task_struct(t);
 +	if (!sid)
 +		return;
 +	err = security_secid_to_secctx(sid, &ctx, &len);
-+	if (err < 0) {
-+		kfree(ctx);
++	if (err < 0)
 +		return;
-+	}
 +	if (!iso_label_take(node, kmemdup_nul(ctx, len, GFP_KERNEL),
 +			    ISO_LABEL_LIVE)) {
-+		kfree(ctx);
++		security_release_secctx(ctx, len);
 +		return;
 +	}
 +	security_inode_setsecurity(node->obj->inode, "selinux", ctx, len, 0);
-+	kfree(ctx);
++	security_release_secctx(ctx, len);
 +}
 +
 +static int isolview_xattr_get(const struct xattr_handler *handler,
@@ -12548,10 +13783,11 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +	if (node && node->obj->fwd_state == FWD_LIVE && node->obj->fwd_pid) {
 +		struct task_struct *t;
 +		const struct cred *cred;
-+		u32 sid;
++		u32 sid = 0;
 +		char *ctx = NULL;
 +		u32 len;
 +		pid_t pid;
++		bool found = false;
 +		int err;
 +
 +		if (strcmp(name, "selinux"))
@@ -12559,56 +13795,67 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +							inode, name,
 +							buffer, size);
 +
-+		if (!node->obj->fwd_pid)
++		pid = READ_ONCE(node->obj->fwd_pid);
++		if (!pid)
 +			return -ENODATA;
-+		pid = node->obj->fwd_pid;
-+		t = find_task_by_vpid(pid);
-+		if (!t)
-+			return -ENODATA;
-+		get_task_struct(t);
 +		rcu_read_lock();
-+		cred = __task_cred(t);
-+		security_cred_getsecid(cred, &sid);
-+		rcu_read_unlock();
-+		err = security_secid_to_secctx(sid, &ctx, &len);
-+		put_task_struct(t);
-+		if (err < 0) {
-+			kfree(ctx);
-+			return -ENODATA;
++		t = find_task_by_vpid(pid);
++		if (t && t->start_time == READ_ONCE(node->obj->face_start) &&
++		    isolview_pid_visible(iso_backend(node)->info, t)) {
++			cred = __task_cred(t);
++			security_cred_getsecid(cred, &sid);
++			found = true;
 +		}
++		rcu_read_unlock();
++		if (!found || !sid)
++			return -ENODATA;
++		err = security_secid_to_secctx(sid, &ctx, &len);
++		if (err < 0)
++			return -ENODATA;
 +		if (buffer) {
 +			if (size < len) {
-+				kfree(ctx);
++				security_release_secctx(ctx, len);
 +				return -ERANGE;
 +			}
 +			memcpy(buffer, ctx, len);
 +		}
-+		kfree(ctx);
++		security_release_secctx(ctx, len);
 +		return len;
 +	}
 +
 +
 +	if (!node)
 +		return -ENODATA;
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(iso_backend(node)->info, node);
++		if (!node)
++			return -ENODATA;
++	}
 +	/* Forward other security.* attributes, including capability. */
 +	if (strcmp(name, "selinux"))
 +		return isolview_xattr_get_delta(handler, dentry, inode, name,
 +						buffer, size);
-+	if (!node->obj->label)
++	iso_bind_lock(node->obj);
++	if (!node->obj->label) {
++		iso_bind_unlock(node->obj);
 +		return -ENODATA;
++	}
 +	len = strlen(node->obj->label) + 1;
 +	if (buffer) {
-+		if (size < len)
++		if (size < len) {
++			iso_bind_unlock(node->obj);
 +			return -ERANGE;
++		}
 +		memcpy(buffer, node->obj->label, len);
 +	}
++	iso_bind_unlock(node->obj);
 +	return (int)len;
 +}
 +
-+/* Write security.* to delta first. For security.selinux also update
-+ * node->obj->label. After handler->set succeeds, VFS calls
-+ * security_inode_post_setxattr to update the in-kernel SID.
-+ * Calling security_inode_setsecurity here would recurse. */
++/* Never overwrite the backing file's security.selinux (which identifies
++ * mt_delta_file). For security.selinux update only the in-memory view label.
++ * For other security.* attributes forward to delta. After handler->set
++ * succeeds, VFS calls security_inode_post_setxattr to update the SID. */
 +static int isolview_xattr_set_security(const struct xattr_handler *handler,
 +				       struct user_namespace *mnt_userns,
 +				       struct dentry *dentry, struct inode *inode,
@@ -12616,20 +13863,26 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +				       size_t size, int flags)
 +{
 +	struct iso_node *node = iso_inode_node(inode);
-+	int ret;
 +
-+	ret = isolview_xattr_set_delta(handler, mnt_userns, dentry, inode,
-+				       name, buffer, size, flags);
-+	if (ret)
-+		return ret;
-+	if (!node || strcmp(name, "selinux"))
++	if (!node)
++		return -ENODATA;
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(iso_backend(node)->info, node);
++		if (!node)
++			return -ENODATA;
++	}
++	if (!strcmp(name, "selinux")) {
++		if (iso_readonly(node))
++			return -EROFS;
++		if (!buffer)
++			iso_label_clear(node);
++		else if (!iso_label_take(node, kstrndup(buffer, size, GFP_KERNEL),
++					ISO_LABEL_SET))
++			return -ENOMEM;
 +		return 0;
-+	if (!buffer)
-+		iso_label_clear(node);
-+	else if (!iso_label_take(node, kstrndup(buffer, size, GFP_KERNEL),
-+				ISO_LABEL_SET))
-+		return -ENOMEM;
-+	return 0;
++	}
++	return isolview_xattr_set_delta(handler, mnt_userns, dentry, inode,
++					name, buffer, size, flags);
 +}
 +
 +static const struct xattr_handler isolview_xattr_handler = {
@@ -12670,6 +13923,11 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +
 +	if (!node)
 +		return 0;
++	if (node->obj->fwd_state == FWD_ALIAS) {
++		node = iso_alias_canon(iso_backend(node)->info, node);
++		if (!node)
++			return 0;
++	}
 +
 +	/* For live files, fall back to SELinux alone if listing is unsupported. */
 +	if (node->obj->fwd_state == FWD_LIVE) {
@@ -12690,33 +13948,41 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +	}
 +
 +	if (delta_backed(node)) {
++		struct isolview_info *info = dentry->d_sb->s_fs_info;
 +		struct dentry *dd = delta_dget_face(node, dentry);
++		const struct cred *old;
 +
 +		if (!dd)
 +			return 0;
++		old = override_creds(info->cred);
 +		dlen = vfs_listxattr(dd, NULL, 0);
 +		if (dlen < 0) {
++			revert_creds(old);
 +			dput(dd);
 +			return dlen;
 +		}
 +		if (dlen) {
 +			dbuf = kmalloc(dlen, GFP_KERNEL);
 +			if (!dbuf) {
++				revert_creds(old);
 +				dput(dd);
 +				return -ENOMEM;
 +			}
 +			dlen = vfs_listxattr(dd, dbuf, dlen);
++			revert_creds(old);
 +			dput(dd);
 +			if (dlen < 0) {
 +				kfree(dbuf);
 +				return dlen;
 +			}
 +		} else {
++			revert_creds(old);
 +			dput(dd);
 +		}
 +	}
 +
-+	if (node->obj->label && !xattr_list_has(dbuf, dlen, selinux_name))
++	if (iso_label_has(node->obj) &&
++	    !xattr_list_has(dbuf, dlen, selinux_name))
 +		has_selinux = true;
 +
 +	total = (has_selinux ? slen : 0) + dlen;
@@ -12736,7 +14002,7 @@ index 0000000000000000000000000000000000000000..861080491950b60f936e3e843d60332c
 +	return total;
 +}
 diff --git a/fs/namei.c b/fs/namei.c
-index 8e9c0b567faaead303046e937e384e308bd4206c..9c3a7d1c64a6f263fa25db40e0f71d6e9d03efa2 100644
+index 8e9c0b567..9c3a7d1c6 100644
 --- a/fs/namei.c
 +++ b/fs/namei.c
 @@ -40,6 +40,7 @@
@@ -12835,7 +14101,7 @@ index 8e9c0b567faaead303046e937e384e308bd4206c..9c3a7d1c64a6f263fa25db40e0f71d6e
  	if (unlikely(nd->path.dentry == nd->path.mnt->mnt_root)) {
  		struct path path;
  		unsigned seq;
-@@ -1918,6 +1953,9 @@ in_root:
+@@ -1918,6 +1953,9 @@ static struct dentry *follow_dotdot_rcu(struct nameidata *nd)
  static struct dentry *follow_dotdot(struct nameidata *nd)
  {
  	struct dentry *parent;
@@ -12870,7 +14136,7 @@ index 8e9c0b567faaead303046e937e384e308bd4206c..9c3a7d1c64a6f263fa25db40e0f71d6e
  
  in_root:
 diff --git a/fs/namespace.c b/fs/namespace.c
-index 4d910be7cc9a3bc2e126e8a58fc88c0eda7e825f..36f8f143dd83a142c0f2f812d53889e00b6fe26c 100644
+index 4d910be7c..36f8f143d 100644
 --- a/fs/namespace.c
 +++ b/fs/namespace.c
 @@ -12,8 +12,12 @@
@@ -13015,7 +14281,7 @@ index 4d910be7cc9a3bc2e126e8a58fc88c0eda7e825f..36f8f143dd83a142c0f2f812d53889e0
  		if (!is_subdir(r->mnt_mountpoint, dentry))
  			continue;
  
-@@ -1945,6 +2039,11 @@ out:
+@@ -1945,6 +2039,11 @@ struct mount *copy_tree(struct mount *mnt, struct dentry *dentry,
  	return q;
  }
  
@@ -13372,7 +14638,7 @@ index 4d910be7cc9a3bc2e126e8a58fc88c0eda7e825f..36f8f143dd83a142c0f2f812d53889e0
  {
  	return to_mnt_ns(ns)->user_ns;
 diff --git a/fs/proc/base.c b/fs/proc/base.c
-index 44904de62ced5754c531bd0421a223efe42de936..a42a698aeab62fa15a9f0dc68924185116352f77 100644
+index 44904de62..a42a698ae 100644
 --- a/fs/proc/base.c
 +++ b/fs/proc/base.c
 @@ -53,6 +53,7 @@
@@ -13421,7 +14687,7 @@ index 44904de62ced5754c531bd0421a223efe42de936..a42a698aeab62fa15a9f0dc689241851
  proc_map_files_instantiate(struct dentry *dentry,
  			   struct task_struct *task, const void *ptr)
 diff --git a/fs/proc/fd.c b/fs/proc/fd.c
-index 913bef0d2a36c4ed0d49dfba1b18cac612cdbe5f..ee27985c83903cfeacdb6dcc2bb9629e4d03798f 100644
+index 913bef0d2..ee27985c8 100644
 --- a/fs/proc/fd.c
 +++ b/fs/proc/fd.c
 @@ -1,6 +1,7 @@
@@ -13458,7 +14724,7 @@ index 913bef0d2a36c4ed0d49dfba1b18cac612cdbe5f..ee27985c83903cfeacdb6dcc2bb9629e
  	/* show_fd_locks() never deferences files so a stale value is safe */
  	show_fd_locks(m, file, files);
 diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
-index 37f6cefe07be3a2e39a2f1ed90894e9159bfef70..247433129e5c204f9c63a7bc9e36d8043fb2a998 100644
+index 37f6cefe0..247433129 100644
 --- a/fs/proc/task_mmu.c
 +++ b/fs/proc/task_mmu.c
 @@ -19,6 +19,7 @@
@@ -13479,7 +14745,7 @@ index 37f6cefe07be3a2e39a2f1ed90894e9159bfef70..247433129e5c204f9c63a7bc9e36d804
  		pgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;
  	}
 diff --git a/fs/proc_namespace.c b/fs/proc_namespace.c
-index 846f9455ae226bf0696a550a5558af977f1de7af..37533840b53d8f24ca01ba9dabfe2c2acb29b4a0 100644
+index 846f9455a..37533840b 100644
 --- a/fs/proc_namespace.c
 +++ b/fs/proc_namespace.c
 @@ -8,6 +8,8 @@
@@ -13556,7 +14822,7 @@ index 846f9455ae226bf0696a550a5558af977f1de7af..37533840b53d8f24ca01ba9dabfe2c2a
  {
  	return mounts_open_common(inode, file, show_vfsmnt);
 diff --git a/fs/quota/quota.c b/fs/quota/quota.c
-index 052f143e2e0e11b7dbd85e4644c810d0cf3cf94f..bdd10947c2c92919d5d707b219b055c9e4f9c913 100644
+index 052f143e2..bdd10947c 100644
 --- a/fs/quota/quota.c
 +++ b/fs/quota/quota.c
 @@ -976,6 +976,8 @@ SYSCALL_DEFINE4(quotactl_fd, unsigned int, fd, unsigned int, cmd,
@@ -13607,7 +14873,7 @@ index 052f143e2e0e11b7dbd85e4644c810d0cf3cf94f..bdd10947c2c92919d5d707b219b055c9
  	fdput(f);
  	return ret;
 diff --git a/fs/stat.c b/fs/stat.c
-index ef50573c72a2692908d5ad8bcd68e9a09e501c78..259713bebb9b8e93ffebe7d8d76aba0863effa62 100644
+index ef50573c7..259713beb 100644
 --- a/fs/stat.c
 +++ b/fs/stat.c
 @@ -7,6 +7,7 @@
@@ -13618,7 +14884,7 @@ index ef50573c72a2692908d5ad8bcd68e9a09e501c78..259713bebb9b8e93ffebe7d8d76aba08
  #include <linux/mm.h>
  #include <linux/errno.h>
  #include <linux/file.h>
-@@ -233,10 +234,21 @@ retry:
+@@ -233,10 +234,21 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
  	error = vfs_getattr(&path, stat, request_mask, flags);
  
  	stat->mnt_id = real_mount(path.mnt)->mnt_id;
@@ -13644,7 +14910,7 @@ index ef50573c72a2692908d5ad8bcd68e9a09e501c78..259713bebb9b8e93ffebe7d8d76aba08
  
  	/* Handle STATX_DIOALIGN for block devices. */
 diff --git a/fs/statfs.c b/fs/statfs.c
-index 96d1c3edf289c035b629a82060f5b5d7e5955595..90ff2a0fa3a3271c08fbeca888a2e14e68d19c87 100644
+index 96d1c3edf..90ff2a0fa 100644
 --- a/fs/statfs.c
 +++ b/fs/statfs.c
 @@ -6,6 +6,9 @@
@@ -13676,7 +14942,7 @@ index 96d1c3edf289c035b629a82060f5b5d7e5955595..90ff2a0fa3a3271c08fbeca888a2e14e
  	return error;
  }
  EXPORT_SYMBOL(vfs_statfs);
-@@ -103,6 +114,10 @@ retry:
+@@ -103,6 +114,10 @@ int user_statfs(const char __user *pathname, struct kstatfs *st)
  	error = user_path_at(AT_FDCWD, pathname, lookup_flags, &path);
  	if (!error) {
  		error = vfs_statfs(&path, st);
@@ -13700,7 +14966,7 @@ index 96d1c3edf289c035b629a82060f5b5d7e5955595..90ff2a0fa3a3271c08fbeca888a2e14e
  	return error;
 diff --git a/include/linux/isolation.h b/include/linux/isolation.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c78c98e79d73f7edf11cba9f0edee2452dddf2d
+index 000000000..4c78c98e7
 --- /dev/null
 +++ b/include/linux/isolation.h
 @@ -0,0 +1,204 @@
@@ -13910,7 +15176,7 @@ index 0000000000000000000000000000000000000000..4c78c98e79d73f7edf11cba9f0edee24
 +#endif /* _LINUX_ISOLATION_H */
 diff --git a/include/linux/isolation_carrier.h b/include/linux/isolation_carrier.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c5278acf09c90f98726668cd9384bb0558cb20aa
+index 000000000..c5278acf0
 --- /dev/null
 +++ b/include/linux/isolation_carrier.h
 @@ -0,0 +1,67 @@
@@ -13983,7 +15249,7 @@ index 0000000000000000000000000000000000000000..c5278acf09c90f98726668cd9384bb05
 +#endif /* _LINUX_ISOLATION_CARRIER_H */
 diff --git a/include/linux/isolation_table.h b/include/linux/isolation_table.h
 new file mode 100755
-index 0000000000000000000000000000000000000000..9634845bf940f586ccf9e2b71ea7a6cd860a46f5
+index 000000000..9634845bf
 --- /dev/null
 +++ b/include/linux/isolation_table.h
 @@ -0,0 +1,84 @@
@@ -14072,7 +15338,7 @@ index 0000000000000000000000000000000000000000..9634845bf940f586ccf9e2b71ea7a6cd
 +
 +#endif /* _LINUX_ISOLATION_TABLE_H */
 diff --git a/include/linux/proc_fs.h b/include/linux/proc_fs.h
-index ca9cd8a2569e94c076ed742103763b2ca985837b..5a8e8bccfa4f426edbdf4adac54b3485d0b5da53 100644
+index ca9cd8a25..5a8e8bccf 100644
 --- a/include/linux/proc_fs.h
 +++ b/include/linux/proc_fs.h
 @@ -153,6 +153,9 @@ struct bpf_iter_aux_info;
@@ -14086,7 +15352,7 @@ index ca9cd8a2569e94c076ed742103763b2ca985837b..5a8e8bccfa4f426edbdf4adac54b3485
  /*
   * The architecture which selects CONFIG_PROC_PID_ARCH_STATUS must
 diff --git a/include/linux/quota.h b/include/linux/quota.h
-index aed9f4dff843823d94f211ca80f11a4f3737f8e5..c36920fe793133f78c016c01a50b4ce3fe024a66 100644
+index aed9f4dff..c36920fe7 100644
 --- a/include/linux/quota.h
 +++ b/include/linux/quota.h
 @@ -447,7 +447,11 @@ struct quotactl_ops {
@@ -14103,7 +15369,7 @@ index aed9f4dff843823d94f211ca80f11a4f3737f8e5..c36920fe793133f78c016c01a50b4ce3
  };
  
 diff --git a/include/linux/sched.h b/include/linux/sched.h
-index 464d41843d17956769407acf84534eece3a3dedd..851954d8d74bb99b806ee735a901471d498fec30 100644
+index 464d41843..851954d8d 100644
 --- a/include/linux/sched.h
 +++ b/include/linux/sched.h
 @@ -1555,7 +1555,7 @@ struct task_struct {
@@ -14116,7 +15382,7 @@ index 464d41843d17956769407acf84534eece3a3dedd..851954d8d74bb99b806ee735a901471d
  	/*
  	 * New fields for task_struct should be added above here, so that
 diff --git a/kernel/Makefile b/kernel/Makefile
-index c6e7c752992963898500ab060f845593ae3db051..0c114a0ad26b5588df3a9685a5a9e7cb212a505a 100644
+index c6e7c7529..0c114a0ad 100644
 --- a/kernel/Makefile
 +++ b/kernel/Makefile
 @@ -7,6 +7,7 @@ obj-y     = fork.o exec_domain.o panic.o \
@@ -14129,7 +15395,7 @@ index c6e7c752992963898500ab060f845593ae3db051..0c114a0ad26b5588df3a9685a5a9e7cb
  	    notifier.o ksysfs.o cred.o reboot.o \
 diff --git a/kernel/isolation.c b/kernel/isolation.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..2c9384a053fdb6a818ec32724e8a46f8c4bf7fd0
+index 000000000..2c9384a05
 --- /dev/null
 +++ b/kernel/isolation.c
 @@ -0,0 +1,1970 @@
@@ -16105,10 +17371,10 @@ index 0000000000000000000000000000000000000000..2c9384a053fdb6a818ec32724e8a46f8
 +late_initcall(isolation_init);
 diff --git a/kernel/isolation_container.c b/kernel/isolation_container.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..9b5101114d2eda74c9190568787e66097da9dae5
+index 000000000..4b5d20659
 --- /dev/null
 +++ b/kernel/isolation_container.c
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,121 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * IsolView: Android kernel-level filesystem view isolation
@@ -16127,6 +17393,7 @@ index 0000000000000000000000000000000000000000..9b5101114d2eda74c9190568787e6609
 + */
 +#include <linux/cred.h>
 +#include <linux/mm.h>
++#include <linux/mnt_namespace.h>
 +#include <linux/init_task.h>
 +#include <linux/isolation.h>
 +#include <linux/nsproxy.h>
@@ -16202,6 +17469,7 @@ index 0000000000000000000000000000000000000000..9b5101114d2eda74c9190568787e6609
 +	if (!mnt_ns)
 +		return;
 +	ns = isolation_ns_get_by_mntns(mnt_ns);
++	put_mnt_ns(mnt_ns);
 +	if (!ns)
 +		return;
 +	mutex_lock(&isolation_group_lock);
@@ -16229,7 +17497,7 @@ index 0000000000000000000000000000000000000000..9b5101114d2eda74c9190568787e6609
 +}
 +EXPORT_SYMBOL_GPL(isolation_handle_isolated_name);
 diff --git a/kernel/nsproxy.c b/kernel/nsproxy.c
-index eec72ca962e249c94266192b77a3c1f92ec8e889..f394797c474a00bd6e75bd6b4ec6157ce125bf2b 100644
+index eec72ca96..f394797c4 100644
 --- a/kernel/nsproxy.c
 +++ b/kernel/nsproxy.c
 @@ -26,6 +26,7 @@
@@ -16240,7 +17508,7 @@ index eec72ca962e249c94266192b77a3c1f92ec8e889..f394797c474a00bd6e75bd6b4ec6157c
  
  static struct kmem_cache *nsproxy_cachep;
  
-@@ -234,15 +235,42 @@ out:
+@@ -234,15 +235,42 @@ int unshare_nsproxy_namespaces(unsigned long unshare_flags,
  	return err;
  }
  
@@ -16284,7 +17552,7 @@ index eec72ca962e249c94266192b77a3c1f92ec8e889..f394797c474a00bd6e75bd6b4ec6157c
  
  	if (ns)
 diff --git a/kernel/pid.c b/kernel/pid.c
-index 7e159a8b31f3d3bfe6944c6ae6593818ee877081..dcca4d3bbd2b1a80a114c3becbbf132a0f25ba35 100644
+index 7e159a8b3..dcca4d3bb 100644
 --- a/kernel/pid.c
 +++ b/kernel/pid.c
 @@ -42,6 +42,7 @@
@@ -16344,7 +17612,7 @@ index 7e159a8b31f3d3bfe6944c6ae6593818ee877081..dcca4d3bbd2b1a80a114c3becbbf132a
  EXPORT_SYMBOL_GPL(find_task_by_vpid);
  
 diff --git a/kernel/sys.c b/kernel/sys.c
-index ba7926d7b59cd7f7de2b6e543bdf049bd33147ed..4dd5cdc7148aa4dfb9145b3f6c5effde6b2c1123 100644
+index ba7926d7b..4dd5cdc71 100644
 --- a/kernel/sys.c
 +++ b/kernel/sys.c
 @@ -25,6 +25,7 @@
@@ -16395,7 +17663,7 @@ index ba7926d7b59cd7f7de2b6e543bdf049bd33147ed..4dd5cdc7148aa4dfb9145b3f6c5effde
  }
  
 diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c
-index a1c16303a4ec607efdebfef1ea4f0da0932dfcb2..0062407277b3f3354dc11bc48b6420921264ee63 100644
+index a1c16303a..006240727 100644
 --- a/net/unix/af_unix.c
 +++ b/net/unix/af_unix.c
 @@ -112,6 +112,7 @@
@@ -16425,7 +17693,7 @@ index a1c16303a4ec607efdebfef1ea4f0da0932dfcb2..0062407277b3f3354dc11bc48b642092
  		goto path_put;
  
 diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
-index ad079e55282315107a798478a0c221e1c46f611d..cf6cdb55aef82b8bcf2c108444fe2662f1641271 100644
+index ad079e552..cf6cdb55a 100644
 --- a/security/selinux/hooks.c
 +++ b/security/selinux/hooks.c
 @@ -3213,11 +3213,6 @@ static int selinux_inode_setxattr(struct user_namespace *mnt_userns,
@@ -16458,7 +17726,7 @@ index ad079e55282315107a798478a0c221e1c46f611d..cf6cdb55aef82b8bcf2c108444fe2662
  			  sid, newsid, isec->sclass,
  			  FILE__RELABELTO, &ad);
 diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
-index 5e7bd32dbbdab15aef7e82cd183be087cec0fa4f..b114eb22d110084ca23819326131b9425dbf4182 100644
+index 5e7bd32db..b114eb22d 100644
 --- a/security/selinux/ss/services.c
 +++ b/security/selinux/ss/services.c
 @@ -2293,6 +2293,7 @@ void selinux_policy_commit(struct selinux_state *state,
@@ -16521,7 +17789,7 @@ index 5e7bd32dbbdab15aef7e82cd183be087cec0fa4f..b114eb22d110084ca23819326131b942
  int security_fs_use(struct selinux_state *state, struct super_block *sb)
  {
  	struct selinux_policy *policy;
-@@ -3003,6 +3042,8 @@ retry:
+@@ -3003,6 +3042,8 @@ int security_fs_use(struct selinux_state *state, struct super_block *sb)
  			break;
  		c = c->next;
  	}

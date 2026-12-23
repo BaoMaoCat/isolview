@@ -33,9 +33,9 @@ int iso_getattr_painted(struct iso_node *node, struct user_namespace *mnt_userns
 	struct inode *inode = d_inode(path->dentry);
 
 	/* A canonical inode reached through an alias may be evicted. */
-	spin_lock(&node->obj->bind_lock);
+	iso_bind_lock(node->obj);
 	generic_fillattr(mnt_userns, node->obj->inode ?: inode, stat);
-	spin_unlock(&node->obj->bind_lock);
+	iso_bind_unlock(node->obj);
 	/* Keep all four timestamps at their captured values. */
 	stat->atime = node->obj->atime;
 	stat->mtime = node->obj->mtime;
@@ -106,6 +106,11 @@ static int isolview_setattr(struct user_namespace *mnt_userns,
 	struct iso_node *node = iso_inode_node(inode);
 	struct isolview_info *info = inode->i_sb->s_fs_info;
 
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(info, node);
+		if (!node)
+			return -ENOENT;
+	}
 	if (iso_readonly(node))
 		return -EROFS;
 
@@ -118,7 +123,7 @@ void isolview_inode_sync(struct iso_node *node)
 {
 	struct inode *inode;
 
-	spin_lock(&node->obj->bind_lock);
+	iso_bind_lock(node->obj);
 	inode = node->obj->inode;
 	if (!inode)
 		goto out;
@@ -133,7 +138,7 @@ void isolview_inode_sync(struct iso_node *node)
 		i_gid_write(inode, node->obj->gid);
 	}
 out:
-	spin_unlock(&node->obj->bind_lock);
+	iso_bind_unlock(node->obj);
 }
 
 /* A live filesystem may enforce policies not represented by i_mode. */
@@ -174,7 +179,7 @@ static int isolview_permission(struct user_namespace *mnt_userns,
 			return ret;
 	}
 
-	spin_lock(&obj->bind_lock);
+	iso_bind_lock(obj);
 	fp = obj->fwd;
 	live = fwd_content_live(obj);
 	if (fp.dentry) {
@@ -182,7 +187,7 @@ static int isolview_permission(struct user_namespace *mnt_userns,
 			obj->fwd_state = FWD_PERM;
 		path_get(&fp);
 	}
-	spin_unlock(&obj->bind_lock);
+	iso_bind_unlock(obj);
 
 	if (live && !fp.dentry)
 		return -ENOENT;
@@ -229,29 +234,28 @@ static const struct inode_operations isolview_special_inode_ops = {
 };
 
 /* File attributes follow Delta or explicit live bindings only. */
-static struct dentry *fileattr_backing(struct iso_node *node)
-{
-	struct dentry *bd = delta_dget(node->obj);
-
-	if (bd)
-		return bd;
-	if (node->obj->fwd_state == FWD_LIVE && node->obj->fwd.dentry)
-		return dget(node->obj->fwd.dentry);
-	return NULL;
-}
-
 static int isolview_fileattr_get(struct dentry *dentry,
-				struct fileattr *fa)
+				 struct fileattr *fa)
 {
 	struct inode *inode = d_inode(dentry);
 	struct iso_node *node = iso_inode_node(inode);
 	struct dentry *bd;
+	struct path fp;
 	int ret;
 
-	bd = fileattr_backing(node);
+	bd = delta_dget(node->obj);
 	if (bd) {
+		struct isolview_info *info = iso_backend(node)->info;
+		const struct cred *old = override_creds(info->cred);
+
 		ret = vfs_fileattr_get(bd, fa);
+		revert_creds(old);
 		dput(bd);
+		return ret;
+	}
+	if (fwd_get(node->obj, &fp)) {
+		ret = vfs_fileattr_get(fp.dentry, fa);
+		path_put(&fp);
 		return ret;
 	}
 	fa->flags = 0;
@@ -265,15 +269,45 @@ static int isolview_fileattr_set(struct user_namespace *mnt_userns,
 {
 	struct inode *inode = d_inode(dentry);
 	struct iso_node *node = iso_inode_node(inode);
+	struct isolview_info *info;
 	struct dentry *bd;
+	struct path fp;
 	int ret;
 
+	if (node->obj->fwd_state == FWD_ALIAS) {
+		node = iso_alias_canon(iso_backend(node)->info, node);
+		if (!node)
+			return -ENOENT;
+	}
 	if (iso_readonly(node))
 		return -EROFS;
-	bd = fileattr_backing(node);
+	info = iso_backend(node)->info;
+	bd = delta_dget(node->obj);
 	if (bd) {
-		ret = vfs_fileattr_set(mnt_userns, bd, fa);
+		struct vfsmount *dmnt = iso_backend(node)->delta_root.mnt;
+		const struct cred *old;
+
+		ret = mnt_want_write(dmnt);
+		if (ret) {
+			dput(bd);
+			return ret;
+		}
+		old = override_creds(info->cred);
+		ret = vfs_fileattr_set(&init_user_ns, bd, fa);
+		revert_creds(old);
+		mnt_drop_write(dmnt);
 		dput(bd);
+		return ret;
+	}
+	if (fwd_get(node->obj, &fp)) {
+		ret = mnt_want_write(fp.mnt);
+		if (ret) {
+			path_put(&fp);
+			return ret;
+		}
+		ret = vfs_fileattr_set(mnt_user_ns(fp.mnt), fp.dentry, fa);
+		mnt_drop_write(fp.mnt);
+		path_put(&fp);
 		return ret;
 	}
 	return -EOPNOTSUPP;
@@ -306,9 +340,45 @@ const struct inode_operations isolview_dir_inode_ops = {
 	.fileattr_set	= isolview_fileattr_set,
 };
 
+static char *iso_target_dup(struct iso_object *obj)
+{
+	size_t len;
+	char *buf;
+
+	for (;;) {
+		iso_bind_lock(obj);
+		if (!obj->target) {
+			iso_bind_unlock(obj);
+			return NULL;
+		}
+		len = strlen(obj->target) + 1;
+		iso_bind_unlock(obj);
+
+		buf = kmalloc(len, GFP_KERNEL);
+		if (!buf)
+			return NULL;
+
+		iso_bind_lock(obj);
+		if (!obj->target) {
+			iso_bind_unlock(obj);
+			kfree(buf);
+			return NULL;
+		}
+		if (strlen(obj->target) + 1 <= len) {
+			memcpy(buf, obj->target, strlen(obj->target) + 1);
+			iso_bind_unlock(obj);
+			return buf;
+		}
+		iso_bind_unlock(obj);
+		kfree(buf);
+	}
+}
+
 static const char *iso_link_target(struct iso_node *node,
 				   struct delayed_call *done)
 {
+	char *copy;
+
 	if (iso_backend(node)->live_root.dentry && !strcmp(iso_backend(node)->scope, "/proc")) {
 		char *name;
 		pid_t tgid, tid;
@@ -338,7 +408,11 @@ static const char *iso_link_target(struct iso_node *node,
 		}
 	}
 	/* Propagate the error instead of returning an empty link target. */
-	return node->obj->target ? node->obj->target : ERR_PTR(-ENOENT);
+	copy = iso_target_dup(node->obj);
+	if (!copy)
+		return ERR_PTR(-ENOENT);
+	set_delayed_call(done, kfree_link, copy);
+	return copy;
 }
 
 static const char *isolview_get_link(struct dentry *dentry, struct inode *inode,
@@ -358,10 +432,28 @@ static const char *isolview_get_link(struct dentry *dentry, struct inode *inode,
 		if (!fwd_get(node->obj, &fp))
 			return ERR_PTR(-ENOENT);
 		real = d_inode(fp.dentry);
-		if (real && real->i_op->get_link)
-			target = real->i_op->get_link(fp.dentry, real, done);
-		else
+		if (real && real->i_op->get_link) {
+			DEFINE_DELAYED_CALL(inner_done);
+
+			target = real->i_op->get_link(fp.dentry, real,
+						      &inner_done);
+			if (!IS_ERR_OR_NULL(target)) {
+				char *copy = kstrdup(target, GFP_KERNEL);
+
+				do_delayed_call(&inner_done);
+				if (!copy) {
+					target = ERR_PTR(-ENOMEM);
+				} else {
+					set_delayed_call(done, kfree_link,
+							 copy);
+					target = copy;
+				}
+			} else {
+				do_delayed_call(&inner_done);
+			}
+		} else {
 			target = ERR_PTR(-EINVAL);
+		}
 		path_put(&fp);
 		return target;
 	}
@@ -497,16 +589,26 @@ static int isolview_d_revalidate(struct dentry *dentry, unsigned int flags)
 	 * LSM hook as procfs pid_update_inode to apply the current task context. */
 	{
 		struct path fp;
+		int valid = 1;
 
 		if (fwd_get(node->obj, &fp)) {
 			if (fp.dentry->d_inode)
 				security_task_to_inode(task,
 						       fp.dentry->d_inode);
+			if (!iso_node_is_pid_dir(node)) {
+				if (d_unhashed(fp.dentry))
+					valid = 0;
+				else if (fp.dentry->d_flags & DCACHE_OP_REVALIDATE)
+					valid = fp.dentry->d_op->d_revalidate(
+						fp.dentry, flags);
+			}
 			path_put(&fp);
+		} else if (!iso_node_is_pid_dir(node)) {
+			valid = 0;
 		}
+		put_task_struct(task);
+		return valid;
 	}
-	put_task_struct(task);
-	return 1;
 }
 
 static void isolview_d_release(struct dentry *dentry)
@@ -570,7 +672,7 @@ void isolview_evict_inode(struct inode *inode)
 	struct dentry *dead = NULL;
 
 	if (obj) {
-		spin_lock(&obj->bind_lock);
+		iso_bind_lock(obj);
 		/* An old fd must never detach a newly created generation. */
 		if (obj->inode == inode) {
 			obj->inode = NULL;
@@ -579,7 +681,7 @@ void isolview_evict_inode(struct inode *inode)
 				obj->delta_d = NULL;
 			}
 		}
-		spin_unlock(&obj->bind_lock);
+		iso_bind_unlock(obj);
 	}
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
@@ -619,7 +721,9 @@ struct inode *isolview_real_sock_inode(struct inode *inode)
 	node = iso_inode_node(inode);
 	if (!node || !fwd_get(node->obj, &fp))
 		return NULL;
-	real = igrab(d_backing_inode(fp.dentry));
+	real = d_backing_inode(fp.dentry);
+	if (real)
+		real = igrab(real);
 	path_put(&fp);
 	return real;
 }
@@ -641,14 +745,14 @@ static void isolview_inode_fill(struct inode *inode, struct iso_node *node)
 	if (!node->obj->face_inst) {
 		struct isolview_info *info = iso_backend(node)->info;
 
-		spin_lock(&info->tree_lock);
+		iso_tree_lock(info);
 		node->obj->inode_count++;
-		spin_unlock(&info->tree_lock);
+		iso_tree_unlock(info);
 	}
-	spin_lock(&node->obj->bind_lock);
+	iso_bind_lock(node->obj);
 	if (node->obj->ino == inode->i_ino)
 		node->obj->inode = inode;
-	spin_unlock(&node->obj->bind_lock);
+	iso_bind_unlock(node->obj);
 
 	if (S_ISDIR(node->obj->mode)) {
 		inode->i_op = &isolview_dir_inode_ops;
@@ -669,25 +773,11 @@ static void isolview_inode_fill(struct inode *inode, struct iso_node *node)
 	} else {
 		inode->i_op = &isolview_file_inode_ops;
 		inode->i_fop = &isolview_file_ops;
-		/* Delta and forwarded files share the backing page cache.
-		 * Never expose i_mapping->host to userspace. Pin the source
-		 * dentry while sampling its mapping. */
-		{
-			struct dentry *bd = delta_dget(node->obj);
-			struct path fp;
-
-			if (bd) {
-				inode->i_mapping =
-					bd->d_inode->i_mapping;
-				dput(bd);
-			} else if (fwd_get(node->obj, &fp)) {
-				inode->i_mapping =
-					fp.dentry->d_inode->i_mapping;
-				path_put(&fp);
-			} else {
-				inode->i_mapping->a_ops = &isolview_a_ops;
-			}
-		}
+		/* Keep inode->i_mapping pointing to &inode->i_data for the
+		 * entire inode lifetime. Never alias a backing inode's
+		 * i_mapping without pinning it; open files delegate
+		 * file->f_mapping to their own pinned real file instead. */
+		inode->i_mapping->a_ops = &isolview_a_ops;
 	}
 }
 
@@ -697,7 +787,8 @@ struct inode *isolview_iget(struct super_block *sb, struct iso_node *node)
 	struct inode *inode;
 	unsigned long hashval;
 
-	spin_lock(&key.obj->bind_lock);
+	iso_might_sleep();
+	iso_bind_lock(key.obj);
 	if (!key.obj->ino) {
 		struct isolview_info *info = sb->s_fs_info;
 
@@ -709,7 +800,7 @@ struct inode *isolview_iget(struct super_block *sb, struct iso_node *node)
 	 * for the hash, comparison and insertion.
 	 */
 	key.ino = key.obj->ino;
-	spin_unlock(&key.obj->bind_lock);
+	iso_bind_unlock(key.obj);
 	hashval = (unsigned long)key.obj ^ hash_64(key.ino, 32);
 	inode = iget5_locked(sb, hashval, isolview_iget_test,
 			     isolview_iget_set, &key);

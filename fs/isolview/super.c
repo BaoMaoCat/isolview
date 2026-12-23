@@ -20,6 +20,7 @@
 #include <linux/namei.h>
 #include <linux/dcache.h>
 #include <linux/limits.h>
+#include <linux/math64.h>
 #include <linux/quota.h>
 #include <linux/magic.h>
 #include <linux/slab.h>
@@ -28,6 +29,7 @@
 #include <linux/isolation.h>
 
 #include "isolview.h"
+#include "../mount.h"
 
 enum isolview_opt {
 	Opt_view,
@@ -491,13 +493,16 @@ static int isolview_statfs(struct dentry *dentry, struct kstatfs *buf)
 		struct path fp;
 
 		if (obj->pt_rule && fwd_get(obj, &fp)) {
+			struct kstatfs pt_live = {};
 			const struct cred *old = override_creds(be->info->cred);
-			int ret = vfs_statfs(&fp, buf);
+			int ret = vfs_statfs(&fp, &pt_live);
 
 			revert_creds(old);
 			path_put(&fp);
-			if (!ret)
+			if (!ret) {
+				*buf = pt_live;
 				return 0;
+			}
 		}
 	}
 
@@ -508,21 +513,32 @@ static int isolview_statfs(struct dentry *dentry, struct kstatfs *buf)
 	 * Adjust bavail by the same amount. Use live f_files and f_ffree.
 	 * Fall back to the captured M row if the backing source is unavailable.
 	 */
-	if (be->statfs_root.dentry &&
-	    !vfs_statfs(&be->statfs_root, &live)) {
-		long add = isolation_proj_foreign_delta_blocks(
-				be->statfs_root.dentry->d_sb);
+	if (be->statfs_root.dentry) {
+		const struct cred *old = override_creds(be->info->cred);
+		int ret = vfs_statfs(&be->statfs_root, &live);
 
-		if (add < 0)
-			add = 0;
-		buf->f_bsize = live.f_bsize;
-		buf->f_frsize = live.f_frsize ? live.f_frsize : live.f_bsize;
-		buf->f_blocks = live.f_blocks;
-		buf->f_bfree = live.f_bfree + add;
-		buf->f_bavail = live.f_bavail + add;
-		buf->f_files = live.f_files;
-		buf->f_ffree = live.f_ffree;
-		return 0;
+		revert_creds(old);
+		if (!ret) {
+			long add = isolation_proj_foreign_delta_blocks(
+					be->statfs_root.dentry->d_sb);
+			u64 add_blk;
+
+			if (add < 0)
+				add = 0;
+			add_blk = live.f_bsize ?
+				  div64_u64((u64)add * 4096ULL, live.f_bsize) :
+				  (u64)add;
+			buf->f_bsize = live.f_bsize;
+			buf->f_frsize = live.f_frsize ? live.f_frsize : live.f_bsize;
+			buf->f_blocks = live.f_blocks;
+			buf->f_bfree = min_t(u64, live.f_bfree + add_blk,
+					     live.f_blocks);
+			buf->f_bavail = min_t(u64, live.f_bavail + add_blk,
+					      buf->f_bfree);
+			buf->f_files = live.f_files;
+			buf->f_ffree = live.f_ffree;
+			return 0;
+		}
 	}
 
 	buf->f_bsize = be->mnt.f_bsize;
@@ -577,6 +593,7 @@ static const struct quotactl_ops isolview_qops = {
 const struct super_operations isolview_sops = {
 	.statfs		= isolview_statfs,
 	.show_options	= isolview_show_options,
+	.drop_inode	= generic_delete_inode,
 	.evict_inode	= isolview_evict_inode,
 	.put_super	= isolview_put_super,
 };
@@ -712,6 +729,8 @@ static void isolview_info_release(struct isolview_info *info)
 		isolview_backend_release(&info->backends[i]);
 	if (info->real_root.dentry)
 		path_put(&info->real_root);
+	if (info->sys_root.dentry)
+		path_put(&info->sys_root);
 	isolview_pt_release(info);
 	for (i = 0; i < info->nr_apk_pkgs; i++)
 		kfree(info->apk_pkgs[i]);
@@ -840,8 +859,13 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 		unsigned int total;
 
 		for (i = 0; i < o->nr_pt_rules; i++) {
-			if (!strcmp(o->pt_paths[i], "/data/app"))
+			if (!strcmp(o->pt_paths[i], "/data/app")) {
 				need_apk_rule = false;
+				if (info->nr_apk_pkgs > 0)
+					o->pt_flags[i] |= ISO_PT_CROSS_MNT |
+							  ISO_PT_REAL_MMAP |
+							  ISO_PT_APK_WHITELIST;
+			}
 		}
 		total = o->nr_pt_rules + (need_apk_rule ? 1 : 0);
 		if (total) {
@@ -901,8 +925,13 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 		o->nr_pt_allows = 0;
 	}
 
-	/* cred & pt_init run before serve_pass so O overrides can target pt= subtrees. */
+	/* cred, real_root & sys_root run before pt_init/serve_pass/dyn_init so
+	 * mount-time and runtime host sysfs reads survive MNT_DETACH of old root. */
 	info->cred = get_current_cred();
+	if (kern_path("/", 0, &info->real_root))
+		info->real_root.dentry = NULL;
+	if (kern_path("/sys", 0, &info->sys_root))
+		info->sys_root.dentry = NULL;
 	ret = isolview_pt_init(info);
 	if (ret)
 		goto out_err;
@@ -912,6 +941,18 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (ret)
 		goto out_err;
 
+	if (o->gpu_node &&
+	    (!o->gpu_node[0] || !strcmp(o->gpu_node, ".") ||
+	     !strcmp(o->gpu_node, "..") || strchr(o->gpu_node, '/'))) {
+		ret = -EINVAL;
+		goto out_err;
+	}
+	if (o->bat_node &&
+	    (!o->bat_node[0] || !strcmp(o->bat_node, ".") ||
+	     !strcmp(o->bat_node, "..") || strchr(o->bat_node, '/'))) {
+		ret = -EINVAL;
+		goto out_err;
+	}
 	strscpy(info->gpu_node, o->gpu_node ? o->gpu_node : "1f000000.mali",
 		sizeof(info->gpu_node));
 	strscpy(info->bat_node, o->bat_node ? o->bat_node : "google,battery",
@@ -990,12 +1031,13 @@ static int isolview_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * its own number at kill_sb (kill_anon_super frees s_dev).
 	 * Override s_dev only after the last fallible step. Restore it in kill_sb. */
 	info->anon_dev = sb->s_dev;
-	sb->s_dev = MKDEV(be->mnt.dev_major, be->mnt.dev_minor);
+	{
+		dev_t mdev = MKDEV(be->mnt.dev_major, be->mnt.dev_minor);
+
+		if (mdev)
+			sb->s_dev = mdev;
+	}
 	strscpy(sb->s_id, be->mnt.s_id, sizeof(sb->s_id));
-	/* Before mount --move, / still names the host root. Save it for base
-	 * quota queries, which fall back to ENOSYS if capture fails. */
-	if (kern_path("/", 0, &info->real_root))
-		info->real_root.dentry = NULL;
 	sb->s_qcop = &isolview_qops;
 	sb->s_quota_types = (1 << USRQUOTA) | (1 << GRPQUOTA) | (1 << PRJQUOTA);
 	/* Once s_root exists, vfs_get_super() tears down a failed mount
@@ -1193,6 +1235,7 @@ static void isol_find_pkg_one(struct super_block *sb, void *arg)
 		return;
 	for (i = 0; i < info->nr_apk_pkgs; i++) {
 		if (info->apk_pkgs[i] && !strcmp(info->apk_pkgs[i], f->pkg)) {
+			get_mnt_ns(info->view_ns);
 			f->ns = info->view_ns;
 			return;
 		}
@@ -1212,12 +1255,21 @@ EXPORT_SYMBOL_GPL(isolview_find_ns_for_pkg);
 
 static int __init isolview_init(void)
 {
-	return register_filesystem(&isolview_fs_type);
+	int ret;
+
+	ret = isolview_cache_init();
+	if (ret)
+		return ret;
+	ret = register_filesystem(&isolview_fs_type);
+	if (ret)
+		isolview_cache_destroy();
+	return ret;
 }
 
 static void __exit isolview_exit(void)
 {
 	unregister_filesystem(&isolview_fs_type);
+	isolview_cache_destroy();
 }
 
 module_init(isolview_init);

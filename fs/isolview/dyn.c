@@ -78,6 +78,8 @@ struct iso_dyn_state {
 	u64				total_ctxt;
 	u64				total_softirq;
 	bool				stat_inited;
+	s64				boot_btime;
+	u64				dt_rem_ns;
 	struct iso_dyn_opp		cpu_pol[ISO_DYN_MAX_CLUSTERS];
 	u8				cpu_to_pol[ISO_DYN_MAX_CLUSTERS];
 	struct iso_dyn_opp		gpu;
@@ -154,14 +156,27 @@ static ssize_t iso_dyn_read_host_path(struct isolview_info *info,
 {
 	struct file *f;
 	const struct cred *old;
+	const struct path *anchor;
+	const char *rel;
 	loff_t pos = 0;
 	size_t got = 0;
 	ssize_t n;
 
 	if (!out_buf || max_len < 2)
 		return -EINVAL;
+	if (!strncmp(path, "/sys/", 5) && info->sys_root.dentry) {
+		anchor = &info->sys_root;
+		rel = path + 5;
+	} else if (info->real_root.dentry) {
+		anchor = &info->real_root;
+		rel = path;
+	} else {
+		return -ENOENT;
+	}
+	while (*rel == '/')
+		rel++;
 	old = override_creds(info->cred);
-	f = filp_open(path, O_RDONLY, 0);
+	f = file_open_root(anchor, rel, O_RDONLY, 0);
 	if (IS_ERR(f)) {
 		revert_creds(old);
 		return PTR_ERR(f);
@@ -235,7 +250,9 @@ static void iso_dyn_sample_view(struct isolview_info *info)
 	u32 gpu_active = 0;
 	u32 i, j, pol, c;
 	bool first_sample;
-	char buf[96];
+	u64 dt_cs, total_ns;
+	pid_t *tgids = NULL;
+	char buf[160];
 
 	if (!st)
 		return;
@@ -346,6 +363,9 @@ static void iso_dyn_sample_view(struct isolview_info *info)
 	memcpy(st->prev, st->cur, cur_nr * sizeof(st->cur[0]));
 	st->prev_nr = cur_nr;
 
+	total_ns = dt_ns + st->dt_rem_ns;
+	dt_cs = div64_u64_rem(total_ns, 10ULL * NSEC_PER_MSEC, &st->dt_rem_ns);
+
 	/* Convert per-cluster deltas into smoothed OPP frequencies. */
 	for (pol = 0; pol < ISO_DYN_MAX_CLUSTERS; pol++) {
 		struct iso_dyn_opp *opp = &st->cpu_pol[pol];
@@ -370,8 +390,7 @@ static void iso_dyn_sample_view(struct isolview_info *info)
 				      (opp->ema_util * (opp->count - 1) + 50U) / 100U,
 				      opp->count - 1);
 
-			opp->time_in_state_cs[opp->last_idx] +=
-				div64_u64(dt_ns, 10ULL * NSEC_PER_MSEC);
+			opp->time_in_state_cs[opp->last_idx] += dt_cs;
 			if (!first_sample && new_idx != opp->last_idx)
 				opp->total_trans++;
 			opp->last_idx = new_idx;
@@ -392,7 +411,6 @@ static void iso_dyn_sample_view(struct isolview_info *info)
 
 	{
 		u32 ncpus = st->ncpus ? st->ncpus : 1U;
-		u64 dt_cs = div64_u64(dt_ns, 10ULL * NSEC_PER_MSEC);
 
 		if (!st->stat_inited) {
 			s64 up_cs = (s64)div64_u64(now, 10ULL * NSEC_PER_MSEC) +
@@ -456,23 +474,38 @@ static void iso_dyn_sample_view(struct isolview_info *info)
 	st->view_swap_kb = swap_pg << (PAGE_SHIFT - 10);
 	st->view_procs = procs;
 
-	/* Sleepable GPU synthesis strictly from view-local kprcs + view CPU. */
-	for (i = 0; i < cur_nr; i++) {
-		ssize_t rlen;
-		u64 mem = 0;
-
-		snprintf(buf, sizeof(buf),
-			 "/sys/devices/platform/%s/kprcs/%d/total_gpu_mem",
-			 info->gpu_node, st->cur[i].tgid);
-		rlen = iso_dyn_read_host_path(info, buf, buf, sizeof(buf));
-		if (rlen > 0) {
-			strim(buf);
-			if (!kstrtou64(buf, 10, &mem)) {
-				gpu_active++;
-				gpu_mem_bytes += mem;
-			}
+	/* Snapshot tgids and read host kprcs outside st->lock. */
+	if (cur_nr) {
+		tgids = kmalloc_array(cur_nr, sizeof(*tgids), GFP_KERNEL);
+		if (tgids) {
+			for (i = 0; i < cur_nr; i++)
+				tgids[i] = st->cur[i].tgid;
 		}
 	}
+	st->last_sample_ns = now;
+	mutex_unlock(&st->lock);
+
+	if (tgids) {
+		for (i = 0; i < cur_nr; i++) {
+			ssize_t rlen;
+			u64 mem = 0;
+
+			snprintf(buf, sizeof(buf),
+				 "/sys/devices/platform/%s/kprcs/%d/total_gpu_mem",
+				 info->gpu_node, tgids[i]);
+			rlen = iso_dyn_read_host_path(info, buf, buf, sizeof(buf));
+			if (rlen > 0) {
+				strim(buf);
+				if (!kstrtou64(buf, 10, &mem)) {
+					gpu_active++;
+					gpu_mem_bytes += mem;
+				}
+			}
+		}
+		kfree(tgids);
+	}
+
+	mutex_lock(&st->lock);
 	{
 		s64 mem_score = 0, mem_burst = 0, cpu_couple = 0, raw_gpu;
 
@@ -483,7 +516,7 @@ static void iso_dyn_sample_view(struct isolview_info *info)
 					  ((gpu_mem_bytes - st->prev_gpu_mem_bytes) >> 20) * 4LL,
 					  30);
 		if (gpu_active)
-			cpu_couple = min_t(s64, max_cpu_util / 2U, 45);
+			cpu_couple = min_t(s64, st->max_cpu_util / 2U, 45);
 		raw_gpu = clamp_t(s64,
 				  mem_score + mem_burst + cpu_couple +
 				  (s64)info->dyn.gpu_bias,
@@ -496,8 +529,6 @@ static void iso_dyn_sample_view(struct isolview_info *info)
 		st->gpu.cur_freq = iso_dyn_util_to_freq(&st->gpu, st->gpu.ema_util);
 		st->prev_gpu_mem_bytes = gpu_mem_bytes;
 	}
-
-	st->last_sample_ns = now;
 	mutex_unlock(&st->lock);
 }
 
@@ -708,18 +739,22 @@ static int iso_dyn_gen_stat(struct isolview_info *info,
 	u64 cu[ISO_DYN_MAX_CLUSTERS] = {};
 	u64 cs[ISO_DYN_MAX_CLUSTERS] = {};
 	u64 ci[ISO_DYN_MAX_CLUSTERS] = {};
-	s64 btime;
+	s64 btime = 0;
 	char *res;
 	size_t pos = 0;
 
 	iso_dyn_sample_view(info);
 	up_cs = iso_dyn_uptime_cs(info);
-	btime = ktime_get_real_seconds() - (s64)div64_u64(up_cs, 100ULL);
-	if (btime < 0)
-		btime = 0;
-
 	if (st) {
 		mutex_lock(&st->lock);
+		btime = st->boot_btime;
+		if (!btime) {
+			btime = ktime_get_real_seconds() -
+				(s64)div64_u64(up_cs, 100ULL);
+			if (btime < 0)
+				btime = 0;
+			st->boot_btime = btime;
+		}
 		ncpus = st->ncpus ? st->ncpus : 1U;
 		for (c = 0; c < ncpus; c++) {
 			cu[c] = st->cpu_user_cs[c];
@@ -1145,11 +1180,15 @@ int isolview_dyn_init(struct isolview_info *info)
 	if (!st)
 		return -ENOMEM;
 	mutex_init(&st->lock);
-	st->ncpus = clamp_t(u32, num_online_cpus(), 1U, ISO_DYN_MAX_CLUSTERS);
+	st->ncpus = clamp_t(u32, num_possible_cpus(), 1U, ISO_DYN_MAX_CLUSTERS);
 	st->load1_x100 = 35;
 	st->load5_x100 = 30;
 	st->load15_x100 = 25;
 	info->dyn.mount_ktime_ns = ktime_get_boottime_ns();
+	st->boot_btime = ktime_get_real_seconds() -
+			 (s64)div64_u64(iso_dyn_uptime_cs(info), 100ULL);
+	if (st->boot_btime < 0)
+		st->boot_btime = 0;
 
 	/* Cache CPU OPP tables and affected_cpus -> policy mapping once. */
 	for (cpu = 0; cpu < ISO_DYN_MAX_CLUSTERS; cpu++) {
@@ -1328,7 +1367,7 @@ void isolview_sysinfo_adjust(struct sysinfo *si)
 		si->uptime = (long)v_up;
 	}
 
-	if (cfg->mem_total_mb > 0) {
+	{
 		struct iso_dyn_mem_stats m;
 
 		if (iso_dyn_compute_mem(info, &m)) {
@@ -1341,6 +1380,11 @@ void isolview_sysinfo_adjust(struct sysinfo *si)
 			si->totalswap = div64_u64(m.swap_total_kb * 1024ULL, unit);
 			si->freeswap = div64_u64(m.swap_free_kb * 1024ULL, unit);
 		}
+	}
+	if (cfg->state) {
+		mutex_lock(&cfg->state->lock);
+		si->procs = max_t(u32, cfg->state->view_procs, 1U);
+		mutex_unlock(&cfg->state->lock);
 	}
 out:
 	path_put(&root);

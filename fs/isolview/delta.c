@@ -183,8 +183,11 @@ static struct file *delta_open_impl(struct isolview_info *info,
 	char *path;
 	struct file *f;
 
+	iso_might_sleep();
 	/* Reuse a live binding instead of walking the path. Drop the
-	 * delta_dget reference once dentry_open holds its own. */
+	 * delta_dget reference once dentry_open holds its own. Switch to
+	 * info->cred only when opening an already-bound delta file; new file
+	 * creation preserves the writer's ownership and fscreate label. */
 	if (delta_backed(node)) {
 		struct dentry *bd = delta_dget(node->obj);
 
@@ -193,11 +196,16 @@ static struct file *delta_open_impl(struct isolview_info *info,
 				.mnt = be->delta_root.mnt,
 				.dentry = bd,
 			};
-			struct file *f = dentry_open(&p, flags | O_NOATIME,
-						    current_cred());
+			const struct cred *old = override_creds(info->cred);
+			/* Strip creation/O_TMPFILE flags so post-tmpfile
+			 * finish_open_simple() opens the regular file cleanly. */
+			int dflags = (flags & ~(O_TMPFILE | O_DIRECTORY |
+						O_CREAT | O_EXCL)) | O_NOATIME;
+			struct file *df = dentry_open(&p, dflags, info->cred);
 
+			revert_creds(old);
 			dput(bd);
-			return f;
+			return df;
 		}
 	}
 	path = iso_node_rel_dup(node);
@@ -259,23 +267,24 @@ static int delta_child(struct isolview_backend *be, const char *rel,
 
 static int delta_mkdir_at(struct path *root, const char *root_abs,
 			  const char *abspath, bool plumbing,
+			  umode_t mode,
 			  const struct cred *mounter_cred)
 {
 	const struct cred *old = NULL;
 	char *parent;
 	struct path pp;
 	struct dentry *nd;
+	const char *leaf;
 	char *slash;
 	int ret;
 
+	leaf = strrchr(abspath, '/');
+	if (!leaf)
+		return -EINVAL;
 	parent = kstrdup(abspath, GFP_KERNEL);
 	if (!parent)
 		return -ENOMEM;
-	slash = strrchr(parent, '/');
-	if (!slash) {
-		kfree(parent);
-		return -EINVAL;
-	}
+	slash = parent + (leaf - abspath);
 	/* For a single-component absolute path such as "/x", the parent
 	 * is "/". Passing an empty string instead leaves lookup undefined
 	 * and produces an empty path in containment diagnostics. */
@@ -288,6 +297,12 @@ static int delta_mkdir_at(struct path *root, const char *root_abs,
 		kfree(parent);
 		return ret;
 	}
+	ret = mnt_want_write(pp.mnt);
+	if (ret) {
+		kfree(parent);
+		path_put(&pp);
+		return ret;
+	}
 	inode_lock(pp.dentry->d_inode);
 	/* Create shared ancestors under mounter credentials (info->cred),
 	 * like overlayfs creator_cred. UID 0 in the mount domain avoids
@@ -298,13 +313,13 @@ static int delta_mkdir_at(struct path *root, const char *root_abs,
 	 * Leave existing paths and caller-owned 0755 leaves alone. */
 	if (plumbing && mounter_cred)
 		old = override_creds(mounter_cred);
-	nd = lookup_one_len(slash + 1, pp.dentry, strlen(slash + 1));
+	nd = lookup_one_len(leaf + 1, pp.dentry, strlen(leaf + 1));
 	kfree(parent);	/* d_alloc has copied the name by now. */
 	if (IS_ERR(nd)) {
 		ret = PTR_ERR(nd);
 	} else {
 		ret = vfs_mkdir(&init_user_ns, pp.dentry->d_inode, nd,
-				plumbing ? 01777 : 0755);
+				plumbing ? 01777 : (mode & 0777));
 		if (ret == -EEXIST) {
 			ret = 0;
 		} else if (!ret && plumbing) {
@@ -325,6 +340,7 @@ static int delta_mkdir_at(struct path *root, const char *root_abs,
 	if (old)
 		revert_creds(old);
 	inode_unlock(pp.dentry->d_inode);
+	mnt_drop_write(pp.mnt);
 	path_put(&pp);
 	return ret;
 }
@@ -352,7 +368,8 @@ static bool delta_existing_dir(struct isolview_backend *be, const char *rel,
  * @self=false: prepare ancestors only for file copy-up
  * @self=true:  include @node itself for mkdir
  */
-static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node, bool self)
+static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node,
+			      bool self, umode_t mode)
 {
 	struct isolview_backend *be = iso_backend(node);
 	char local[128];
@@ -361,6 +378,8 @@ static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node,
 
 	if (!be->delta_abs)
 		return -ENODEV;
+	if (!node->parent && !self)
+		return 0;
 	work = iso_rel_into(node, NULL, local, sizeof(local));
 	if (!work) {
 		heap = iso_node_rel_dup(node);
@@ -424,7 +443,7 @@ static int delta_mkdir_p_impl(struct isolview_info *info, struct iso_node *node,
 		} else if (ret == -ENOENT) {
 			ret = delta_mkdir_at(&be->delta_root,
 				     be->delta_root_str, acc,
-					     !self || cut, info->cred);
+					     !self || cut, mode, info->cred);
 			if (ret)
 				break;
 		} else {
@@ -486,9 +505,19 @@ static int delta_unlink_impl(struct isolview_info *info, struct iso_node *node)
 	ret = delta_child_node(node, &pp, &d);
 	if (ret)
 		return ret;
+	ret = mnt_want_write(pp.mnt);
+	if (ret) {
+		dput(d);
+		path_put(&pp);
+		return ret;
+	}
 	inode_lock(pp.dentry->d_inode);
-	ret = vfs_unlink(&init_user_ns, pp.dentry->d_inode, d, NULL);
+	if (d->d_parent != pp.dentry || d_is_negative(d))
+		ret = -ENOENT;
+	else
+		ret = vfs_unlink(&init_user_ns, pp.dentry->d_inode, d, NULL);
 	inode_unlock(pp.dentry->d_inode);
+	mnt_drop_write(pp.mnt);
 	dput(d);
 	path_put(&pp);
 	if (!ret)
@@ -508,9 +537,19 @@ static int delta_rmdir_impl(struct isolview_info *info, struct iso_node *node)
 	ret = delta_child_node(node, &pp, &d);
 	if (ret)
 		return ret;
+	ret = mnt_want_write(pp.mnt);
+	if (ret) {
+		dput(d);
+		path_put(&pp);
+		return ret;
+	}
 	inode_lock(pp.dentry->d_inode);
-	ret = vfs_rmdir(&init_user_ns, pp.dentry->d_inode, d);
+	if (d->d_parent != pp.dentry || d_is_negative(d))
+		ret = -ENOENT;
+	else
+		ret = vfs_rmdir(&init_user_ns, pp.dentry->d_inode, d);
 	inode_unlock(pp.dentry->d_inode);
+	mnt_drop_write(pp.mnt);
 	dput(d);
 	path_put(&pp);
 	if (!ret)
@@ -532,12 +571,21 @@ static int delta_symlink_impl(struct isolview_info *info, struct iso_node *node,
 	ret = delta_child_node(node, &pp, &d);
 	if (ret)
 		return ret;
+	ret = mnt_want_write(pp.mnt);
+	if (ret) {
+		dput(d);
+		path_put(&pp);
+		return ret;
+	}
 	inode_lock(pp.dentry->d_inode);
-	if (d_is_negative(d))
+	if (d->d_parent != pp.dentry)
+		ret = -ENOENT;
+	else if (d_is_negative(d))
 		ret = vfs_symlink(&init_user_ns, pp.dentry->d_inode, d, symname);
 	else
 		ret = -EEXIST;
 	inode_unlock(pp.dentry->d_inode);
+	mnt_drop_write(pp.mnt);
 	if (!ret) {
 		delta_bind_revive(info, node, d); /* Bind takes a reference. */
 		delta_refresh(info, node);
@@ -742,16 +790,49 @@ static bool delta_rename_parent(struct isolview_backend *be, char *src_rel,
  * Move the file to (dst_parent, new_name) and rebind it to bind.
  * The caller rekeys the same node, preserving its inode number.
  * src_rel names the current source, or the moved target on rollback. */
+static int delta_parent_dir(struct isolview_backend *be, const char *rel,
+			    struct path *ppath, const char **leaf_out)
+{
+	char *path, *slash;
+	int n, ret;
+
+	path = kmalloc(DELTA_PATH_MAX, GFP_KERNEL);
+	if (!path)
+		return -ENOMEM;
+	n = snprintf(path, DELTA_PATH_MAX, "%s/%s", be->delta_root_str, rel);
+	if (n < 0 || n >= DELTA_PATH_MAX) {
+		kfree(path);
+		return -ENAMETOOLONG;
+	}
+	slash = strrchr(path, '/');
+	if (!slash || !slash[1]) {
+		kfree(path);
+		return -EINVAL;
+	}
+	*slash = '\0';
+	ret = delta_kern_path_dir(&be->delta_root, be->delta_root_str,
+				  path, ppath);
+	kfree(path);
+	if (!ret) {
+		const char *leaf = strrchr(rel, '/');
+
+		*leaf_out = leaf ? leaf + 1 : rel;
+	}
+	return ret;
+}
+
 static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 			     char *src_rel, struct iso_node *dst_parent,
 			     const char *dst_rel, unsigned int flags)
 {
 	struct isolview_backend *be = iso_backend(bind);
 	struct path op, np;
-	struct dentry *od, *nd;
+	struct dentry *od = NULL, *nd = NULL, *trap;
+	const char *from, *to;
 	struct renamedata rd = {};
 	int ret;
 
+	iso_might_sleep();
 	if (!be->delta_abs)
 		return -ENODEV;
 
@@ -767,54 +848,58 @@ static int delta_rename_impl(struct isolview_info *info, struct iso_node *bind,
 			return ret;
 	}
 	if (!flags && delta_rename_parent(be, src_rel, dst_rel, &op)) {
-		const char *from = strrchr(src_rel, '/') + 1;
-		const char *to = strrchr(dst_rel, '/') + 1;
-
-		lock_rename(op.dentry, op.dentry);
-		od = lookup_one_len(from, op.dentry, strlen(from));
-		if (IS_ERR(od)) {
-			ret = PTR_ERR(od);
-			od = NULL;
-			goto unlock_parent;
-		}
-		if (d_is_negative(od)) {
-			ret = -ENOENT;
-			goto unlock_parent;
-		}
-		nd = lookup_one_len(to, op.dentry, strlen(to));
-		if (IS_ERR(nd)) {
-			ret = PTR_ERR(nd);
-			goto unlock_parent;
-		}
+		from = strrchr(src_rel, '/') + 1;
+		to = strrchr(dst_rel, '/') + 1;
 		np = op;
 		path_get(&np);
-		goto rename_locked;
+	} else {
+		ret = delta_mkdir_p(info, dst_parent, true);
+		if (ret)
+			return ret;
+		ret = delta_parent_dir(be, src_rel, &op, &from);
+		if (ret)
+			return ret;
+		ret = delta_parent_dir(be, dst_rel, &np, &to);
+		if (ret) {
+			path_put(&op);
+			return ret;
+		}
 	}
 
-	ret = delta_mkdir_p(info, dst_parent, true);
-	if (ret)
+	ret = mnt_want_write(op.mnt);
+	if (ret) {
+		path_put(&np);
+		path_put(&op);
 		return ret;
-
-	ret = delta_child(be, src_rel, &op, &od);
-	if (ret)
-		return ret;
+	}
+	trap = lock_rename(np.dentry, op.dentry);
+	od = lookup_one_len(from, op.dentry, strlen(from));
+	if (IS_ERR(od)) {
+		ret = PTR_ERR(od);
+		od = NULL;
+		goto unlock_out;
+	}
 	/* Require a source like do_renameat2. lookup_one_len may return a
 	 * negative dentry. With two negative dentries, vfs_rename can see
 	 * NULL == NULL and succeed, leaving bind without a source inode. */
 	if (d_is_negative(od)) {
-		dput(od);
-		path_put(&op);
-		return -ENOENT;
+		ret = -ENOENT;
+		goto unlock_out;
 	}
-	ret = delta_child(be, dst_rel, &np, &nd);
-	if (ret) {
-		dput(od);
-		path_put(&op);
-		return ret;
+	nd = lookup_one_len(to, np.dentry, strlen(to));
+	if (IS_ERR(nd)) {
+		ret = PTR_ERR(nd);
+		nd = NULL;
+		goto unlock_out;
 	}
-
-	lock_rename(np.dentry, op.dentry);
-rename_locked:
+	if ((flags & RENAME_EXCHANGE) && d_is_negative(nd)) {
+		ret = -ENOENT;
+		goto unlock_out;
+	}
+	if (trap == od || trap == nd) {
+		ret = -EINVAL;
+		goto unlock_out;
+	}
 	rd.old_mnt_userns = &init_user_ns;
 	rd.old_dir = op.dentry->d_inode;
 	rd.old_dentry = od;
@@ -824,7 +909,9 @@ rename_locked:
 	rd.delegated_inode = NULL;
 	rd.flags = flags;
 	ret = vfs_rename(&rd);
+unlock_out:
 	unlock_rename(np.dentry, op.dentry);
+	mnt_drop_write(op.mnt);
 
 	if (!ret) {
 		delta_bind(info, bind, od);	/* d_move moved od to the target.
@@ -834,12 +921,6 @@ rename_locked:
 	dput(nd);
 	dput(od);
 	path_put(&np);
-	path_put(&op);
-	return ret;
-
-unlock_parent:
-	unlock_rename(op.dentry, op.dentry);
-	dput(od);
 	path_put(&op);
 	return ret;
 }
@@ -872,12 +953,12 @@ void delta_face_stamp(struct dentry *view_dentry, struct dentry *real)
 
 	if (!node)
 		return;
-	spin_lock(&node->obj->bind_lock);
+	iso_bind_lock(node->obj);
 	if (!view_dentry->d_fsdata && real) {
 		dget(real);
 		view_dentry->d_fsdata = real;
 	}
-	spin_unlock(&node->obj->bind_lock);
+	iso_bind_unlock(node->obj);
 }
 
 /* Prefer the binding captured by the open dentry, even after unlink.
@@ -890,11 +971,11 @@ struct dentry *delta_dget_face(struct iso_node *node,
 	if (!node)
 		return NULL;
 	if (view_dentry && view_dentry->d_inode) {
-		spin_lock(&node->obj->bind_lock);
+		iso_bind_lock(node->obj);
 		face = view_dentry->d_fsdata;
 		if (face)
 			dget(face);
-		spin_unlock(&node->obj->bind_lock);
+		iso_bind_unlock(node->obj);
 		if (face)
 			return face;
 	}
@@ -907,11 +988,11 @@ struct dentry *delta_dget(struct iso_object *obj)
 {
 	struct dentry *d;
 
-	spin_lock(&obj->bind_lock);
+	iso_bind_lock(obj);
 	d = obj->delta_d;
 	if (d)
 		dget(d);
-	spin_unlock(&obj->bind_lock);
+	iso_bind_unlock(obj);
 	return d;
 }
 
@@ -932,11 +1013,11 @@ static void __delta_bind(struct isolview_info *info, struct iso_node *node,
 		return;
 	if (WARN_ON_ONCE(!delta_contained(iso_backend(node)->delta_root.dentry, d)))
 		return;
-	spin_lock(&obj->bind_lock);
+	iso_bind_lock(obj);
 	/* Only name creation may revive a GONE node. Materializing,
 	 * refreshing or replacing a binding cannot revive it. */
 	if (!revive && obj->state == NODE_GONE) {
-		spin_unlock(&obj->bind_lock);
+		iso_bind_unlock(obj);
 		return;
 	}
 	/* Unlink leaves the GONE node in the tree for later name reuse.
@@ -973,24 +1054,21 @@ static void __delta_bind(struct isolview_info *info, struct iso_node *node,
 		obj->state = NODE_DELTA;
 	}
 	inode = obj->inode ? igrab(obj->inode) : NULL;
-	spin_unlock(&obj->bind_lock);
+	iso_bind_unlock(obj);
 	if (did_create)
 		isolview_space_on_delta_create(info, iso_backend(node),
 					       prev_state, prev_blocks);
 	if (old)
 		dput(old);
-	/* On copy-up, flush old pages before switching the inode mapping.
-	 * Do this outside the spinlock because filemap_invalidate_lock
-	 * may sleep. Keep the source dentry alive through the switch. */
+	/* On copy-up, flush stale EROFS folios from inode->i_data.
+	 * Do not repoint inode->i_mapping to the backing inode: open files
+	 * delegate file->f_mapping to their pinned real file instead. */
 	if (inode) {
 		struct address_space *mapping = inode->i_mapping;
 
-		if (mapping != d->d_inode->i_mapping) {
-			filemap_invalidate_lock(mapping);
-			invalidate_inode_pages2(mapping);
-			inode->i_mapping = d->d_inode->i_mapping;
-			filemap_invalidate_unlock(mapping);
-		}
+		filemap_invalidate_lock(mapping);
+		invalidate_inode_pages2(mapping);
+		filemap_invalidate_unlock(mapping);
 		iput(inode);
 	}
 }
@@ -1005,7 +1083,7 @@ void node_kill(struct iso_node *node)
 	u64 sectors = 0;
 	bool killed = false;
 
-	spin_lock(&obj->bind_lock);
+	iso_bind_lock(obj);
 	if (obj->nlinks <= 1) {
 		if (obj->state != NODE_GONE) {
 			prev_state = obj->state;
@@ -1016,7 +1094,7 @@ void node_kill(struct iso_node *node)
 		if (obj->inode)
 			inode = igrab(obj->inode);
 	}
-	spin_unlock(&obj->bind_lock);
+	iso_bind_unlock(obj);
 	if (killed)
 		isolview_space_on_kill(iso_backend(node)->info,
 				       iso_backend(node), prev_state, sectors);
@@ -1062,14 +1140,19 @@ void delta_refresh(struct isolview_info *info, struct iso_node *node)
 		goto out;
 	}
 	{
-		u64 old_blocks = node->obj->blocks;
-		enum node_state cur_state = iso_node_state(node);
+		u64 old_blocks, new_blocks;
+		enum node_state cur_state;
 
+		iso_bind_lock(node->obj);
+		old_blocks = node->obj->blocks;
+		cur_state = node->obj->state;
 		node_paint_stat(info, node, &st);
+		new_blocks = node->obj->blocks;
+		iso_bind_unlock(node->obj);
 		if (cur_state == NODE_DELTA || cur_state == NODE_BASE_DELTA)
 			isolview_space_account_delta_blocks(info, be,
 							   old_blocks,
-							   node->obj->blocks);
+							   new_blocks);
 	}
 	isolview_inode_sync(node);
 	dput(d);
@@ -1182,9 +1265,9 @@ static int delta_scan_one(struct isolview_info *info, struct iso_node *dirn,
 		struct kstat st;
 		struct path p;
 
-		inode_lock_shared(real_dir->d_inode);
+		inode_lock(real_dir->d_inode);
 		d = lookup_one_len(sc.names[i], real_dir, strlen(sc.names[i]));
-		inode_unlock_shared(real_dir->d_inode);
+		inode_unlock(real_dir->d_inode);
 		if (IS_ERR(d)) {
 			ret = PTR_ERR(d);
 			goto out;
@@ -1252,7 +1335,7 @@ static int delta_scan_one(struct isolview_info *info, struct iso_node *dirn,
 			iso_label_birth(child, dirn, child->obj->inode);
 		/* Restore the shared target for readlink and get_link. */
 		if (S_ISLNK(in->i_mode) && !child->obj->target) {
-			struct delayed_call done;
+			DEFINE_DELAYED_CALL(done);
 			const char *lnk = vfs_get_link(d, &done);
 
 			if (!IS_ERR(lnk) && lnk) {
@@ -1334,7 +1417,7 @@ static int delta_mkdir_p_rel(struct path *anchor, const char *anchor_abs,
 
 		if (cut)
 			*cut = '\0';
-		ret = delta_mkdir_at(anchor, anchor_abs, acc, true,
+		ret = delta_mkdir_at(anchor, anchor_abs, acc, true, 01777,
 				     mounter_cred);
 		if (ret || !cut)
 			break;
@@ -1350,6 +1433,7 @@ int delta_scan_root(struct isolview_backend *be)
 	struct isolview_info *info = be->info;
 	int ret;
 
+	iso_might_sleep();
 	if (!be->delta_abs)
 		return 0;
 	/* Create the scope root at delta_abs plus scope if missing. */
@@ -1385,28 +1469,22 @@ int delta_scan_root(struct isolview_backend *be)
 struct file *delta_open(struct isolview_info *info, struct iso_node *node,
 			int flags, umode_t mode)
 {
-	struct file *f;
+	/* Cred switching happens inside delta_open_impl() once the final
+	 * branch (existing binding vs new file creation) is chosen, avoiding
+	 * a double-check TOCTOU on delta_backed(node). */
+	return delta_open_impl(info, node, flags, mode);
+}
 
-	if (delta_backed(node)) {
-		/* Open existing files as the mounter regardless of backing owner. */
-		const struct cred *old = override_creds(info->cred);
-
-		f = delta_open_impl(info, node, flags, mode);
-		revert_creds(old);
-	} else {
-		/* Create as the writer, as in delta_materialize. Preserve
-		 * the writer's ownership and fscreate label so a remount
-		 * can initialize view metadata from the backing kstat via
-		 * node_paint_stat. Mounter ownership would deny later opens,
-		 * for example on the second SharedPreferences save. */
-		f = delta_open_impl(info, node, flags, mode);
-	}
-	return f;
+int delta_mkdir_p_mode(struct isolview_info *info, struct iso_node *node,
+		       bool self, umode_t mode)
+{
+	iso_might_sleep();
+	return delta_mkdir_p_impl(info, node, self, mode);
 }
 
 int delta_mkdir_p(struct isolview_info *info, struct iso_node *node, bool self)
 {
-	return delta_mkdir_p_impl(info, node, self);
+	return delta_mkdir_p_impl(info, node, self, 0755);
 }
 
 int delta_unlink(struct isolview_info *info, struct iso_node *node)
@@ -1430,32 +1508,52 @@ int delta_rmdir(struct isolview_info *info, struct iso_node *node)
 static int delta_link_impl(struct isolview_info *info, struct iso_node *src,
 			   struct iso_node *dst)
 {
-	struct path sp, dp;
+	struct path sp = {}, dp;
 	struct dentry *sd, *dd;
 	int ret;
 
 	if (!iso_backend(src)->delta_abs)
 		return -ENODEV;
-	ret = delta_child_node(src, &sp, &sd);
-	if (ret)
-		return ret;
+	if (!src->parent) {
+		sd = delta_dget(src->obj);
+		if (!sd)
+			return -ENOENT;
+	} else {
+		ret = delta_child_node(src, &sp, &sd);
+		if (ret)
+			return ret;
+	}
 	if (d_is_negative(sd)) {
 		dput(sd);
-		path_put(&sp);
+		if (sp.dentry)
+			path_put(&sp);
 		return -ENOENT;
 	}
 	ret = delta_child_node(dst, &dp, &dd);
 	if (ret) {
 		dput(sd);
-		path_put(&sp);
+		if (sp.dentry)
+			path_put(&sp);
+		return ret;
+	}
+	ret = mnt_want_write(dp.mnt);
+	if (ret) {
+		dput(dd);
+		path_put(&dp);
+		dput(sd);
+		if (sp.dentry)
+			path_put(&sp);
 		return ret;
 	}
 	inode_lock(dp.dentry->d_inode);
-	if (d_is_negative(dd))
+	if (dd->d_parent != dp.dentry)
+		ret = -ENOENT;
+	else if (d_is_negative(dd))
 		ret = vfs_link(sd, &init_user_ns, dp.dentry->d_inode, dd, NULL);
 	else
 		ret = -EEXIST;
 	inode_unlock(dp.dentry->d_inode);
+	mnt_drop_write(dp.mnt);
 	if (!ret) {
 		delta_bind_revive(info, dst, dd);
 		delta_refresh(info, dst);
@@ -1463,17 +1561,17 @@ static int delta_link_impl(struct isolview_info *info, struct iso_node *src,
 	dput(dd);
 	path_put(&dp);
 	dput(sd);
-	path_put(&sp);
+	if (sp.dentry)
+		path_put(&sp);
 	return ret;
 }
 
-/* O_TMPFILE has a .tmpfile placeholder in the tree but no backing name.
+/* O_TMPFILE uses an anonymous detached node with no tree name.
  * Call vfs_tmpfile_open directly under info->cred without a path walk. */
-int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
-		  umode_t mode)
+int delta_tmpfile(struct isolview_info *info, struct iso_node *parent,
+		  struct iso_node *node, umode_t mode)
 {
 	struct isolview_backend *be = iso_backend(node);
-	struct iso_node *parent = node->parent ? node->parent->obj->home : NULL;
 	struct dentry *pd;
 	struct path pp;
 	struct file *f;
@@ -1482,14 +1580,24 @@ int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
 		return -ENODEV;
 	if (!parent)
 		return -ENOENT;
+	parent = parent->obj->home;
 	/* The scan must have bound the parent before tmpfile creation. */
 	pd = delta_dget(parent->obj);
 	if (!pd)
 		return -ENOENT;
 	pp.mnt = be->delta_root.mnt;
 	pp.dentry = pd;
-	f = vfs_tmpfile_open(&init_user_ns, &pp, mode & 0777, O_RDWR,
-			     info->cred);
+	{
+		int wret = mnt_want_write(pp.mnt);
+
+		if (wret) {
+			dput(pd);
+			return wret;
+		}
+	}
+	f = vfs_tmpfile_open(&init_user_ns, &pp, S_IFREG | (mode & 0777),
+			     O_RDWR, info->cred);
+	mnt_drop_write(pp.mnt);
 	dput(pd);
 	if (IS_ERR(f))
 		return PTR_ERR(f);

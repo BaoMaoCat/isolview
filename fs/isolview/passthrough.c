@@ -419,14 +419,14 @@ int isolview_pt_init(struct isolview_info *info)
 				if (vdev)
 					node->obj->dev = vdev;
 			}
-			spin_lock(&node->obj->bind_lock);
+			iso_bind_lock(node->obj);
 			old = node->obj->fwd;
 			node->obj->fwd = real;
 			node->obj->fwd_state = FWD_LIVE;
 			node->obj->live_readonly = !!(rule->flags & (ISO_PT_RO | ISO_PT_DEV));
 			node->obj->pt_rule = rule;
 			node->obj->pt_depth = 0;
-			spin_unlock(&node->obj->bind_lock);
+			iso_bind_unlock(node->obj);
 			if (old.dentry)
 				path_put(&old);
 		}
@@ -447,15 +447,26 @@ static bool iso_pt_match_path(struct iso_node *parent, const char *name,
 	if (!pos || hide_path[pos - 1] != '/')
 		return false;
 	pos--;
-	for (cur = parent; cur && cur->parent; cur = cur->parent) {
-		size_t clen = strlen(cur->name);
+	if (parent) {
+		struct isolview_info *info = iso_backend(parent)->info;
 
-		if (pos < clen + 1 || memcmp(hide_path + pos - clen, cur->name, clen))
-			return false;
-		pos -= clen;
-		if (!pos || hide_path[pos - 1] != '/')
-			return false;
-		pos--;
+		iso_tree_lock(info);
+		for (cur = parent; cur && cur->parent; cur = cur->parent) {
+			size_t clen = strlen(cur->name);
+
+			if (pos < clen + 1 ||
+			    memcmp(hide_path + pos - clen, cur->name, clen)) {
+				iso_tree_unlock(info);
+				return false;
+			}
+			pos -= clen;
+			if (!pos || hide_path[pos - 1] != '/') {
+				iso_tree_unlock(info);
+				return false;
+			}
+			pos--;
+		}
+		iso_tree_unlock(info);
 	}
 	return pos == 0;
 }
@@ -601,33 +612,11 @@ struct dentry *isolview_fwd_publish(struct dentry *dentry,
 	struct iso_node *node;
 	struct inode *inode;
 
-	node = iso_transient_acquire(parent, dentry->d_name.name, real);
-	if (!node) {
-		path_put(real);
+	node = iso_transient_acquire(parent, dentry->d_name.name, real, st,
+				     rule, depth, readonly, fwd_pid,
+				     face_start);
+	if (!node)
 		return ERR_PTR(-ENOMEM);
-	}
-	node_paint_attach(node, real->dentry->d_inode, st);
-	if (rule) {
-		struct isolview_info *pinfo = iso_backend(parent)->info;
-		dev_t vdev = isolview_dev_for_node(pinfo, node);
-
-		if (vdev)
-			node->obj->dev = vdev;
-	}
-	spin_lock(&node->obj->bind_lock);
-	if (node->obj->fwd_state == FWD_LIVE || node->obj->fwd.dentry) {
-		spin_unlock(&node->obj->bind_lock);
-		path_put(real);
-	} else {
-		node->obj->fwd = *real;
-		node->obj->fwd_state = FWD_LIVE;
-		node->obj->live_readonly = readonly;
-		node->obj->pt_rule = rule;
-		node->obj->pt_depth = depth;
-		spin_unlock(&node->obj->bind_lock);
-	}
-	node->obj->fwd_pid = fwd_pid;
-	node->obj->face_start = face_start;
 	inode = isolview_iget(dentry->d_sb, node);
 	/* Drop temporary lookup pin; on iget failure, reclaims node cleanly. */
 	iso_obj_put_inode(node->obj);
@@ -689,8 +678,15 @@ struct dentry *isolview_pt_lookup(struct dentry *dentry, struct iso_node *parent
 			}
 		}
 
-		ret = isolview_pt_resolve_child(rule, &parent->obj->fwd,
-						lname, llen, &real);
+		{
+			struct path pfp;
+
+			if (!fwd_get(parent->obj, &pfp))
+				return ERR_PTR(-ENOENT);
+			ret = isolview_pt_resolve_child(rule, &pfp,
+							lname, llen, &real);
+			path_put(&pfp);
+		}
 		if (ret)
 			return ERR_PTR(ret);
 
@@ -783,13 +779,25 @@ int isolview_pt_iterate(struct iso_node *dirn, struct file *real,
 	      info->host_ashmem_name[0]))
 		return iso_iterate_live(dirn, real, ctx);
 
+	if (ctx->pos == S64_MAX)
+		return 0;
 	if (ctx->pos == 0) {
-		if (!dir_emit_dot(real, ctx))
+		bool ok = (depth == 0) ?
+			dir_emit(ctx, ".", 1, dirn->obj->ino, DT_DIR) :
+			dir_emit_dot(real, ctx);
+
+		if (!ok)
 			return 0;
 		ctx->pos = 1;
 	}
 	if (ctx->pos == 1) {
-		if (!dir_emit_dotdot(real, ctx))
+		u64 pino = dirn->parent ? dirn->parent->obj->ino :
+					  dirn->obj->ino;
+		bool ok = (depth == 0) ?
+			dir_emit(ctx, "..", 2, pino, DT_DIR) :
+			dir_emit_dotdot(real, ctx);
+
+		if (!ok)
 			return 0;
 		ctx->pos = 2;
 	}
@@ -858,6 +866,8 @@ int isolview_pt_iterate(struct iso_node *dirn, struct file *real,
 			break;
 		ctx->pos = i + 3;
 	}
+	if (i == n_kept)
+		ctx->pos = S64_MAX;
 out:
 	kfree(kept);
 	for (i = 0; i < lc.n; i++)
@@ -870,6 +880,8 @@ int isolview_pt_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct file *real = file->private_data;
 
+	int ret;
+
 	if (!real || !real->f_op->mmap)
 		return -ENODEV;
 	if (WARN_ON(file != vma->vm_file))
@@ -878,7 +890,10 @@ int isolview_pt_mmap(struct file *file, struct vm_area_struct *vma)
 	 * vm_ops/fault (e.g. incfs) see their own inode.
 	 */
 	vma_set_file(vma, real);
-	return call_mmap(vma->vm_file, vma);
+	ret = call_mmap(vma->vm_file, vma);
+	if (ret)
+		vma_set_file(vma, file);
+	return ret;
 }
 
 int isolview_pt_revalidate(struct iso_node *node, const struct path *fp,

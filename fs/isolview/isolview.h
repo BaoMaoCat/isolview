@@ -14,6 +14,9 @@
 #include <linux/list.h>
 #include <linux/rbtree.h>
 #include <linux/spinlock.h>
+#include <linux/percpu.h>
+#include <linux/preempt.h>
+#include <linux/rcupdate.h>
 #include <linux/string.h>
 
 /*
@@ -220,11 +223,13 @@ struct iso_object {
 	dev_t			dev;	/* Real device from mountinfo field 3.
 					 * Fall back to the M row without a devmap. */
 	enum node_state		state;	/* Authoritative state during this mount. */
-	/* bind_lock guards delta_d, state and fwd. Binding, unbinding and
-	 * node_kill update pointers and state together. Readers take references
-	 * via delta_dget or fwd_get. Take the VFS directory lock first and
-	 * never nest with tree_lock. Only dget is safe under the spinlock.
-	 * Run dput and path_put after unlocking as both can sleep. */
+	/* bind_lock guards delta_d, state, fwd, label, label_src and target.
+	 * Binding, unbinding, label/target updates and node_kill update
+	 * pointers and state together. Readers take references via delta_dget,
+	 * fwd_get or iso_label_dup. Lock order:
+	 *   VFS dir inode_lock -> info->tree_lock -> obj->bind_lock.
+	 * Never nest bind_lock -> tree_lock. Only dget/memcpy is safe under
+	 * spinlocks. Run dput, path_put and kfree after unlocking. */
 	spinlock_t		bind_lock;
 	struct dentry		*delta_d;	/* Referenced backing dentry. */
 	char			*target;/* symlink target or NULL */
@@ -288,19 +293,19 @@ struct iso_node {
 
 static inline bool fwd_is_live(const struct iso_object *obj)
 {
-	return obj->fwd_state == FWD_LIVE;
+	return READ_ONCE(obj->fwd_state) == FWD_LIVE;
 }
 
 /* Only FWD_LIVE forwards content. FWD_ALIAS delegates permission checks
  * only. Use the canonical node for data and listings to keep reads in view. */
 static inline bool fwd_content_live(const struct iso_object *obj)
 {
-	return obj->fwd_state == FWD_LIVE;
+	return READ_ONCE(obj->fwd_state) == FWD_LIVE;
 }
 
 static inline bool fwd_is_bound(const struct iso_object *obj)
 {
-	return obj->fwd.dentry != NULL;
+	return READ_ONCE(obj->fwd.dentry) != NULL;
 }
 
 /* Keep T0 name and content protection separate.
@@ -314,14 +319,16 @@ static inline bool fwd_is_bound(const struct iso_object *obj)
  * delta layer even though their names remain immutable. */
 static inline bool t0_name_immutable(struct iso_node *node)
 {
-	return node->obj->state == NODE_BASE ||
-	       node->obj->state == NODE_BASE_DELTA;
+	enum node_state st = READ_ONCE(node->obj->state);
+
+	return st == NODE_BASE || st == NODE_BASE_DELTA;
 }
 
 static inline bool t0_content_ro(struct iso_node *node)
 {
-	return node->obj->nid != 0 || node->obj->baseline ||
-	       node->obj->dyn_kind != ISO_DYN_NONE;
+	return READ_ONCE(node->obj->nid) != 0 ||
+	       READ_ONCE(node->obj->baseline) ||
+	       READ_ONCE(node->obj->dyn_kind) != ISO_DYN_NONE;
 }
 
 /* Store the object (the iget key) in i_private for the inode lifetime.
@@ -336,7 +343,7 @@ static inline struct iso_node *iso_inode_node(const struct inode *inode)
 {
 	struct iso_object *obj = inode->i_private;
 
-	return obj ? obj->home : NULL;
+	return obj ? READ_ONCE(obj->home) : NULL;
 }
 
 
@@ -406,7 +413,7 @@ struct isolview_info {
 	 * filesystem must serialize its own changes.
 	 *   - Only change tree/list pointers and call kfree under the lock.
 	 *     Allocate and run iso_obj_free (path_put/dput) outside it.
-	 *   - Always take the VFS directory lock before tree_lock.
+	 *   - Lock order: VFS dir inode_lock -> info->tree_lock -> obj->bind_lock.
 	 *   - Single-threaded fill_super and put_super after shrink and
 	 *     eviction need no locking. */
 	spinlock_t		tree_lock;
@@ -421,6 +428,8 @@ struct isolview_info {
 	const struct cred	*cred;	  /* Mounter credentials for backing I/O. */
 	struct path		real_root; /* Real root pinned at mount for quota
 					    * lookup of captured files. */
+	struct path		sys_root;  /* Host /sys pinned at mount (survives
+					    * MNT_DETACH of old root). */
 	struct isolview_face	*faces;		/* serve_pass basename to node map. */
 	int			n_faces;
 	struct isolview_res	*res;
@@ -455,6 +464,51 @@ struct isolview_info {
 	unsigned int		nr_backends;
 	struct isolview_backend	backends[];
 };
+
+/* Pure in-module lock-order and atomic-sleep guards (KMI-safe). */
+DECLARE_PER_CPU(int, iso_tree_depth);
+DECLARE_PER_CPU(int, iso_bind_depth);
+
+static inline void iso_tree_lock(struct isolview_info *info)
+{
+	preempt_disable();
+	WARN_ON_ONCE(__this_cpu_read(iso_bind_depth) > 0);
+	WARN_ON_ONCE(__this_cpu_read(iso_tree_depth) > 0);
+	preempt_enable();
+	spin_lock(&info->tree_lock);
+	__this_cpu_inc(iso_tree_depth);
+}
+
+static inline void iso_tree_unlock(struct isolview_info *info)
+{
+	WARN_ON_ONCE(__this_cpu_read(iso_tree_depth) <= 0);
+	__this_cpu_dec(iso_tree_depth);
+	spin_unlock(&info->tree_lock);
+}
+
+static inline void iso_bind_lock(struct iso_object *obj)
+{
+	preempt_disable();
+	WARN_ON_ONCE(__this_cpu_read(iso_bind_depth) > 0);
+	preempt_enable();
+	spin_lock(&obj->bind_lock);
+	__this_cpu_inc(iso_bind_depth);
+}
+
+static inline void iso_bind_unlock(struct iso_object *obj)
+{
+	WARN_ON_ONCE(__this_cpu_read(iso_bind_depth) <= 0);
+	__this_cpu_dec(iso_bind_depth);
+	spin_unlock(&obj->bind_lock);
+}
+
+static inline void iso_might_sleep(void)
+{
+	WARN_ON_ONCE(in_atomic() || irqs_disabled() || rcu_preempt_depth());
+}
+
+int isolview_cache_init(void);
+void isolview_cache_destroy(void);
 
 /* Legacy mount options describe exactly one region. */
 static inline struct isolview_backend *iso_primary(struct isolview_info *info)
@@ -531,7 +585,13 @@ struct dentry *isolview_fwd_publish(struct dentry *dentry,
 				    pid_t fwd_pid, u64 face_start);
 struct iso_node *iso_transient_acquire(struct iso_node *parent,
 				       const char *name,
-				       const struct path *real);
+				       struct path *real,
+				       struct kstat *st,
+				       const struct iso_pt_rule *rule,
+				       u8 depth, bool readonly,
+				       pid_t fwd_pid, u64 face_start);
+struct iso_node *iso_pid_acquire(struct iso_node *parent, const char *name,
+				 u64 start_time);
 int iso_iterate_live(struct iso_node *dir, struct file *real,
 		     struct dir_context *ctx);
 int isolview_snapshot_load(struct isolview_info *info, const char *mntinfo,
@@ -563,6 +623,7 @@ extern int vfs_path_lookup(struct dentry *, struct vfsmount *, const char *,
 			   unsigned int, struct path *);
 char *iso_rel_join(struct iso_node *parent, const char *name);
 struct iso_node *iso_node_attach(struct iso_node *parent, const char *name);
+struct iso_node *iso_node_alloc_detached(struct iso_node *parent);
 int iso_node_rekey(struct iso_node *node, struct iso_node *np,
 		   const char *new_name);
 void iso_name_dead(struct iso_node *node, bool keep_in_tree);
@@ -693,14 +754,16 @@ bool fwd_get(struct iso_object *obj, struct path *out);
 struct file *delta_open(struct isolview_info *info, struct iso_node *node,
 			int flags, umode_t mode);
 int delta_mkdir_p(struct isolview_info *info, struct iso_node *node, bool self);
+int delta_mkdir_p_mode(struct isolview_info *info, struct iso_node *node,
+		       bool self, umode_t mode);
 int delta_unlink(struct isolview_info *info, struct iso_node *node);
 int delta_rmdir(struct isolview_info *info, struct iso_node *node);
 int delta_link(struct isolview_info *info, struct iso_node *src,
 	       struct iso_node *dst);
 int delta_symlink(struct isolview_info *info, struct iso_node *node,
 		  const char *symname);
-int delta_tmpfile(struct isolview_info *info, struct iso_node *node,
-		  umode_t mode);
+int delta_tmpfile(struct isolview_info *info, struct iso_node *parent,
+		  struct iso_node *node, umode_t mode);
 int delta_rename(struct isolview_info *info, struct iso_node *bind,
 		 char *src_rel, struct iso_node *dst_parent,
 		 const char *dst_rel, unsigned int flags);
@@ -713,21 +776,24 @@ void node_kill(struct iso_node *node);
 /* Live forwarding or a state other than ABSENT or GONE implies existence. */
 static inline bool node_exists(struct iso_node *s)
 {
-	return s->obj->fwd_state == FWD_LIVE ||
-	       (s->obj->state != NODE_ABSENT && s->obj->state != NODE_GONE);
+	enum node_state st = READ_ONCE(s->obj->state);
+
+	return READ_ONCE(s->obj->fwd_state) == FWD_LIVE ||
+	       (st != NODE_ABSENT && st != NODE_GONE);
 }
 
 /* GONE may retain a binding but cannot be materialized again. */
 static inline bool delta_backed(struct iso_node *s)
 {
-	return s->obj->state == NODE_DELTA ||
-	       s->obj->state == NODE_BASE_DELTA;
+	enum node_state st = READ_ONCE(s->obj->state);
+
+	return st == NODE_DELTA || st == NODE_BASE_DELTA;
 }
 
 /* Refresh and forwarding can use delta_d even after unlink. */
 static inline bool delta_bound(struct iso_node *s)
 {
-	return s->obj->delta_d != NULL;
+	return READ_ONCE(s->obj->delta_d) != NULL;
 }
 
 /* Sample state under the same lock as delta_dget before making decisions. */
@@ -735,9 +801,9 @@ static inline enum node_state iso_node_state(struct iso_node *s)
 {
 	enum node_state st;
 
-	spin_lock(&s->obj->bind_lock);
+	iso_bind_lock(s->obj);
 	st = s->obj->state;
-	spin_unlock(&s->obj->bind_lock);
+	iso_bind_unlock(s->obj);
 	return st;
 }
 /* Materialization, mount reconciliation, mutation refresh and inode sync. */
@@ -758,6 +824,8 @@ void node_paint_label(struct inode *inode, struct inode *dir,
 bool iso_label_take(struct iso_node *node, char *owned,
 		    enum iso_label_src src);
 void iso_label_clear(struct iso_node *node);
+bool iso_label_has(struct iso_object *obj);
+char *iso_label_dup(struct iso_object *obj);
 void iso_label_birth(struct iso_node *node, struct iso_node *parent,
 		     struct inode *inode);
 

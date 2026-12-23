@@ -16,6 +16,7 @@
  */
 #include <linux/cred.h>
 #include <linux/mm.h>
+#include <linux/mnt_namespace.h>
 #include <linux/init_task.h>
 #include <linux/isolation.h>
 #include <linux/nsproxy.h>
@@ -91,6 +92,7 @@ void isolation_handle_isolated_name(void)
 	if (!mnt_ns)
 		return;
 	ns = isolation_ns_get_by_mntns(mnt_ns);
+	put_mnt_ns(mnt_ns);
 	if (!ns)
 		return;
 	mutex_lock(&isolation_group_lock);
