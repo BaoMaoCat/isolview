@@ -46,7 +46,7 @@ One isolview root instance can manage multiple logical regions
 - [Architecture and implementation](docs/architecture.md)
 - [Passthrough, aliases, and identity replay](docs/passthrough.md)
 - [Integration and maintenance](docs/integration.md), including [when the device SELinux rules apply](docs/integration.md#selinux)
-- [Performance and open questions](docs/benchmark.md) · [#176 file view and shared storage results](docs/benchmarks/2026-12-22/README.md) · [Historical run-101 data](docs/benchmarks/2026-12-14/)
+- [Performance and open questions](docs/benchmark.md) · [#190 file view, FUSE, and stress results](docs/benchmarks/2026-12-23/README.md) · [#176 file view and shared storage results](docs/benchmarks/2026-12-22/README.md) · [Historical run-101 data](docs/benchmarks/2026-12-14/)
 
 ## Repository layout
 

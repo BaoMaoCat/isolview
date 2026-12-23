@@ -80,7 +80,7 @@ isolview/
 - [实验装配与维护参考](docs/integration.zh-CN.md)
 - [设备侧 SELinux 规则](sepolicy.rule)及[适用范围](docs/integration.zh-CN.md#selinux)
 - [补丁说明与应用方式](patches/README.zh-CN.md)
-- [性能测试与待复测项](docs/benchmark.zh-CN.md) · [#176 文件视图和公共存储实测](docs/benchmarks/2026-12-22/README.zh-CN.md) · [历史 run-101 数据](docs/benchmarks/2026-12-14/)
+- [性能测试与待复测项](docs/benchmark.zh-CN.md) · [#190 文件视图、FUSE 与压力测试](docs/benchmarks/2026-12-23/README.zh-CN.md) · [#176 文件视图和公共存储实测](docs/benchmarks/2026-12-22/README.zh-CN.md) · [历史 run-101 数据](docs/benchmarks/2026-12-14/)
 
 ---
 

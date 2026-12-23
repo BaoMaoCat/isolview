@@ -1,0 +1,69 @@
+=== isolview stress & reclaim benchmark (2026-12-23T19:14:18.716218) ===
+Holder PID=9652, binary=/data/local/tmp/ivbm_bin_20261223/isolview_stress
+dmesg_marker=IVBM_STRESS_START_1798024459
+SNAP baseline: LO=226131 LN=226132 obj=226602(344B) node=227437(64B) temp=205 thermal=0
+
+--- [1] SYS_TRUE_20 ---
+SYS_TRUE_20: rc=0 elapsed=1153ms LO=226133 (delta +2) LN=226134 (delta +2) temp=205
+
+--- [2] SH_CAT_PROC_SELF_CMDLINE_20 ---
+SH_CAT_PROC_SELF_CMDLINE_20: rc=0 elapsed=2343ms LO=226133 (delta +0) LN=226134 (delta +0) temp=204
+
+--- [3] NLINK_CHECK (O_TMPFILE + linkat + link + drop_caches + rename overwrite + drop_caches) ---
+  after_tmpfile_fstat nlink=0
+  after_linkat nlink=1
+  after_link nlink=2
+  after_link_drop_caches nlink=2
+  after_rename_overwrite nlink=1
+  after_rename_drop_caches nlink=1
+  PASS nlink_check
+NLINK_CHECK: rc=0 elapsed=188ms LO=226133 (delta +0) LN=226134 (delta +0) temp=204
+
+--- [STRESS ROUND 1] ---
+  [Suite 1] Passthrough /dev /apex /linkerconfig /data/app
+    PASS ops=63200 mode_zero=0 bad_eof=0 time=539ms
+  [Suite 2] O_TMPFILE + linkat + NODE_GONE tombstone + iovec + mmap
+    PASS ops=800 tmpfile_unsupported=0 tmpfile_leaks=0 worker_fails=0 tomb_fails=0 time=12456ms
+  [Suite 3] Concurrent rename/exchange/symlink/ioctl + readdir
+    PASS mut_ops=7770 rd_entries=28936 fails=0
+  [Suite 4] xattr storm + /proc/<pid> dying-PID RCU race
+    PASS xattr_ops=59073 proc_race_ops=849897
+  [Suite 5] /proc magic links + 600 short-lived PID churn
+    INFO /proc/self/exe -> /data/local/tmp/ivbm_bin_20261223/isolview_stress
+    INFO /proc/self/cwd -> /
+    INFO /proc/self/fd/0 -> socket:[152179]
+    PASS spawned=600 walk_ops=660 time=583ms
+  [Suite 6] /proc/{stat,meminfo,uptime} + sysinfo + /sys GPU probe
+    INFO /sys/devices/platform/1f000000.mali/utilization = '0'
+    PASS ops=2400 btime=1798023322 btime_bad=0 time=111ms
+  [Suite 7] Cleanup /data/local/tmp/ivbm_stress_20261223
+    PASS cleaned
+  === TOTAL FAILS: 0 ===
+STRESS_R1: rc=0 elapsed=19848ms LO=226956 (delta +823) LN=226957 (delta +823) obj=227426(344B) node=227838(64B) temp=204 thermal=0
+
+--- [STRESS ROUND 2] ---
+  [Suite 1] Passthrough /dev /apex /linkerconfig /data/app
+    PASS ops=63200 mode_zero=0 bad_eof=0 time=589ms
+  [Suite 2] O_TMPFILE + linkat + NODE_GONE tombstone + iovec + mmap
+    PASS ops=800 tmpfile_unsupported=0 tmpfile_leaks=0 worker_fails=0 tomb_fails=0 time=13415ms
+  [Suite 3] Concurrent rename/exchange/symlink/ioctl + readdir
+    PASS mut_ops=8125 rd_entries=29276 fails=0
+  [Suite 4] xattr storm + /proc/<pid> dying-PID RCU race
+    PASS xattr_ops=53115 proc_race_ops=817733
+  [Suite 5] /proc magic links + 600 short-lived PID churn
+    INFO /proc/self/exe -> /data/local/tmp/ivbm_bin_20261223/isolview_stress
+    INFO /proc/self/cwd -> /
+    INFO /proc/self/fd/0 -> socket:[152281]
+    PASS spawned=600 walk_ops=720 time=571ms
+  [Suite 6] /proc/{stat,meminfo,uptime} + sysinfo + /sys GPU probe
+    INFO /sys/devices/platform/1f000000.mali/utilization = '0'
+    PASS ops=2400 btime=1798023322 btime_bad=0 time=90ms
+  [Suite 7] Cleanup /data/local/tmp/ivbm_stress_20261223
+    PASS cleaned
+  === TOTAL FAILS: 0 ===
+STRESS_R2: rc=0 elapsed=20845ms LO=226956 (delta +0) LN=226957 (delta +0) obj=227342(344B) node=227915(64B) temp=204 thermal=0
+
+--- [DMESG AUDIT] (excluding 'init: Untracked process' and '[dhd][wlan]') ---
+dmesg_matches=2
+  [ 1168.379278] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+  [ 1168.380661] Call trace:

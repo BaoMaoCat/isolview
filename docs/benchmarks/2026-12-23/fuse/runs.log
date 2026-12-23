@@ -1,0 +1,72 @@
+2026-12-23T19:03:05.666040 r 1 0 view=0 CPU=4 own_marker=1 other_marker=0 35
+2026-12-23T19:03:14.007939 r 1 1 view=1 CPU=4 own_marker=1 other_marker=0 35
+temperature: 211
+Thermal Status: 0
+2026-12-23T19:03:22.586059 r 2 1 view=1 CPU=4 own_marker=1 other_marker=0 35
+2026-12-23T19:03:29.704918 r 2 0 view=0 CPU=4 own_marker=1 other_marker=0 35
+temperature: 210
+Thermal Status: 0
+2026-12-23T19:03:38.398427 r 3 0 view=0 CPU=4 own_marker=1 other_marker=0 35
+2026-12-23T19:03:46.421257 r 3 1 view=1 CPU=4 own_marker=1 other_marker=0 35
+temperature: 210
+Thermal Status: 0
+2026-12-23T19:03:53.532340 r 4 1 view=1 CPU=4 own_marker=1 other_marker=0 35
+2026-12-23T19:04:01.474254 r 4 0 view=0 CPU=4 own_marker=1 other_marker=0 35
+temperature: 210
+Thermal Status: 0
+2026-12-23T19:04:09.577816 r 5 0 view=0 CPU=4 own_marker=1 other_marker=0 35
+2026-12-23T19:04:17.882799 r 5 1 view=1 CPU=4 own_marker=1 other_marker=0 35
+temperature: 210
+Thermal Status: 0
+2026-12-23T19:04:26.147654 r 6 1 view=1 CPU=4 own_marker=1 other_marker=0 35
+2026-12-23T19:04:34.304198 r 6 0 view=0 CPU=4 own_marker=1 other_marker=0 35
+temperature: 209
+Thermal Status: 0
+2026-12-23T19:04:42.947637 r 7 0 view=0 CPU=4 own_marker=1 other_marker=0 35
+2026-12-23T19:04:51.178635 r 7 1 view=1 CPU=4 own_marker=1 other_marker=0 35
+temperature: 209
+Thermal Status: 0
+2026-12-23T19:04:59.623456 r 8 1 view=1 CPU=4 own_marker=1 other_marker=0 35
+2026-12-23T19:05:07.869307 r 8 0 view=0 CPU=4 own_marker=1 other_marker=0 35
+temperature: 209
+Thermal Status: 0
+2026-12-23T19:05:16.858580 s 1 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:05:28.254301 s 1 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+temperature: 209
+Thermal Status: 0
+2026-12-23T19:05:44.064947 s 2 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:05:59.348831 s 2 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+temperature: 209
+Thermal Status: 0
+2026-12-23T19:06:11.110975 s 3 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:06:21.947317 s 3 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+temperature: 208
+Thermal Status: 0
+2026-12-23T19:06:38.081981 s 4 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:06:53.894525 s 4 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+temperature: 208
+Thermal Status: 0
+2026-12-23T19:07:05.483666 s 5 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:07:16.628975 s 5 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+temperature: 208
+Thermal Status: 0
+2026-12-23T19:07:32.816150 s 6 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:07:48.486969 s 6 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+temperature: 208
+Thermal Status: 0
+2026-12-23T19:08:00.049382 s 7 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:08:11.457770 s 7 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+temperature: 208
+Thermal Status: 0
+2026-12-23T19:08:27.456707 s 8 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:08:43.187450 s 8 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+temperature: 208
+Thermal Status: 0
+2026-12-23T19:08:54.591113 s 9 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:09:05.993879 s 9 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+temperature: 208
+Thermal Status: 0
+2026-12-23T19:09:22.118110 s 10 0 view=0 CPU=4 own_marker=1 other_marker=0 39
+2026-12-23T19:09:38.221039 s 10 1 view=1 CPU=4 own_marker=1 other_marker=0 39
+temperature: 207
+Thermal Status: 0
